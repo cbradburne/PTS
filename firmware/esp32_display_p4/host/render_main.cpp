@@ -9,6 +9,10 @@
  * same flush the panel gets.
  *
  *   firmware/esp32_display_p4/host/render.sh   (PNGs in .build/p4-host/shots)
+ *
+ * A test can play its own script instead of the screenshots' (HOST_SCRIPT, a
+ * file that defines script(); tools/test_display_run_hold.py), every
+ * SCRIPT_STEP_MS of the fake clock.
  */
 #include <setjmp.h>
 #include <vector>
@@ -49,13 +53,19 @@ void usb_pad_set_light(uint8_t r, uint8_t g, uint8_t b, uint8_t player) {
 void disp_send_raw(uint8_t type, const uint8_t *, uint8_t len) {
     fprintf(stderr, "[host] to hub: message 0x%02X, %u bytes\n", type, len);
 }
+// Every command but the jogs, with the fake clock's time: a test's script reads it.
+struct SentCmd { uint32_t t; uint8_t mount; uint8_t cmd; };
+static std::vector<SentCmd> _sent;
+
 static void fake_send(uint8_t mount, CmdType cmd, const uint8_t *p, uint8_t n) {
+    if (cmd != CMD_JOG) _sent.push_back({ _now_ms, mount, (uint8_t)cmd });
     if (cmd == CMD_JOG && n == 8)
         fprintf(stderr, "[host] CAM %u jog pan %d tilt %d slider %d zoom %d\n", mount,
                 (int16_t)(p[0] << 8 | p[1]), (int16_t)(p[2] << 8 | p[3]),
                 (int16_t)(p[4] << 8 | p[5]), (int16_t)(p[6] << 8 | p[7]));
     else
-        fprintf(stderr, "[host] CAM %u command 0x%02X, %u bytes\n", mount, (unsigned)cmd, n);
+        fprintf(stderr, "[host] t=%u CAM %u command 0x%02X, %u bytes\n", _now_ms, mount,
+                (unsigned)cmd, n);
 }
 
 // ---- PNG -------------------------------------------------------------------------
@@ -106,11 +116,14 @@ static void shot(const char *name) {
 }
 
 // ---- the script --------------------------------------------------------------------
-// One step per 400 ms of fake time: long enough for LVGL to settle, the pad
-// timer to run and the look-at flash to tick.
+// One step per SCRIPT_STEP_MS of fake time (400 ms here: long enough for LVGL to
+// settle, the pad timer to run and the look-at flash to tick).
+#ifndef SCRIPT_STEP_MS
+#define SCRIPT_STEP_MS 400
+#endif
 static jmp_buf _done;
 static int     _step = 0;
-static uint32_t _next_ms = 400;
+static uint32_t _next_ms = SCRIPT_STEP_MS;
 
 static void pad_plugged(bool on) {
     _fake_pad = PadSnapshot();
@@ -121,8 +134,16 @@ static void pad_plugged(bool on) {
     strcpy(_fake_pad.name, "DualSense Wireless Controller");
 }
 
+// A finger on RUN and off it, as the touch panel's press and lift reach it.
+static void run_press()   { lv_obj_send_event(_det_run_btn, LV_EVENT_PRESSED, nullptr); }
+static void run_release() { lv_obj_send_event(_det_run_btn, LV_EVENT_RELEASED, nullptr); }
+
+#ifdef HOST_SCRIPT
+#include HOST_SCRIPT
+#else
 static void script() {
-    switch (_step++) {
+    int s = _step++;
+    switch (s) {
     case 0: shot("1_home"); break;
     case 1: _fake_pad.in.rx = 0.62f; _fake_pad.in.ly = -0.35f;   // a stick held, for the panel's bars
             ev_pad_open(nullptr); break;
@@ -131,30 +152,49 @@ static void script() {
             _fake_pad.in = PadInput();
             _pending_cam = 1; _pending_action = NavAction::OPEN_DETAIL; break;
     case 3: shot("3_detail_cam2");
-            ev_detail_run(nullptr);                                // RUN: four positions, a start
-            hub_ui_update_cam(2, 1, 0, -61, DISP_CAM_BLE_LINKED, 0, STATUS_RUN_POSITIONS);
-            break;                                                 // ...and the mount says it is running
-    case 4: shot("3b_detail_cam2_running");
-            ev_detail_run(nullptr);                                // ■ STOP
-            hub_ui_update_cam(2, 1, 0, -61, DISP_CAM_BLE_LINKED, 0, 0);
-            _pending_cam = 4; _pending_action = NavAction::OPEN_DETAIL; break;   // CAM 5: offline
-    case 5: ev_detail_run(nullptr); break;                         // RUN on a camera that is off
-    case 6: shot("3c_detail_cam5_offline"); _pending_action = NavAction::DETAIL_BACK; break;
-    case 7: _pending_action = NavAction::GOTO_POSITIONS;
-            _fake_pad.in.buttons = PAD_BTN_SOUTH; break;           // Cross: autofocus on CAM 2
-    case 8: _fake_pad.in.buttons = 0;
-            shot("4_positions"); _pending_action = NavAction::GOTO_CONFIG; break;
-    case 9: shot("5_config"); _pending_action = NavAction::GOTO_STATUS_FROM_CONFIG; break;
-    case 10: _mp_act_open = true; break;
-    case 11: shot("6_mounts_panel"); _mp_act_close = true; pad_plugged(false); break;
-    case 12: shot("7_home_no_controller"); break;
-    default: longjmp(_done, 1);
+            run_press(); break;                                    // RUN held: four positions
+    case 8: shot("3j_detail_cam2_run_held"); break;               // two seconds in
+    case 16: shot("3k_detail_cam2_run_starting");                 // five: the start sent
+             run_release();
+             hub_ui_update_cam(2, 1, 0, -61, DISP_CAM_BLE_LINKED, 0, STATUS_RUN_POSITIONS);
+             break;                                                // ...and the mount says it runs
+    case 17: shot("3b_detail_cam2_running");
+             run_press(); run_release();                           // ■ STOP: one tap
+             hub_ui_update_cam(2, 1, 0, -61, DISP_CAM_BLE_LINKED, 0, 0);
+             break;
+    case 18: run_press(); run_release(); break;                   // a tap on RUN starts nothing
+    case 19: shot("3l_detail_cam2_run_tapped");
+             ev_detail_set(nullptr);                               // SET: pick a slot
+             shot("3d_detail_cam2_set_armed");
+             ev_detail_set(nullptr);                               // ...changed my mind
+             ev_detail_clear(nullptr);                             // CLEAR: CONTINUE? / CANCEL
+             shot("3e_detail_cam2_clear_armed");
+             det_cancel_clear();
+             ev_detail_focus(nullptr);                             // FOCUS: green for 400 ms
+             shot("3f_detail_cam2_focus_sent");
+             _pending_cam = 0; _pending_action = NavAction::OPEN_DETAIL; break;
+    // The row on each camera's own background colour.
+    case 20: shot("3g_detail_cam1"); _pending_cam = 2; _pending_action = NavAction::OPEN_DETAIL; break;
+    case 21: shot("3h_detail_cam3"); _pending_cam = 3; _pending_action = NavAction::OPEN_DETAIL; break;
+    case 22: shot("3i_detail_cam4"); _pending_cam = 4; _pending_action = NavAction::OPEN_DETAIL; break;
+    case 23: run_press(); run_release(); break;                   // CAM 5 is off: refused at once
+    case 24: shot("3c_detail_cam5_offline"); _pending_action = NavAction::DETAIL_BACK; break;
+    case 25: _pending_action = NavAction::GOTO_POSITIONS;
+             _fake_pad.in.buttons = PAD_BTN_SOUTH; break;          // Cross: autofocus, pad's camera
+    case 26: _fake_pad.in.buttons = 0;
+             shot("4_positions"); _pending_action = NavAction::GOTO_CONFIG; break;
+    case 27: shot("5_config"); _pending_action = NavAction::GOTO_STATUS_FROM_CONFIG; break;
+    case 28: _mp_act_open = true; break;
+    case 29: shot("6_mounts_panel"); _mp_act_close = true; pad_plugged(false); break;
+    case 30: shot("7_home_no_controller"); break;
+    default: if (s > 30) longjmp(_done, 1);                        // the rest: RUN's hold running
     }
 }
+#endif
 
 void vTaskDelay(TickType_t ms) {
     _now_ms += ms ? ms : 1;
-    if (_now_ms >= _next_ms) { _next_ms += 400; script(); }
+    if (_now_ms >= _next_ms) { _next_ms += SCRIPT_STEP_MS; script(); }
 }
 
 int main(int argc, char **argv) {

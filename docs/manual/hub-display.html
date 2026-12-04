@@ -67,25 +67,36 @@
       <img src="../assets/img/hub-detail.svg" alt="Hub per-camera control screen"
            onerror="this.closest('figure').classList.add('missing')">
       <figcaption><strong>Per-camera control</strong> — tap a tile for zoom and slider
-      faders, a pan/tilt joystick, the two speed dials, and Clear / Run / Set for
-      its positions.</figcaption>
+      faders, a pan/tilt joystick, the two speed dials, Clear and Set for its
+      positions, Run above the joystick, and the focus crosshair above the zoom
+      fader.</figcaption>
     </figure>
 
-    <div class="note"><b>RUN, as on the phone and the PC app</b> RUN starts this
-    camera's run: it goes to each stored position in turn or, on a look-at mount,
-    runs the slider back and forth following its subject, until RUN is tapped
-    again. The mount runs it, so it carries on whatever the console does next, and
-    the button shows what the mount reports: an amber <em>&#9632; STOP</em> while a
-    run is going, whoever started it. When a run cannot start, the button says why
-    for a moment: <em>2+ POSITIONS</em>, <em>NO SUBJECT</em>, <em>OFFLINE</em>, or
-    <em>UPDATE FW</em> when the hub or the mount is too old to report runs.</div>
+    <div class="note"><b>RUN starts only when held for five seconds</b> RUN, above
+    the pan/tilt joystick, starts this camera's run: it goes to each stored
+    position in turn or, on a look-at mount, runs the slider back and forth
+    following its subject. So that a brush of the screen in the middle of an event
+    cannot set a camera moving, RUN has to be <strong>held for five
+    seconds</strong>: the button fills from the left and counts down, <em>HOLD
+    5</em> to <em>HOLD 1</em>, then says <em>STARTING</em> once the start has
+    gone. Let go early and nothing is sent: it says <em>HOLD 5 SEC</em>. Leaving
+    the screen, or the camera dropping off, ends a hold the same way.
+    <br><br>
+    The mount runs it, so it carries on whatever the console does next, and the
+    button shows what the mount reports: an amber <em>&#9632; STOP</em> while a run
+    is going, whoever started it. <strong>One tap on STOP stops it</strong>, at
+    once. When a run cannot start, the button says why as soon as it is pressed:
+    <em>2+ POSITIONS</em>, <em>NO SUBJECT</em>, <em>OFFLINE</em>, or <em>UPDATE
+    FW</em> when the hub or the mount is too old to report runs. On the phone and
+    the PC app, Run is still a single tap.</div>
 
     <div class="note"><b>FOCUS appears only with a camera paired</b> On the
-    <em>CLEAR / RUN / SET</em> row of the per-camera screen and the same size as
-    those three, sitting over the zoom fader below it, a <strong>FOCUS</strong> button
-    triggers an instantaneous autofocus on that mount's Blackmagic camera. It is hidden
+    per-camera screen's button row, over the zoom fader below it, the red
+    <strong>focus crosshair</strong> — the one at the end of each row on the
+    Positions screen — triggers an instantaneous autofocus on that mount's
+    Blackmagic camera, and turns green for a moment when tapped. It is hidden
     entirely on a mount with no camera connected, rather than shown greyed —
-    there is nothing to focus, and a dead button only invites a press and a
+    there is nothing to focus, and a dead control only invites a press and a
     question. Everything the camera link can do is in
     <a href="camera.html">Blackmagic camera control</a>.
     <br><br>

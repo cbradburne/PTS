@@ -250,6 +250,7 @@ static bool      _pos_focus_sent[5]    = {};   // green for a moment after a tap
 #define JOY_SIZE        180
 #define JOY_THUMB_SIZE   50
 #define JOY_DEAD_ZONE    12   // px from centre below which zero is sent
+#define JOY_PT_X        590   // the PAN / TILT stick's left edge: RUN is centred over it
 
 #define HSL_X            10   // horizontal sliders (ZOOM, SLIDER): left edge
 #define HSL_W           230   // horizontal slider: track width
@@ -264,12 +265,14 @@ static bool      _pos_focus_sent[5]    = {};   // green for a moment after a tap
 #define DET_BTN_W       110
 #define DET_BTN_H        40
 #define DET_BTN_Y       180
-// CLEAR, RUN and SET side by side in the web app's order, RUN on the screen's
-// centre line, over the gap between the two speed dials.
+// CLEAR and SET side by side on the screen's centre line, over the gap between
+// the two speed dials; RUN on its own over the PAN / TILT stick, as FOCUS is
+// over the ZOOM column (asked for 2026-12-04, so CLEAR and SET sit together in
+// the middle).  The web app's row is still CLEAR, RUN, SET.
 #define DET_BTN_GAP      16
-#define DET_RUN_X       (400 - DET_BTN_W / 2)
-#define DET_CLEAR_X     (DET_RUN_X - DET_BTN_GAP - DET_BTN_W)
-#define DET_SET_X       (DET_RUN_X + DET_BTN_W + DET_BTN_GAP)
+#define DET_CLEAR_X     (400 - DET_BTN_GAP / 2 - DET_BTN_W)
+#define DET_SET_X       (400 + DET_BTN_GAP / 2)
+#define DET_RUN_X       (JOY_PT_X + (JOY_SIZE - DET_BTN_W) / 2)
 
 struct Joystick { lv_obj_t *bg; lv_obj_t *thumb; };
 struct HSlider  { lv_obj_t *bg; lv_obj_t *thumb; };
@@ -284,7 +287,7 @@ static lv_obj_t   *_det_clear_btn     = nullptr;
 static lv_obj_t   *_det_clear_lbl     = nullptr;
 static lv_obj_t   *_det_run_btn       = nullptr;
 static lv_obj_t   *_det_run_lbl       = nullptr;
-static lv_timer_t *_run_msg_timer     = nullptr;   // a refusal showing on RUN
+static lv_timer_t *_run_msg_timer     = nullptr;   // a refusal, the hint or "STARTING" on RUN
 static uint8_t     _detail_cam        = 0;     // 0-4
 static uint8_t     _det_sel_slot      = 0xFF;  // 0xFF = none selected
 static bool        _det_set_pending   = false;   // waiting for a slot tap after SET
@@ -308,9 +311,11 @@ static bool    _la_flash_on         = false;
 static HSlider     _hsl_sl;   // left: Slider axis (horizontal drag)
 static HSlider     _hsl_zoom; // left: Zoom axis   (horizontal drag)
 static lv_obj_t   *_det_focus_btn = nullptr;   // shown only with a camera paired
+static lv_obj_t   *_det_focus_part[5] = {};   // its target: [0] the ring, [1..4] the ticks
 static void        _detail_refresh_focus();    // defined with the detail events
 static void        det_refresh_run();          // the same
 static void        det_run_msg_cancel();
+static void        det_run_press_cancel();
 static Joystick    _joy_pt;   // right hand: Pan   / Tilt
 static int16_t     _jog_pan   = 0;
 static int16_t     _jog_tilt  = 0;
@@ -446,18 +451,35 @@ static lv_obj_t *make_button(lv_obj_t *parent, const char *txt,
     return btn;
 }
 
-// The detail screen's row of buttons in the web app's colours — its .ctrl-btn
-// and the states beside it — so the console and the phone read alike: grey on
-// a 1 px border at rest, filled while armed.
-struct BtnLook { uint32_t bg, border, text; uint8_t border_w; };
-static const BtnLook DET_LOOK_IDLE    = { C_SURF2,   C_BORDER,  C_TEXT,   1 };  // .ctrl-btn
-static const BtnLook DET_LOOK_ARMED   = { C_ORANGE,  C_ORANGE,  0xFFFFFF, 1 };  // .armed: SET picking
-static const BtnLook DET_LOOK_CLEAR   = { C_RED_LIT, C_RED_LIT, 0xFFFFFF, 1 };  // .clear-armed
-static const BtnLook DET_LOOK_READY   = { C_GREEN,   C_GREEN,   0xFFFFFF, 1 };  // calibration: aim, then SET
+// The detail screen's action row: a colour and an icon each, so they read apart
+// at a glance in the middle of an event.
+//   RUN    green, two circling arrows; amber ■ STOP while the mount runs one
+//   SET    blue, the save icon; orange while it waits for a slot
+//   CLEAR  quiet grey, the bin.  It destroys, so it stays quiet until armed,
+//          and then it is red
+// A dark tint of the colour on a bright border, the icon in the colour and the
+// word in white, so it holds on every camera's background.  The armed and the
+// running states keep the web app's colours for the same states.  FOCUS, on
+// the same line, is no button at all: the Positions screen's crosshair, bare
+// (make_focus_target()).
+struct BtnLook { uint32_t bg, border, text, icon; uint8_t border_w; };
+static const BtnLook DET_LOOK_RUN     = { 0x1C2E1D,  0x4CAF50,  0xFFFFFF, 0x66BB6A, 2 };
+static const BtnLook DET_LOOK_SET     = { 0x152A3B,  0x2196F3,  0xFFFFFF, 0x64B5F6, 2 };
+static const BtnLook DET_LOOK_QUIET   = { C_SURF2,   0x555555,  0xBDBDBD, 0x9E9E9E, 1 };  // CLEAR at rest
+// Grey, for a moment: a refusal on RUN, CANCEL on SET while CLEAR is armed.
+static const BtnLook DET_LOOK_IDLE    = { C_SURF2,   C_BORDER,  C_TEXT,   C_TEXT,   1 };
+static const BtnLook DET_LOOK_ARMED   = { C_ORANGE,  C_ORANGE,  0xFFFFFF, 0xFFFFFF, 1 };  // .armed: SET picking
+static const BtnLook DET_LOOK_CLEAR   = { C_RED_LIT, C_RED_LIT, 0xFFFFFF, 0xFFFFFF, 1 };  // .clear-armed
+static const BtnLook DET_LOOK_READY   = { C_GREEN,   C_GREEN,   0xFFFFFF, 0xFFFFFF, 1 };  // calibration: aim, then SET
+// RUN while it is held: C_GREEN filling it from the left over RUN's own dark
+// green (det_run_hold_start()), the word and the icon white on both.
+static const BtnLook DET_LOOK_HOLD    = { C_GREEN,   0x4CAF50,  0xFFFFFF, 0xFFFFFF, 2 };
 // A camera whose run the mount reports: the web app's .cam-btn.running, which
 // reads "■ STOP" — the PC app's colours.
-static const BtnLook DET_LOOK_RUNNING = { 0x3A2A00,  0xFF9800,  0xFFF9C4, 2 };
+static const BtnLook DET_LOOK_RUNNING = { 0x3A2A00,  0xFF9800,  0xFFF9C4, 0xFF9800, 2 };
 
+// A row button's icon is child 0 and its word child 1 (make_action_button());
+// any other button has only the word.
 static void det_btn_look(lv_obj_t *btn, const BtnLook &k) {
     if (!btn) return;
     lv_obj_set_style_bg_color(btn, lv_color_hex(k.bg), 0);
@@ -465,8 +487,103 @@ static void det_btn_look(lv_obj_t *btn, const BtnLook &k) {
     lv_obj_set_style_border_color(btn, lv_color_hex(k.border), 0);
     lv_obj_set_style_border_opa(btn, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(btn, k.border_w, 0);
-    lv_obj_t *lbl = lv_obj_get_child(btn, 0);
-    if (lbl) lv_obj_set_style_text_color(lbl, lv_color_hex(k.text), 0);
+    uint32_t  n  = lv_obj_get_child_count(btn);
+    lv_obj_t *ic = n > 1 ? lv_obj_get_child(btn, 0) : nullptr;
+    lv_obj_t *lb = lv_obj_get_child(btn, n > 1 ? 1 : 0);
+    if (lb) lv_obj_set_style_text_color(lb, lv_color_hex(k.text), 0);
+    if (ic) lv_obj_set_style_text_color(ic, lv_color_hex(k.icon), 0);
+}
+
+// The icon a row button shows, or none (nullptr) where its word needs the room.
+static void det_btn_icon(lv_obj_t *btn, const char *symbol) {
+    if (!btn || lv_obj_get_child_count(btn) < 2) return;
+    lv_obj_t *ic = lv_obj_get_child(btn, 0);
+    if (!symbol) { lv_obj_add_flag(ic, LV_OBJ_FLAG_HIDDEN); return; }
+    lv_obj_remove_flag(ic, LV_OBJ_FLAG_HIDDEN);
+    lv_label_set_text(ic, symbol);
+}
+
+// The focus crosshair, the PC app's icon: a ring, and four ticks pointing in
+// from 12, 3, 6 and 9 o'clock to 40% of the way to the centre, D across with a
+// W stroke.  Drawn bare, as the PC app and the web app draw it, centred in a
+// cell that takes the tap, so the whole cell is there to aim at: the Positions
+// screen's, and the detail screen's FOCUS.  The caller sizes and places the
+// cell, which clips: D no more than its height.  The five parts go to parts[],
+// for pos_focus_refresh() to colour.
+static lv_obj_t *make_focus_target(lv_obj_t *parent, int D, int W, lv_obj_t **parts,
+                                   lv_event_cb_t cb, void *udata) {
+    lv_obj_t *cell = lv_obj_create(parent);
+    lv_obj_set_style_bg_opa(cell, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(cell, 0, 0);
+    lv_obj_set_style_radius(cell, 0, 0);
+    lv_obj_set_style_pad_all(cell, 0, 0);
+    lv_obj_remove_flag(cell, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_event_cb(cell, cb, LV_EVENT_CLICKED, udata);
+
+    lv_obj_t *box = lv_obj_create(cell);
+    lv_obj_set_size(box, D, D);
+    lv_obj_center(box);
+    lv_obj_set_style_bg_opa(box, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(box, 0, 0);
+    lv_obj_set_style_pad_all(box, 0, 0);
+    lv_obj_remove_flag(box, (lv_obj_flag_t)(LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE));
+    const int c  = D / 2;
+    const int r  = (D - W) / 2;             // the stroke's centre line
+    const int in = r * 2 / 5;               // where a tick ends, from the centre
+    lv_obj_t *ring = lv_arc_create(box);
+    lv_obj_set_size(ring, D, D);
+    lv_obj_set_pos(ring, 0, 0);
+    lv_arc_set_bg_angles(ring, 0, 360);
+    lv_obj_remove_style(ring, NULL, LV_PART_KNOB);
+    lv_obj_set_style_arc_opa(ring, LV_OPA_TRANSP, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_width(ring, W, LV_PART_MAIN);
+    lv_obj_set_style_arc_rounded(ring, false, LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(ring, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_pad_all(ring, 0, 0);
+    lv_obj_remove_flag(ring, LV_OBJ_FLAG_CLICKABLE);
+    parts[0] = ring;
+    // top, right, bottom, left: from the ring's centre line in to `in`
+    const int tx[4] = { c - W / 2, c + in,    c - W / 2, c - r     };
+    const int ty[4] = { c - r,     c - W / 2, c + in,    c - W / 2 };
+    const int tw[4] = { W,         r - in,    W,         r - in    };
+    const int th[4] = { r - in,    W,         r - in,    W         };
+    for (int k = 0; k < 4; k++) {
+        lv_obj_t *t = lv_obj_create(box);
+        lv_obj_set_size(t, tw[k], th[k]);
+        lv_obj_set_pos(t, tx[k], ty[k]);
+        lv_obj_set_style_radius(t, W / 2, 0);
+        lv_obj_set_style_bg_opa(t, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(t, 0, 0);
+        lv_obj_set_style_pad_all(t, 0, 0);
+        lv_obj_remove_flag(t, (lv_obj_flag_t)(LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE));
+        parts[k + 1] = t;
+    }
+    return cell;
+}
+
+static void target_color(lv_obj_t *const *parts, lv_color_t c) {
+    if (!parts[0]) return;
+    lv_obj_set_style_arc_color(parts[0], c, LV_PART_MAIN);
+    for (int k = 1; k < 5; k++) lv_obj_set_style_bg_color(parts[k], c, 0);
+}
+
+// One button of the detail screen's row: its icon, then its word, centred
+// together.  The word's label goes to *word.
+static lv_obj_t *make_action_button(lv_obj_t *parent, const char *symbol, const char *txt,
+                                    lv_event_cb_t cb, lv_obj_t **word) {
+    lv_obj_t *btn = lv_button_create(parent);
+    lv_obj_set_style_radius(btn, 6, 0);
+    lv_obj_set_style_pad_all(btn, 0, 0);
+    lv_obj_set_flex_flow(btn, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(btn, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(btn, 7, 0);
+    if (cb) lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, nullptr);
+    lv_obj_t *ic = lv_label_create(btn);
+    lv_label_set_text(ic, symbol);
+    lv_obj_t *lb = lv_label_create(btn);
+    lv_label_set_text(lb, txt);
+    if (word) *word = lb;
+    return btn;
 }
 
 static void make_hdivider(lv_obj_t *parent, int y) {
@@ -769,9 +886,13 @@ static void build_top_bar(lv_obj_t *screen, int active_tab) {
 #define FOCUS_FLASH_MS  400
 
 static void pos_focus_refresh(int i) {
-    if (i < 0 || i >= 5 || !_pos_focus[i]) return;
+    if (i < 0 || i >= 5) return;
     bool ready = _cam[i].connected && _cam[i].cam_linked;
     lv_color_t c = lv_color_hex(!ready ? C_FOCUS_OFF : _pos_focus_sent[i] ? C_FOCUS_SENT : C_FOCUS_READY);
+    // The detail screen's FOCUS wears the same target, for the camera it shows,
+    // so a press flashes it green there too.
+    if (i == _detail_cam) target_color(_det_focus_part, c);
+    if (!_pos_focus[i]) return;
     lv_obj_set_style_arc_color(_pos_focus_part[i][0], c, LV_PART_MAIN);
     for (int k = 1; k < 5; k++) lv_obj_set_style_bg_color(_pos_focus_part[i][k], c, 0);
 }
@@ -1135,50 +1256,11 @@ static void build_positions_screen() {
         // 6 and 9 o'clock to 40% of the way to the centre — drawn bare as the
         // PC app and the web app draw it, with the whole cell to aim at.
         {
-            lv_obj_t *cell = lv_obj_create(row);
+            lv_obj_t *cell = make_focus_target(row, 44, 4, _pos_focus_part[i],   // diameter, stroke
+                                               ev_pos_focus, (void *)(uintptr_t)i);
             lv_obj_set_size(cell, BTN_W, BTN_H);
             lv_obj_set_pos(cell, 10 * (BTN_W + BTN_GAP), (ROW_H - 8 - BTN_H) / 2);
-            lv_obj_set_style_bg_opa(cell, LV_OPA_TRANSP, 0);
-            lv_obj_set_style_border_width(cell, 0, 0);
-            lv_obj_set_style_radius(cell, 0, 0);
-            lv_obj_set_style_pad_all(cell, 0, 0);
-            lv_obj_remove_flag(cell, LV_OBJ_FLAG_SCROLLABLE);
-            lv_obj_add_event_cb(cell, ev_pos_focus, LV_EVENT_CLICKED, (void *)(uintptr_t)i);
             _pos_focus[i] = cell;
-
-            const int D  = 44, W = 4;               // ring diameter, stroke
-            const int cx = BTN_W / 2, cy = BTN_H / 2;
-            const int r  = (D - W) / 2;             // the stroke's centre line
-            const int in = r * 2 / 5;               // where a tick ends, from the centre
-            lv_obj_t *ring = lv_arc_create(cell);
-            lv_obj_set_size(ring, D, D);
-            lv_obj_set_pos(ring, cx - D / 2, cy - D / 2);
-            lv_arc_set_bg_angles(ring, 0, 360);
-            lv_obj_remove_style(ring, NULL, LV_PART_KNOB);
-            lv_obj_set_style_arc_opa(ring, LV_OPA_TRANSP, LV_PART_INDICATOR);
-            lv_obj_set_style_arc_width(ring, W, LV_PART_MAIN);
-            lv_obj_set_style_arc_rounded(ring, false, LV_PART_MAIN);
-            lv_obj_set_style_bg_opa(ring, LV_OPA_TRANSP, 0);
-            lv_obj_set_style_pad_all(ring, 0, 0);
-            lv_obj_remove_flag(ring, LV_OBJ_FLAG_CLICKABLE);
-            _pos_focus_part[i][0] = ring;
-
-            // top, right, bottom, left: from the ring's centre line in to `in`
-            const int tx[4] = { cx - W / 2, cx + in,    cx - W / 2, cx - r     };
-            const int ty[4] = { cy - r,     cy - W / 2, cy + in,    cy - W / 2 };
-            const int tw[4] = { W,          r - in,     W,          r - in     };
-            const int th[4] = { r - in,     W,          r - in,     W          };
-            for (int k = 0; k < 4; k++) {
-                lv_obj_t *t = lv_obj_create(cell);
-                lv_obj_set_size(t, tw[k], th[k]);
-                lv_obj_set_pos(t, tx[k], ty[k]);
-                lv_obj_set_style_radius(t, W / 2, 0);
-                lv_obj_set_style_bg_opa(t, LV_OPA_COVER, 0);
-                lv_obj_set_style_border_width(t, 0, 0);
-                lv_obj_set_style_pad_all(t, 0, 0);
-                lv_obj_remove_flag(t, (lv_obj_flag_t)(LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE));
-                _pos_focus_part[i][k + 1] = t;
-            }
             pos_focus_refresh(i);
         }
 
@@ -1235,6 +1317,7 @@ static void destroy_detail_screen() {
     det_cancel_set();
     det_cancel_clear();              // kills _clear_timer, resets _det_clear_confirm
     det_run_msg_cancel();            // its timer would write to a deleted label
+    det_run_press_cancel();          // and so would a hold's
     lv_obj_delete(_scr_detail);
     _scr_detail    = nullptr;
     _det_hdr       = nullptr;
@@ -1246,6 +1329,10 @@ static void destroy_detail_screen() {
     _det_clear_lbl = nullptr;
     _det_run_btn   = nullptr;
     _det_run_lbl   = nullptr;
+    // FOCUS too: it used to be left pointing at the deleted screen, and a
+    // camera pairing or dropping while the Config screen was up wrote to it.
+    _det_focus_btn = nullptr;
+    for (int k = 0; k < 5; k++) _det_focus_part[k] = nullptr;
     _det_pt_dial   = {};
     _det_sl_dial   = {};
     _hsl_sl        = {};
@@ -1484,7 +1571,8 @@ static void flush_jog() {
 
 static void det_cancel_set() {
     _det_set_pending = false;
-    det_btn_look(_det_set_btn, DET_LOOK_IDLE);
+    det_btn_look(_det_set_btn, DET_LOOK_SET);
+    det_btn_icon(_det_set_btn, LV_SYMBOL_SAVE);
     if (_det_set_lbl) lv_label_set_text(_det_set_lbl, "SET");
 }
 
@@ -1493,10 +1581,12 @@ static void det_cancel_clear() {
     _det_clear_confirm = false;
     _det_clear_mask    = 0;
     if (_det_clear_lbl) lv_label_set_text(_det_clear_lbl, "CLEAR");
-    det_btn_look(_det_clear_btn, DET_LOOK_IDLE);
+    det_btn_look(_det_clear_btn, DET_LOOK_QUIET);
+    det_btn_icon(_det_clear_btn, LV_SYMBOL_TRASH);
     // Restore SET button from CANCEL back to its normal state
     if (_det_set_lbl) lv_label_set_text(_det_set_lbl, "SET");
-    det_btn_look(_det_set_btn, DET_LOOK_IDLE);
+    det_btn_look(_det_set_btn, DET_LOOK_SET);
+    det_btn_icon(_det_set_btn, LV_SYMBOL_SAVE);
     refresh_detail_slots();
 }
 
@@ -1508,19 +1598,23 @@ static void det_update_calib_ui() {
         case 1:   // moving to A (rare — slider already at home when calibration starts)
             lv_label_set_text(_det_set_lbl, "MOVING...");
             det_btn_look(_det_set_btn, DET_LOOK_ARMED);
+            det_btn_icon(_det_set_btn, nullptr);
             break;
         case 3:   // slider moving to B — press SET when it stops
             lv_label_set_text(_det_set_lbl, "MOVING...");
             det_btn_look(_det_set_btn, DET_LOOK_ARMED);
+            det_btn_icon(_det_set_btn, nullptr);
             break;
         case 2:   // arrived at A — user aims and presses SET
         case 4:   // arrived at B — user aims and presses SET
             lv_label_set_text(_det_set_lbl, "SET");
             det_btn_look(_det_set_btn, DET_LOOK_READY);
+            det_btn_icon(_det_set_btn, LV_SYMBOL_SAVE);
             break;
         default:  // idle — the normal SET button
             lv_label_set_text(_det_set_lbl, "SET");
-            det_btn_look(_det_set_btn, DET_LOOK_IDLE);
+            det_btn_look(_det_set_btn, DET_LOOK_SET);
+            det_btn_icon(_det_set_btn, LV_SYMBOL_SAVE);
             break;
     }
 }
@@ -1745,6 +1839,7 @@ static void det_switch_cam(uint8_t idx) {
 
     _detail_refresh_focus();   // the new camera may not have one paired
     det_run_msg_cancel();      // a refusal on RUN was about the last camera
+    det_run_press_cancel();    // and so was a press on it
     det_refresh_run();         // and RUN shows this one's run
 
     // Highlight active camera button; reset all others.
@@ -1948,6 +2043,7 @@ static void ev_detail_set(lv_event_t *e) {
                 _det_set_pending = true;
                 if (_det_set_lbl) lv_label_set_text(_det_set_lbl, "SELECT");
                 det_btn_look(_det_set_btn, DET_LOOK_ARMED);
+                det_btn_icon(_det_set_btn, nullptr);
             }
         } else if (_calib_state == 2) {
             // Arrived at slider end A — record point A, camera will move to end B.
@@ -1991,75 +2087,266 @@ static void _detail_refresh_focus() {
     bool show = _cam[_detail_cam].cam_linked;
     if (show) lv_obj_remove_flag(_det_focus_btn, LV_OBJ_FLAG_HIDDEN);
     else      lv_obj_add_flag(_det_focus_btn,    LV_OBJ_FLAG_HIDDEN);
+    pos_focus_refresh(_detail_cam);   // its target: red, green a moment after a press
 }
 
 // ── RUN — the web app's and the PC app's, run BY THE MOUNT ─────────────────
-// One tap starts this camera's run — its stored positions in turn, or on a
-// look-at mount the slider back and forth following its subject — and another
-// stops it.  What a tap does is shared/disp_run.h's decision, the web app's
-// own.  The button shows what the MOUNT reports (UPDATE_CAM's seventh byte),
-// not what was last tapped, so a run started from the PC app, a phone or the
-// mount's own screen shows here too.  A tap that cannot start one says why on
-// the button for a moment: the display has no toasts, and the eye is there.
-#define RUN_MSG_MS  1500
+// HELD for RUN_HOLD_MS, RUN starts this camera's run — its stored positions in
+// turn, or on a look-at mount the slider back and forth following its subject;
+// a TAP stops it.  The hold is so that a brush of the screen in the middle of
+// an event cannot set a camera moving (asked for 2026-12-04): the button fills
+// from the left and counts the seconds down, and letting go early sends
+// nothing and says to hold.  Stopping stays one tap, as a stop should.
+//
+// What a press is for is shared/disp_run.h's decision, the web app's own: made
+// when the finger comes down, and again when the hold completes — five seconds
+// is long enough for the camera to drop off, or for its run to be started from
+// somewhere else.  The button shows what the MOUNT reports (UPDATE_CAM's
+// seventh byte), not what was pressed, so a run started from the PC app, a
+// phone or the mount's own screen shows here too.  A press that cannot start
+// one says why on the button at once: the display has no toasts, and the eye
+// is there.
+#define RUN_HOLD_MS   5000   // RUN held this long starts a run
+#define RUN_LIFT_MS    150   // a lift shorter than this is not letting go (run_hold_tick())
+#define RUN_TICK_MS     30   // the fill's step
+#define RUN_MSG_MS    1500   // a refusal, or the hint after letting go early
+#define RUN_START_MS  3000   // how long "STARTING" waits for the mount's report
 
-static void det_refresh_run() {
-    if (!_det_run_btn || !_det_run_lbl || _detail_cam >= 5) return;
-    if (_run_msg_timer) return;          // a refusal is showing; its timer redraws
-    bool on = disp_run_active(_cam[_detail_cam].run);
-    det_btn_look(_det_run_btn, on ? DET_LOOK_RUNNING : DET_LOOK_IDLE);
-    lv_label_set_text(_det_run_lbl, on ? LV_SYMBOL_STOP " STOP" : "RUN");
+// What the finger on RUN is doing.
+enum class RunPress : uint8_t {
+    NONE,      // nothing, or nothing left to do: its lift sends nothing
+    STOP,      // a run is going: the lift stops it
+    HOLDING,   // filling; at RUN_HOLD_MS the run starts
+};
+static RunPress    _run_press        = RunPress::NONE;
+static lv_timer_t *_run_hold_timer   = nullptr;
+static uint32_t    _run_hold_t0      = 0;       // lv_tick at the press
+static bool        _run_lifted       = false;   // no finger on it since _run_lift_t0
+static uint32_t    _run_lift_t0      = 0;
+static int         _run_hold_left    = -1;      // the seconds shown, redrawn on a change
+static bool        _run_msg_starting = false;   // the message up is "STARTING"
+
+static DispRunDecision det_run_decide(int i) {
+    return disp_run_decide(_cam[i].connected, _cam[i].run, cam_is_look_at(i),
+                           _slots[i].slot_occupied, _active_la_subject[i], _cam[i].sl_preset);
+}
+
+// Why the run cannot start, in the button's words; nullptr for a start or a stop.
+static const char *det_run_why(DispRunAct act) {
+    switch (act) {
+        case DispRunAct::OFFLINE:      return "OFFLINE";
+        case DispRunAct::OLD_FIRMWARE: return "UPDATE FW";
+        case DispRunAct::TOO_FEW:      return "2+ POSITIONS";
+        case DispRunAct::NO_SUBJECT:   return "NO SUBJECT";
+        default:                       return nullptr;
+    }
+}
+
+// What d says, to camera i: a stop, or a start.  Nothing for a refusal.
+static void det_run_send(int i, const DispRunDecision &d) {
+    if (!_send_cb) return;
+    switch (d.act) {
+        case DispRunAct::STOP:
+            _send_cb(i + 1, CMD_STOP_RUN, nullptr, 0);
+            break;
+        case DispRunAct::START_POSITIONS:
+            _send_cb(i + 1, CMD_START_RUN, nullptr, 0);
+            break;
+        case DispRunAct::START_LOOK_AT:
+            _send_cb(i + 1, CMD_START_LOOK_AT_MOVE, d.payload, (uint8_t)sizeof(d.payload));
+            break;
+        default:
+            break;
+    }
 }
 
 static void run_msg_end(lv_timer_t *) {
-    _run_msg_timer = nullptr;            // one-shot: LVGL deletes it after this
+    _run_msg_timer    = nullptr;         // one-shot: LVGL deletes it after this
+    _run_msg_starting = false;
     det_refresh_run();
 }
 
 static void det_run_msg_cancel() {
     if (_run_msg_timer) { lv_timer_delete(_run_msg_timer); _run_msg_timer = nullptr; }
+    _run_msg_starting = false;
 }
 
-static void det_run_refuse(const char *why) {
+// Something on RUN for ms, in place of what the mount reports; then its timer
+// redraws from the report.
+static void det_run_msg(const char *txt, const BtnLook &look, uint32_t ms, bool starting) {
     if (!_det_run_btn || !_det_run_lbl) return;
     det_run_msg_cancel();
-    det_btn_look(_det_run_btn, DET_LOOK_IDLE);
-    lv_label_set_text(_det_run_lbl, why);
-    _run_msg_timer = lv_timer_create(run_msg_end, RUN_MSG_MS, nullptr);
+    det_btn_look(_det_run_btn, look);
+    det_btn_icon(_det_run_btn, nullptr);
+    lv_label_set_text(_det_run_lbl, txt);
+    _run_msg_starting = starting;
+    _run_msg_timer = lv_timer_create(run_msg_end, ms, nullptr);
     lv_timer_set_repeat_count(_run_msg_timer, 1);
 }
 
-static void ev_detail_run(lv_event_t *) {
-    int i = _detail_cam;
-    if (i >= 5 || _calib_state != 0) return;   // not while a subject is being set up
-    // RUN, SET and CLEAR exclude one another, as on the web app.
-    det_cancel_set();
-    det_cancel_clear();
-    DispRunDecision d = disp_run_decide(_cam[i].connected, _cam[i].run,
-                                        cam_is_look_at(i), _slots[i].slot_occupied,
-                                        _active_la_subject[i], _cam[i].sl_preset);
-    const char *why = nullptr;
-    switch (d.act) {
-        case DispRunAct::STOP:
-            if (_send_cb) _send_cb(i + 1, CMD_STOP_RUN, nullptr, 0);
-            break;
-        case DispRunAct::START_POSITIONS:
-            if (_send_cb) _send_cb(i + 1, CMD_START_RUN, nullptr, 0);
-            break;
-        case DispRunAct::START_LOOK_AT:
-            if (_send_cb) _send_cb(i + 1, CMD_START_LOOK_AT_MOVE, d.payload,
-                                   (uint8_t)sizeof(d.payload));
-            break;
-        case DispRunAct::OFFLINE:      why = "OFFLINE";      break;
-        case DispRunAct::OLD_FIRMWARE: why = "UPDATE FW";    break;
-        case DispRunAct::TOO_FEW:      why = "2+ POSITIONS"; break;
-        case DispRunAct::NO_SUBJECT:   why = "NO SUBJECT";   break;
+// Grey, for a moment: why a run cannot start, or that RUN has to be held.
+static void det_run_refuse(const char *why) { det_run_msg(why, DET_LOOK_IDLE, RUN_MSG_MS, false); }
+
+// The fill off and its timer gone; the caller says what the button shows next.
+static void det_run_hold_end() {
+    if (_run_hold_timer) { lv_timer_delete(_run_hold_timer); _run_hold_timer = nullptr; }
+    if (_det_run_btn) lv_obj_set_style_bg_grad_dir(_det_run_btn, LV_GRAD_DIR_NONE, 0);
+    _run_hold_left = -1;
+}
+
+// The hold so far: ms of RUN_HOLD_MS, filled from the left in C_GREEN, and the
+// seconds still to go.
+static void det_run_hold_draw(uint32_t ms) {
+    if (!_det_run_btn || !_det_run_lbl) return;
+    int32_t at = (int32_t)(ms * 255 / RUN_HOLD_MS);    // both stops at one place: a hard edge
+    lv_obj_set_style_bg_main_stop(_det_run_btn, at, 0);
+    lv_obj_set_style_bg_grad_stop(_det_run_btn, at, 0);
+    int left = (int)((RUN_HOLD_MS - ms + 999) / 1000);
+    if (left > 0 && left != _run_hold_left) {
+        _run_hold_left = left;
+        lv_label_set_text_fmt(_det_run_lbl, "HOLD %d", left);
     }
-    if (why) det_run_refuse(why);
-    // A start or a stop changes nothing on screen yet: the button follows the
-    // mount's report, within a status.
+}
+
+// Held to the end: the run starts, decided again first.
+static void det_run_hold_done() {
+    det_run_hold_end();
+    _run_press = RunPress::NONE;         // the lift that follows sends nothing
+    int i = _detail_cam;
+    if (i >= 5) return;
+    DispRunDecision d = det_run_decide(i);
+    const char *why = det_run_why(d.act);
+    if (d.act == DispRunAct::START_POSITIONS || d.act == DispRunAct::START_LOOK_AT) {
+        det_run_send(i, d);
+        // Solid green until the mount reports the run, or for RUN_START_MS if
+        // it never does, and then RUN again: it is not running.
+        det_run_msg("STARTING", DET_LOOK_READY, RUN_START_MS, true);
+    } else if (why) {
+        det_run_refuse(why);
+    } else {
+        det_refresh_run();               // started from somewhere else: STOP
+    }
+    Serial.printf("[DISP] RUN on CAM %d: held %d s, %s\n", i + 1, RUN_HOLD_MS / 1000,
+                  why ? why : d.act == DispRunAct::STOP ? "already running" : "start sent");
+}
+
+// Every RUN_TICK_MS while RUN is held.  The finger's lifts come from
+// ev_detail_run(); one shorter than RUN_LIFT_MS is not letting go, because the
+// S3's touch library reports a frame the GT911 has not finished as no touch at
+// all, and that must not throw away five seconds of holding.  While the finger
+// is up the fill waits, so letting go never shows it full.
+static void run_hold_tick(lv_timer_t *) {
+    // A hold whose button has gone, or has left the screen — BACK, or the
+    // camera dropping off (DISCONNECT_RETURN), which only hide it — is over,
+    // and so is its press: left HOLDING, the next press on RUN would be taken
+    // for it, and a camera back within the five seconds would start unseen.
+    if (_run_press != RunPress::HOLDING || !_det_run_btn || lv_scr_act() != _scr_detail) {
+        det_run_press_cancel();
+        return;
+    }
+    // How long the finger has been down: until the lift, while it is up.
+    uint32_t down = _run_lifted ? _run_lift_t0 - _run_hold_t0 : lv_tick_elaps(_run_hold_t0);
+    if (down >= RUN_HOLD_MS) { det_run_hold_done(); return; }
+    if (_run_lifted && lv_tick_elaps(_run_lift_t0) >= RUN_LIFT_MS) {   // let go: nothing starts
+        det_run_hold_end();
+        _run_press = RunPress::NONE;
+        char hint[16];
+        snprintf(hint, sizeof(hint), "HOLD %d SEC", RUN_HOLD_MS / 1000);
+        det_run_refuse(hint);
+        Serial.printf("[DISP] RUN on CAM %d: let go after %lu ms, nothing sent\n",
+                      _detail_cam + 1, (unsigned long)down);
+        return;
+    }
+    det_run_hold_draw(down);
+}
+
+static void det_run_hold_start() {
+    det_run_msg_cancel();
+    _run_press     = RunPress::HOLDING;
+    _run_hold_t0   = lv_tick_get();
+    _run_lifted    = false;
+    _run_hold_left = -1;
+    // C_GREEN from the left over RUN's own dark green; the word and the icon
+    // white on both.
+    det_btn_look(_det_run_btn, DET_LOOK_HOLD);
+    det_btn_icon(_det_run_btn, LV_SYMBOL_REFRESH);
+    lv_obj_set_style_bg_grad_color(_det_run_btn, lv_color_hex(DET_LOOK_RUN.bg), 0);
+    lv_obj_set_style_bg_grad_dir(_det_run_btn, LV_GRAD_DIR_HOR, 0);
+    det_run_hold_draw(0);
+    _run_hold_timer = lv_timer_create(run_hold_tick, RUN_TICK_MS, nullptr);
+}
+
+// Whatever the finger on RUN was doing is over and sends nothing: a camera
+// switch, or the screen going.
+static void det_run_press_cancel() {
+    det_run_hold_end();
+    _run_press = RunPress::NONE;
+}
+
+static void det_refresh_run() {
+    if (!_det_run_btn || !_det_run_lbl || _detail_cam >= 5) return;
+    bool on = disp_run_active(_cam[_detail_cam].run);
+    if (_run_press == RunPress::HOLDING) {
+        if (!on) return;                 // nothing new to show: the hold carries on
+        // Started from somewhere else under the finger: the hold has nothing
+        // left to start, and its lift must not stop what it did not start.
+        det_run_press_cancel();
+    }
+    if (_run_msg_timer) {
+        // A refusal or the hint has its moment; "STARTING" gives way to the
+        // run it was waiting for.
+        if (!(_run_msg_starting && on)) return;
+        det_run_msg_cancel();
+    }
+    det_btn_look(_det_run_btn, on ? DET_LOOK_RUNNING : DET_LOOK_RUN);
+    det_btn_icon(_det_run_btn, on ? LV_SYMBOL_STOP : LV_SYMBOL_REFRESH);
+    lv_label_set_text(_det_run_lbl, on ? "STOP" : "RUN");
+}
+
+// RUN's press, lift, and lost press (LVGL taking a press away, as a screen
+// change does).  Never the click: a hold starts a run on its own timer
+// (run_hold_tick()), and a tap's stop goes on the lift.
+static void ev_detail_run(lv_event_t *e) {
+    lv_event_code_t code = lv_event_get_code(e);
+    int i = _detail_cam;
+    if (code == LV_EVENT_PRESSED) {
+        if (_run_press == RunPress::HOLDING) {   // back within RUN_LIFT_MS: the same hold
+            _run_lifted = false;
+            return;
+        }
+        det_run_press_cancel();
+        if (i >= 5 || _calib_state != 0) return;   // not while a subject is being set up
+        // RUN, SET and CLEAR exclude one another, as on the web app.
+        det_cancel_set();
+        det_cancel_clear();
+        DispRunDecision d = det_run_decide(i);
+        const char *why = det_run_why(d.act);
+        if (d.act == DispRunAct::STOP) {
+            _run_press = RunPress::STOP;           // one tap: it goes on the lift
+        } else if (why) {
+            det_run_refuse(why);                   // at once, not after the hold
+            Serial.printf("[DISP] RUN on CAM %d: %s\n", i + 1, why);
+        } else {
+            det_run_hold_start();
+        }
+        return;
+    }
+    // The finger up.  A hold's lift is run_hold_tick()'s to judge.
+    if (_run_press == RunPress::HOLDING) {
+        if (!_run_lifted) { _run_lifted = true; _run_lift_t0 = lv_tick_get(); }
+        return;
+    }
+    if (_run_press != RunPress::STOP) return;
+    _run_press = RunPress::NONE;
+    if (code != LV_EVENT_RELEASED || i >= 5) return;   // a lost press stops nothing
+    // Decided again: a run that has ended meanwhile must not be started by the
+    // tap that was meant to stop it.
+    DispRunDecision d = det_run_decide(i);
+    if (d.act == DispRunAct::STOP) det_run_send(i, d);
+    // The stop changes nothing on screen yet: the button follows the mount's
+    // report, within a status.
     Serial.printf("[DISP] RUN on CAM %d: %s\n", i + 1,
-                  why ? why : d.act == DispRunAct::STOP ? "stop sent" : "start sent");
+                  d.act == DispRunAct::STOP ? "stop sent" : "had already stopped");
 }
 
 static void ev_detail_clear(lv_event_t *e) {
@@ -2070,10 +2357,12 @@ static void ev_detail_clear(lv_event_t *e) {
         _det_clear_mask    = 0;
         lv_label_set_text(_det_clear_lbl, "CONTINUE?");
         det_btn_look(_det_clear_btn, DET_LOOK_CLEAR);
+        det_btn_icon(_det_clear_btn, nullptr);
         det_cancel_set();   // cancel any in-progress SET mode
         // Repurpose SET button as CANCEL for clear mode
         if (_det_set_lbl) lv_label_set_text(_det_set_lbl, "CANCEL");
         det_btn_look(_det_set_btn, DET_LOOK_IDLE);
+        det_btn_icon(_det_set_btn, LV_SYMBOL_CLOSE);
         // 8-second safety timeout in case the operator walks away
         if (_clear_timer) lv_timer_delete(_clear_timer);
         _clear_timer = lv_timer_create(clear_timer_cb, 8000, nullptr);
@@ -2523,7 +2812,7 @@ static void build_config_screen() {
 //
 //  y=  0  Header: [← Back]  CAM N                               h=50
 //  y= 58  10 position buttons  (w=70, gap=8, left_margin=14)    h=70
-//  y=180  [SET]  [CLEAR]  centred                               h=40
+//  y=180  FOCUS (x=70)  CLEAR SET (x=282, 408)  RUN (x=625)     h=40
 //  y=248  Right joy label "PAN / TILT" (x=590)                  h=14
 //  y=260  Speed dials: PT (x=270) SL (x=410)                   h=120
 //  y=266  "ZOOM" label (x=10)  Right joy (x=590, PAN/TILT)     h=14/180
@@ -2685,26 +2974,30 @@ static void build_detail_screen() {
         _det_pos_btn[s] = btn;
     }
 
-    // ── CLEAR + SET ───────────────────────────────────────────────
-    // centred: (800 - (110+16+110)) / 2 = 282
-    // CLEAR, RUN, SET: the web app's row, in its order and its colours.
-    _det_clear_btn = make_button(_scr_detail, "CLEAR", C_SURF2, ev_detail_clear);
+    // ── CLEAR + SET, and RUN ──────────────────────────────────────
+    // CLEAR and SET centred together: (800 - (110+16+110)) / 2 = 282; RUN over
+    // the PAN / TILT stick (DET_RUN_X).  A colour and an icon each (see
+    // DET_LOOK_*); FOCUS, the fourth, is built further down.
+    _det_clear_btn = make_action_button(_scr_detail, LV_SYMBOL_TRASH, "CLEAR", ev_detail_clear,
+                                        &_det_clear_lbl);
     lv_obj_set_size(_det_clear_btn, DET_BTN_W, DET_BTN_H);
     lv_obj_set_pos(_det_clear_btn, DET_CLEAR_X, DET_BTN_Y);
-    _det_clear_lbl = lv_obj_get_child(_det_clear_btn, 0);
-    det_btn_look(_det_clear_btn, DET_LOOK_IDLE);
+    det_btn_look(_det_clear_btn, DET_LOOK_QUIET);
 
-    _det_run_btn = make_button(_scr_detail, "RUN", C_SURF2, ev_detail_run);
+    // RUN acts on the press and the lift, not the click (ev_detail_run()).
+    _det_run_btn = make_action_button(_scr_detail, LV_SYMBOL_REFRESH, "RUN", nullptr,
+                                      &_det_run_lbl);
+    for (lv_event_code_t c : { LV_EVENT_PRESSED, LV_EVENT_RELEASED, LV_EVENT_PRESS_LOST })
+        lv_obj_add_event_cb(_det_run_btn, ev_detail_run, c, nullptr);
     lv_obj_set_size(_det_run_btn, DET_BTN_W, DET_BTN_H);
     lv_obj_set_pos(_det_run_btn, DET_RUN_X, DET_BTN_Y);
-    _det_run_lbl = lv_obj_get_child(_det_run_btn, 0);
-    det_btn_look(_det_run_btn, DET_LOOK_IDLE);
+    det_btn_look(_det_run_btn, DET_LOOK_RUN);
 
-    _det_set_btn = make_button(_scr_detail, "SET", C_SURF2, ev_detail_set);
+    _det_set_btn = make_action_button(_scr_detail, LV_SYMBOL_SAVE, "SET", ev_detail_set,
+                                      &_det_set_lbl);
     lv_obj_set_size(_det_set_btn, DET_BTN_W, DET_BTN_H);
     lv_obj_set_pos(_det_set_btn, DET_SET_X, DET_BTN_Y);
-    _det_set_lbl = lv_obj_get_child(_det_set_btn, 0);
-    det_btn_look(_det_set_btn, DET_LOOK_IDLE);
+    det_btn_look(_det_set_btn, DET_LOOK_SET);
 
     // ── Speed dials ───────────────────────────────────────────────
     // Two 120×120 arcs centred between the joysticks (x=190-590 free).
@@ -2730,22 +3023,24 @@ static void build_detail_screen() {
     // ── Right joystick label + widget (PAN / TILT) ───────────────
     lv_obj_t *jlbl_pt = make_label(_scr_detail, "PAN / TILT", &lv_font_montserrat_12, C_DIM);
     lv_obj_set_size(jlbl_pt, JOY_SIZE, 14);
-    lv_obj_set_pos(jlbl_pt, 590, 248);
+    lv_obj_set_pos(jlbl_pt, JOY_PT_X, 248);
     lv_obj_set_style_text_align(jlbl_pt, LV_TEXT_ALIGN_CENTER, 0);
 
     // JOY_SIZE=180 → joy ends at y=266+180=446, within 480px screen ✓
-    build_joystick_widget(_scr_detail, 590, 266, &_joy_pt,
+    build_joystick_widget(_scr_detail, JOY_PT_X, 266, &_joy_pt,
                           ev_joy_pt_pressing, ev_joy_pt_release);
 
     // ── FOCUS — only with a camera paired ────────────────────────
-    // On the CLEAR / SET row and the same size as them, so the three read as
-    // one row of buttons; centred on the ZOOM column below it, so it is
+    // The Positions screen's crosshair, bare — no box and no word (asked for
+    // 2026-12-03): red, green for a moment after a press.  As tall as the
+    // buttons beside it and in a cell their size, on their line, the whole of
+    // which takes the tap; centred on the ZOOM column below it, so it is
     // obviously the camera's control and not a third position button.
     // Hidden rather than greyed when no camera is paired: there is nothing to
     // focus, and a disabled button invites a press and a question about why
     // nothing happened.
-    _det_focus_btn = make_button(_scr_detail, "FOCUS", C_SURF2, ev_detail_focus);
-    det_btn_look(_det_focus_btn, DET_LOOK_IDLE);
+    _det_focus_btn = make_focus_target(_scr_detail, DET_BTN_H, 4, _det_focus_part,
+                                       ev_detail_focus, nullptr);
     lv_obj_set_size(_det_focus_btn, DET_BTN_W, DET_BTN_H);
     lv_obj_set_pos(_det_focus_btn, HSL_X + (HSL_W - DET_BTN_W) / 2, DET_BTN_Y);
     lv_obj_add_flag(_det_focus_btn, LV_OBJ_FLAG_HIDDEN);

@@ -105,8 +105,8 @@ print(f"   4 bytes -> no button; cf is byte 5 of {m.group(1)}            OK")
 # ---- 4. the button appears and disappears with the camera ------------------
 print("\n4. the button:")
 disp = code_only(DISP)
-assert '_det_focus_btn = make_button(_scr_detail, "FOCUS", C_SURF2, ev_detail_focus);' in disp, \
-    "the Focus button is gone"
+assert re.search(r'_det_focus_btn = make_focus_target\(_scr_detail, [^;]*ev_detail_focus, nullptr\);',
+                 disp), "the Focus button is gone"
 assert "lv_obj_add_flag(_det_focus_btn, LV_OBJ_FLAG_HIDDEN);" in disp, \
     "the button is not hidden at build time, so it shows before any camera has\n" \
     "    reported and disappears a moment later"
@@ -115,15 +115,21 @@ print("   built hidden                                       OK")
 # Where it sits, computed rather than described. The line above used to SAY
 # "above the zoom slider" and assert nothing of the kind, so the button could be
 # moved anywhere and this file would still have congratulated it.
-# The row's x positions are derived from one another (CLEAR / RUN / SET either
-# side of the centre line), so each is evaluated in order, C's integer division
-# and all.
-DEFS = {}
-for _name in ("HSL_X", "HSL_W", "DET_BTN_W", "DET_BTN_H", "DET_BTN_Y",
-              "DET_BTN_GAP", "DET_RUN_X", "DET_CLEAR_X", "DET_SET_X"):
+# The row's x positions are derived from one another and from the stick (CLEAR
+# and SET either side of the centre line, RUN over the PAN / TILT stick), so
+# each is evaluated once those it is written in terms of are, C's integer
+# division and all.
+DEFS, _todo = {}, {}
+for _name in ("JOY_SIZE", "JOY_PT_X", "HSL_X", "HSL_W", "DET_BTN_W", "DET_BTN_H",
+              "DET_BTN_Y", "DET_BTN_GAP", "DET_CLEAR_X", "DET_SET_X", "DET_RUN_X"):
     _m = re.search(rf"^#define\s+{_name}\s+(.+?)\s*(?://.*)?$", DISP, re.M)
     assert _m, f"the layout constant {_name} is gone"
-    DEFS[_name] = int(eval(_m.group(1).replace("/", "//"), {}, dict(DEFS)))
+    _todo[_name] = _m.group(1)
+while _todo:
+    _ready = [n for n, e in _todo.items() if set(re.findall(r"\b[A-Z_][A-Z0-9_]+\b", e)) <= set(DEFS)]
+    assert _ready, f"the layout constants {sorted(_todo)} are written in terms of something else"
+    for _name in _ready:
+        DEFS[_name] = int(eval(_todo.pop(_name).replace("/", "//"), {}, dict(DEFS)))
 
 
 def geom(name, kind):
@@ -216,5 +222,54 @@ assert "_detail_cam < 0" not in disp, \
 assert "_detail_cam < 5" in ev and "i < 0 || i >= 5" in guard, \
     "nothing bounds the camera index"
 print("   bounded by an index test that can actually fail     OK")
+
+# ---- 6. it is the Positions screen's crosshair, bare ------------------------
+print("\n6. how it looks:")
+# Asked for on 2026-12-03: the row's four grey buttons read alike in the middle
+# of an event, and FOCUS was to be "the red circle / target symbol we've been
+# using" — then to "stand alone, ie no box, no text".  One helper,
+# make_focus_target(), makes it and the Positions crosshair, so they cannot
+# drift apart.
+mk = disp[disp.index("static lv_obj_t *make_focus_target("):]
+mk = mk[:mk.index("\n}")]
+assert "make_focus_target(row, 44, 4, _pos_focus_part[i]," in disp, \
+    "the Positions crosshair is no longer make_focus_target()'s"
+m = re.search(r"_det_focus_btn = make_focus_target\(_scr_detail, ([^,]+), ([^,]+), "
+              r"_det_focus_part,", disp)
+assert m, "FOCUS is no longer make_focus_target()'s"
+for bare in ("lv_obj_set_style_bg_opa(cell, LV_OPA_TRANSP, 0);",
+             "lv_obj_set_style_border_width(cell, 0, 0);"):
+    assert bare in mk, f"the crosshair is drawn on a box: no {bare}"
+assert "lv_label_create" not in mk and '"FOCUS"' not in disp, "FOCUS has a word again"
+d = int(eval(m.group(1).replace("/", "//"), {}, dict(DEFS)))
+assert d <= fh, f"the target is {d} across in a cell {fh} high, which clips it"
+print(f"   bare, {d} across in its {fw}x{fh} cell, as on Positions    OK")
+
+# A press flashes it green, as it flashes the crosshair: both are coloured by
+# pos_focus_refresh().  The detail target's colouring has to come before the
+# return for a missing Positions row, because the Positions screen is torn
+# down whenever the detail screen is up, so it would never flash at all.
+pfr = disp[disp.index("static void pos_focus_refresh(int i)"):]
+pfr = pfr[:pfr.index("\n}")]
+mine = pfr.find("if (i == _detail_cam) target_color(_det_focus_part, c);")
+assert mine >= 0, "the press colours the crosshair and not the button"
+assert mine < pfr.index("if (!_pos_focus[i]) return;"), \
+    "the button is coloured only while the Positions screen exists, which it never\n" \
+    "    does with the detail screen up: it would never flash"
+assert "pos_focus_refresh(_detail_cam);" in refresh, \
+    "switching camera or a link change leaves the target the last camera's colour"
+print("   green for a press, the camera's colour on a switch  OK")
+
+# The screen is deleted for the Positions and Config screens.  The FOCUS
+# pointer used to survive that, and a camera pairing or dropping meanwhile wrote
+# to the deleted button; the target's parts would do the same.
+gone = disp[disp.index("static void destroy_detail_screen() {"):]
+gone = gone[:gone.index("\n}")]
+assert "_det_focus_btn = nullptr;" in gone and "_det_focus_part[k] = nullptr;" in gone, \
+    "the FOCUS button outlives its screen"
+tc = disp[disp.index("static void target_color("):]
+assert "if (!parts[0]) return;" in tc[:tc.index("\n}")], \
+    "colouring a target that is gone is not a no-op"
+print("   forgotten with its screen                           OK")
 
 print("\nALL CHECKS PASSED")

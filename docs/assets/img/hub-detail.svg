@@ -31,12 +31,20 @@
 <text x="1343.9" y="191" text-anchor="middle" fill="#DCE6F0" font-size="34" font-weight="500">9</text>
 <rect x="1428.6" y="118" width="141.4" height="128" rx="14" fill="#5C6B7E" stroke="#8BB3D6" stroke-width="4.5"/>
 <text x="1499.3" y="191" text-anchor="middle" fill="#DCE6F0" font-size="34" font-weight="500">10</text>
-<rect x="441.0" y="340" width="218" height="68" rx="10" fill="#5C6B7E"/>
-<text x="550.0" y="383" text-anchor="middle" fill="#FFFFFF" font-size="26" font-weight="600" letter-spacing="1.4">CLEAR</text>
-<rect x="691.0" y="340" width="218" height="68" rx="10" fill="#5C6B7E"/>
-<text x="800.0" y="383" text-anchor="middle" fill="#FFFFFF" font-size="26" font-weight="600" letter-spacing="1.4">RUN</text>
-<rect x="941.0" y="340" width="218" height="68" rx="10" fill="#5C6B7E"/>
-<text x="1050.0" y="383" text-anchor="middle" fill="#FFFFFF" font-size="26" font-weight="600" letter-spacing="1.4">SET</text>
+<circle cx="255" cy="374" r="31.5" fill="none" stroke="#FF2D1B" stroke-width="7"/>
+<line x1="255.0" y1="346.0" x2="255.0" y2="357.9" stroke="#FF2D1B" stroke-width="7" stroke-linecap="round"/>
+<line x1="283.0" y1="374.0" x2="271.1" y2="374.0" stroke="#FF2D1B" stroke-width="7" stroke-linecap="round"/>
+<line x1="255.0" y1="402.0" x2="255.0" y2="390.1" stroke="#FF2D1B" stroke-width="7" stroke-linecap="round"/>
+<line x1="227.0" y1="374.0" x2="238.9" y2="374.0" stroke="#FF2D1B" stroke-width="7" stroke-linecap="round"/>
+<rect x="565" y="340" width="218" height="68" rx="10" fill="#5C6B7E" stroke="#8E9AAA" stroke-width="2"/>
+<g fill="none" stroke="#B4BECA" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M 610.5 367.0 H 630.5 M 617.5 367.0 V 364.0 H 623.5 V 367.0 M 613.5 370.0 L 615.0 385.0 H 626.0 L 627.5 370.0 M 618.5 373.0 V 382.0 M 622.5 373.0 V 382.0"/></g>
+<text x="644.5" y="383" fill="#D9E0E8" font-size="26" font-weight="600" letter-spacing="1.4">CLEAR</text>
+<rect x="817" y="340" width="218" height="68" rx="10" fill="#1E4468" stroke="#4DAEFF" stroke-width="4"/>
+<path d="M 885.0 363.0 H 900.0 L 904.0 367.0 V 385.0 H 885.0 Z" fill="#A6D6FF"/><rect x="889.0" y="363.0" width="9" height="6" fill="#1E4468"/><rect x="889.0" y="375.0" width="11" height="7" rx="1" fill="#1E4468"/>
+<text x="918.0" y="383" fill="#FFFFFF" font-size="26" font-weight="600" letter-spacing="1.4">SET</text>
+<rect x="1241" y="340" width="218" height="68" rx="10" fill="#1E4A26" stroke="#74DB78" stroke-width="4"/>
+<g fill="none" stroke="#8CE590" stroke-width="2.6" stroke-linecap="round"><path d="M 1304.0 374.0 A 9 9 0 0 1 1320.8 369.5"/><path d="M 1322.0 374.0 A 9 9 0 0 1 1305.2 378.5"/></g><path d="M 1322.8 373.0 L 1323.8 367.8 L 1317.8 371.2 Z" fill="#8CE590"/><path d="M 1303.2 375.0 L 1302.2 380.2 L 1308.2 376.8 Z" fill="#8CE590"/>
+<text x="1337.0" y="383" fill="#FFFFFF" font-size="26" font-weight="600" letter-spacing="1.4">RUN</text>
 <text x="255.0" y="520" text-anchor="middle" fill="#EAF4F8" font-size="22" font-weight="600" letter-spacing="2">ZOOM</text>
 <rect x="30" y="536" width="450" height="112" rx="18" fill="#5C6B7E"/>
 <rect x="203.0" y="542" width="104" height="100" rx="14" fill="#7FC4F0"/>

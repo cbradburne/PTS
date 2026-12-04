@@ -25,7 +25,10 @@ find "$REPO/libraries/lvgl/src" -name '*.c' -print0 | xargs -0 -n 1 -P 8 sh -c '
         cc -O1 -w -DLV_CONF_INCLUDE_SIMPLE -I"$REPO/libraries" -I"$REPO/libraries/lvgl" -c "$f" -o "$o"
     fi' _
 
-c++ -std=c++17 -O1 -Wno-deprecated-declarations \
+# A test passes its own script in HOST_CFLAGS (render_main.cpp, HOST_SCRIPT) and
+# a name for the program in HOST_BIN, so the screenshots' is left alone.
+BIN="$OUT/${HOST_BIN:-render}"
+c++ -std=c++17 -O1 -Wno-deprecated-declarations ${HOST_CFLAGS:-} \
     -I"$HERE/stubs" -DLV_CONF_INCLUDE_SIMPLE -I"$REPO/libraries" -I"$REPO/libraries/lvgl" \
-    "$HERE/render_main.cpp" "$OUT"/obj/*.o -lz -o "$OUT/render"
-"$OUT/render" "$OUT/shots"
+    "$HERE/render_main.cpp" "$OUT"/obj/*.o -lz -o "$BIN"
+"$BIN" "${1:-$OUT/shots}"
