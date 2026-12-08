@@ -190,6 +190,7 @@ class Cmd(IntEnum):
     NAMES              = 0xAD   # hub→clients: one camera's names, the camera's own first
     NAMES_REV          = 0xAE   # hub→clients, 8B: rev u32 BE + named count + the hub's limits
     HUB_NET            = 0xAF   # hub→clients, 72B: what reached it over the wire, its TCP clients
+    CAM_RECONNECT      = 0xB0   # client→hub→mount, 0-1B: drop + remake the camera BLE link (1 = restart BT)
 
 
 # CMD_HEALTH node_type values (payload byte [0])
@@ -1212,6 +1213,17 @@ def bmd_command(category: int, parameter: int, data_type: int = 0,
     return bytes([0xFF, declared, 0x00, 0x00]) + body
 
 
+def pkt_cam_reconnect(mount_id: int, restart_bluetooth: bool = False) -> bytes:
+    """Drop the mount's camera link and reconnect, keeping the bond.
+
+    With restart_bluetooth the mount restarts its whole Bluetooth stack
+    instead.  The mount does either on its own when the camera stops
+    answering; this is for a camera misbehaving in a way it cannot see.
+    """
+    return build_packet(mount_id, Cmd.CAM_RECONNECT,
+                        b"\x01" if restart_bluetooth else b"")
+
+
 def pkt_cam_autofocus(mount_id: int) -> bytes:
     """Instantaneous autofocus — lens category, parameter 1.
 
@@ -2050,6 +2062,23 @@ MOUNT_EVENT_LINK_RUN_LEN      = 50
 MOUNT_EVENT_LINK_PAYLOAD_LEN  = MOUNT_EVENT_PAYLOAD_LEN + MOUNT_EVENT_LINK_RUN_LEN
 MOUNT_LINK_RUN_MIN_FAILS      = 8
 MOUNT_LINK_T_NEVER            = 0xFFFF
+# The mount's camera BLE link was found dead and dropped to reconnect, or the
+# mount restarted its Bluetooth, or the camera came back (2026-12-08).  The
+# common 14 bytes (only the kind set) and an 11-byte tail; layout in
+# shared/protocol.h by MOUNT_EVENT_CAM_RELINK.
+MOUNT_EVENT_CAM_RELINK        = 7
+MOUNT_EVENT_CAM_TAIL_LEN      = 11
+MOUNT_EVENT_CAM_PAYLOAD_LEN   = MOUNT_EVENT_PAYLOAD_LEN + MOUNT_EVENT_CAM_TAIL_LEN
+MOUNT_CAM_WHY_NO_REPLY        = 1
+MOUNT_CAM_WHY_WRITE_STUCK     = 2
+MOUNT_CAM_WHY_WRITE_REFUSED   = 3
+MOUNT_CAM_WHY_REFRESH         = 4
+MOUNT_CAM_WHY_MANUAL          = 5
+MOUNT_CAM_WHY_NEVER_READY     = 6
+MOUNT_CAM_WHY_TERM_HUNG       = 7
+MOUNT_CAM_ACT_DROPPED         = 1
+MOUNT_CAM_ACT_BT_RESET        = 2
+MOUNT_CAM_ACT_BACK            = 3
 # ...and since 2026-10-05 a tail: the radio around the run (scans the mount's
 # code started and why, the radio leaving its base channel, the WiFi driver's
 # events).  A 64-byte event is the first version, and still reads.
