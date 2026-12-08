@@ -80,6 +80,7 @@
 #include <BLEUtils.h>
 #include <BLESecurity.h>
 #include <host/ble_store.h>
+#include <host/ble_hs.h>
 
 // Published by Blackmagic in the camera's "Developer Information" manual
 // section.  Same Camera Control Protocol the SDI path carries, so a command
@@ -168,6 +169,86 @@ static volatile uint32_t     _bc_drops     = 0;   // the camera link dropped, si
 static uint32_t              _bc_report_ms = 0;
 static uint32_t              _bc_retry_ms  = 0;
 static uint32_t              _bc_since_ms  = 0;
+
+// ---------------------------------------------------------------------------
+// Is the camera still ANSWERING? — the liveness check
+// ---------------------------------------------------------------------------
+// Mount 1, on 24/7, lost control of its camera every few days.  Two weeks of
+// comms.log (2026-11-23 to 12-08) showed its health at "BLE PAIRED
+// (subscribed, camera reporting)" in every sample, the drop counter at 0 and
+// not one CAMERA WRITE FAILED — and switching only the camera off and on fixed
+// it.  So the link stayed up while the camera stopped acting on it, and the
+// mount had no way to notice: it only ever reconnected after a disconnect
+// event, and every write went out with no callback, so the camera's answer
+// was thrown away.
+//
+// Not a write left unanswered: NimBLE drops the link itself when a GATT
+// procedure times out (ble_gattc_timer, 30 s), and that would have moved the
+// drop counter.  So the camera WAS answering — either with an ATT error that
+// nothing read, or with "OK" while doing nothing.  The first is now caught and
+// relinked (CAM_WR_REFUSED_MAX in a row); the second cannot be seen from here
+// at all, which is what the routine refresh and CMD_CAM_RECONNECT are for.
+//
+// Also, every CAM_PROBE_MS on an idle link, the mount reads the camera's
+// status characteristic — a request the camera's own BLE host has to answer,
+// so a link that went deaf while nobody was using it is found then rather
+// than at the next command.  Any ATT answer counts, an error response
+// included; only silence fails.  When a check fails, the link is dropped and
+// the ordinary reconnect takes over, with the bond intact.  If dropping it
+// keeps not helping, the mount restarts its own Bluetooth stack — the "turn BT
+// off and on" — at most once per CAM_RESET_GAP_MS.
+//
+// What this cannot fix: a camera whose Bluetooth has hung inside the camera.
+// Then only the camera's power switch helps, and MOUNT_EVENT_CAM_RELINK in
+// comms.log will show the mount trying and not getting it back.
+#ifndef CAM_PROBE_MS
+#define CAM_PROBE_MS        45000UL   // liveness read, while the link is idle
+#endif
+#define CAM_ANSWER_MS       35000UL   // > NimBLE's own 30 s ATT timeout
+#define CAM_WR_REFUSED_MAX  3         // error answers in a row before a relink
+#define CAM_TERM_WAIT_MS    10000UL   // a drop that has not finished by now hung
+#define CAM_KICKS_BEFORE_RESET 3      // relinks that did not help -> BT restart
+#define CAM_NEVER_READY_MAX 5         // links that connect, never get usable
+#define CAM_RESET_GAP_MS    (30UL * 60UL * 1000UL)
+// Routine refresh: a link up this long, with no command for CAM_REFRESH_IDLE_MS,
+// is dropped and re-made at a quiet moment.  The fault took days to appear, and
+// a fresh connection is what the camera's power switch was really providing.
+// Costs a few seconds of no camera control, never while anyone is using it.
+// CAM_REFRESH_H=0 at build time turns it off.
+#ifndef CAM_REFRESH_H
+#define CAM_REFRESH_H       12
+#endif
+#define CAM_REFRESH_IDLE_MS (10UL * 60UL * 1000UL)
+
+// Writes sent (loop task only) and answered (NimBLE host task only): one
+// writer each, so no lock, and in flight = sent - done.
+static volatile uint32_t _bc_wr_sent      = 0;
+static volatile uint32_t _bc_wr_done      = 0;
+static inline uint32_t bc_wr_pending() { return _bc_wr_sent - _bc_wr_done; }
+static volatile uint32_t _bc_wr_wait_ms   = 0;   // waiting on an answer since
+static volatile uint8_t  _bc_wr_refused   = 0;   // error answers in a row
+static volatile int      _bc_last_err     = 0;   // last status that was a failure
+static volatile bool     _bc_probe_out    = false;
+static volatile uint8_t  _bc_probe_fail   = 0;   // 1 = it timed out
+static uint32_t          _bc_probe_ms     = 0;   // last probe sent / link usable
+static volatile bool     _bc_answered     = false; // since the last relink
+static uint32_t          _bc_last_cmd_ms  = 0;
+static uint32_t          _bc_kick_ms      = 0;   // a drop we asked for, pending
+static uint8_t           _bc_kick_run     = 0;   // relinks with no answer between
+static volatile uint8_t  _bc_never_ready  = 0;   // links lost before usable, in a row
+static volatile bool     _bc_was_ready    = false; // this link reached subscribed
+static uint16_t          _bc_kicks        = 0;
+static uint8_t           _bc_resets       = 0;
+static uint32_t          _bc_reset_ms     = 0;
+static uint32_t          _bc_down_ms      = 0;   // relinking since (0 = not)
+static volatile uint32_t _bc_link_n       = 0;   // usable links since boot
+static uint32_t          _bc_down_link    = 0;   // ...as it stood at the drop
+static volatile bool     _bc_reset_req    = false; // manual BT restart, from any task
+static volatile bool     _bc_kick_req     = false; // manual relink, from any task
+
+// Reported as MOUNT_EVENT_CAM_RELINK; the sketch owns the radio.
+static void (*_bc_event_cb)(const uint8_t *, uint8_t) = nullptr;
+void ble_cam_on_event(void (*cb)(const uint8_t *, uint8_t)) { _bc_event_cb = cb; }
 
 // ---------------------------------------------------------------------------
 // Connect via NimBLE directly, not through BLEClient
@@ -390,6 +471,14 @@ static int bc_on_dsc(uint16_t conn, const struct ble_gatt_error *err,
         int rc = ble_gattc_write_flat(conn, _bc_cccd_handle, on, sizeof(on),
                                       nullptr, nullptr);
         _bc_subscribed = (rc == 0);
+        if (rc == 0) {
+            // Usable.  Starts the liveness clock, and ends any run of links
+            // that never got this far.
+            _bc_was_ready   = true;
+            _bc_never_ready = 0;
+            _bc_link_n      = _bc_link_n + 1;
+            _bc_probe_ms    = millis();
+        }
         // Timed from boot because that is the wait people actually experience —
         // a mount restarts and someone stands watching the camera do nothing.
         // Reported so "it feels like a while" can be checked against a number.
@@ -460,11 +549,81 @@ static int bc_on_svc(uint16_t conn, const struct ble_gatt_error *err,
 
 // Relay a Blackmagic command to the camera, byte for byte.  The mount never
 // interprets it — see CMD_CAM_CONTROL in protocol.h for why.
+// The camera's answer to a write.  It was nullptr, so a refusal, or no answer
+// at all, went nowhere — see the liveness note at the top.
+static int bc_on_write(uint16_t conn, const struct ble_gatt_error *err,
+                       struct ble_gatt_attr *, void *) {
+    if (conn != _bc_conn) return 0;          // a link that is already gone
+    _bc_wr_done = _bc_wr_done + 1;
+    uint32_t t = millis();
+    _bc_wr_wait_ms = bc_wr_pending() ? (t ? t : 1) : 0;
+    if (err->status == 0) {
+        _bc_wr_refused = 0;
+        _bc_answered   = true;
+        return 0;
+    }
+    _bc_write_err = true;                     // reported in the next health
+    _bc_last_err  = err->status;
+    if (err->status == BLE_HS_ETIMEOUT) {
+        Serial.println("[CAM] a command was never answered (ATT timeout)");
+        _bc_probe_fail = 1;                   // poll relinks
+    } else if (err->status != BLE_HS_ENOTCONN) {
+        // An ATT error response still proves the camera is listening; only a
+        // run of them says it has stopped accepting what it is sent.
+        if (_bc_wr_refused < 255) _bc_wr_refused = _bc_wr_refused + 1;
+        Serial.printf("[CAM] camera refused a command, status=%d (%u in a row)\n",
+                      err->status, (unsigned)_bc_wr_refused);
+    }
+    return 0;
+}
+
 bool ble_cam_send(const uint8_t *cmd, uint16_t len) {
     if (!_bc_connected || !_bc_ctrl_handle) return false;
     if (!len || len > CAM_CONTROL_MAX_LEN) return false;
-    int rc = ble_gattc_write_flat(_bc_conn, _bc_ctrl_handle, cmd, len, nullptr, nullptr);
-    if (rc) { Serial.printf("[CAM] write rc=%d\n", rc); _bc_write_err = true; }
+    uint32_t t = millis();
+    _bc_last_cmd_ms = t;
+    // Counted BEFORE the write: the answer can arrive on the host task before
+    // this one returns, and done must never pass sent.
+    if (!bc_wr_pending()) _bc_wr_wait_ms = t ? t : 1;
+    _bc_wr_sent = _bc_wr_sent + 1;
+    int rc = ble_gattc_write_flat(_bc_conn, _bc_ctrl_handle, cmd, len, bc_on_write, nullptr);
+    if (rc) {                                  // refused here: no callback comes
+        _bc_wr_sent = _bc_wr_sent - 1;
+        Serial.printf("[CAM] write rc=%d\n", rc);
+        _bc_write_err = true;
+        _bc_last_err  = rc;
+    }
+    return rc == 0;
+}
+
+// The liveness read's answer.  read_by_uuid calls back once per attribute and
+// then with EDONE, or once with an error; the first word is all that matters.
+static int bc_on_probe(uint16_t conn, const struct ble_gatt_error *err,
+                       struct ble_gatt_attr *, void *) {
+    if (conn != _bc_conn || !_bc_probe_out) return 0;
+    _bc_probe_out = false;
+    if (err->status == BLE_HS_ETIMEOUT) {
+        _bc_last_err   = err->status;
+        _bc_probe_fail = 1;
+        Serial.println("[CAM] liveness read: NO ANSWER from the camera");
+    } else if (err->status == 0 || err->status == BLE_HS_EDONE ||
+               err->status >= BLE_HS_ERR_ATT_BASE) {
+        _bc_answered = true;                  // data, or an ATT error: it answered
+    }
+    // Anything else is local (not connected, out of memory): proves nothing
+    // either way, and the next probe asks again.
+    return 0;
+}
+
+static bool bc_probe_start() {
+    if (!_bc_svc_end) return false;
+    static ble_uuid_any_t us;
+    static bool parsed = false;
+    if (!parsed) { ble_uuid_from_str(&us, CAM_STATUS); parsed = true; }
+    _bc_probe_out = true;
+    int rc = ble_gattc_read_by_uuid(_bc_conn, _bc_svc_start, _bc_svc_end,
+                                    &us.u, bc_on_probe, nullptr);
+    if (rc) { _bc_probe_out = false; Serial.printf("[CAM] liveness read rc=%d\n", rc); }
     return rc == 0;
 }
 
@@ -561,6 +720,16 @@ static int bc_gap_event(struct ble_gap_event *ev, void *) {
         _bc_notify_handle = 0;
         _bc_cccd_handle   = 0;
         _bc_subscribed    = false;
+        // The liveness bookkeeping belongs to the connection, like the handles.
+        // A link that never got usable counts toward the Bluetooth restart.
+        if (!_bc_was_ready && _bc_never_ready < 255)
+            _bc_never_ready = _bc_never_ready + 1;
+        _bc_was_ready     = false;
+        _bc_wr_done       = _bc_wr_sent;   // nothing is in flight on a dead link
+        _bc_wr_wait_ms    = 0;
+        _bc_wr_refused    = 0;
+        _bc_probe_out     = false;
+        _bc_probe_fail    = 0;
         // Forget the readings too.  Replaying them would keep a dead camera's
         // last gain on screen indefinitely, which is worse than showing nothing:
         // the dash is honest about not knowing, a stale number is not.
@@ -1150,8 +1319,180 @@ static uint8_t ble_cam_nomem_pause(uint32_t hold_ms) {
     return stopped;
 }
 
+// Tell the sketch, which owns the radio.  Called from loop() only.
+static void bc_report(uint8_t why, uint8_t act, uint32_t secs) {
+    if (!_bc_event_cb) return;
+    uint8_t p[MOUNT_EVENT_CAM_PAYLOAD_LEN] = {};
+    p[0]  = MOUNT_EVENT_CAM_RELINK;           // the rest of the header stays 0
+    uint8_t *t = p + MOUNT_EVENT_PAYLOAD_LEN;
+    uint16_t e = (uint16_t)_bc_last_err;
+    t[0] = why;
+    t[1] = act;
+    t[2] = (uint8_t)(_bc_kicks >> 8);  t[3] = (uint8_t)_bc_kicks;
+    t[4] = _bc_resets;
+    t[5] = (uint8_t)(e >> 8);          t[6] = (uint8_t)e;
+    t[7] = (uint8_t)(secs >> 24); t[8] = (uint8_t)(secs >> 16);
+    t[9] = (uint8_t)(secs >> 8);  t[10] = (uint8_t)secs;
+    _bc_event_cb(p, sizeof(p));
+}
+
+static uint8_t _bc_down_why = 0;
+
+// Drop the link on purpose and let the ordinary reconnect make a new one.  The
+// bond stays in NVS, so it comes back exactly as after a camera power cycle.
+static void bc_kick(uint8_t why, const char *text) {
+    if (_bc_conn == BLE_HS_CONN_HANDLE_NONE || _bc_kick_ms) return;
+    uint32_t now = millis();
+    uint32_t up  = _bc_connected ? (now - _bc_since_ms) / 1000UL : 0;
+    Serial.printf("[CAM] %s — dropping the camera link to reconnect "
+                  "(it had been up %lus)\n", text, (unsigned long)up);
+    _bc_kicks++;
+    // A routine refresh or a request is not evidence the camera is wedged.
+    if (why != MOUNT_CAM_WHY_REFRESH && why != MOUNT_CAM_WHY_MANUAL &&
+            _bc_kick_run < 255)
+        _bc_kick_run++;
+    _bc_kick_ms   = now ? now : 1;
+    _bc_retry_ms  = 0;                        // reconnect as soon as it is down
+    if (!_bc_down_ms) {                        // a relink of a relink keeps the first
+        _bc_down_ms   = _bc_kick_ms;
+        _bc_down_why  = why;
+        _bc_down_link = _bc_link_n;
+    }
+    bc_report(why, MOUNT_CAM_ACT_DROPPED, up);
+    ble_gap_terminate(_bc_conn, BLE_ERR_REM_USER_CONN_TERM);
+}
+
+// The heavier step: restart the BLE host and controller in place.  Every link
+// drops, the stack resyncs, and the bond in NVS survives — the mount's half of
+// switching the camera off and on, without touching WiFi or rebooting.
+static void bc_stack_reset(uint8_t why, const char *text) {
+    uint32_t now = millis();
+    Serial.printf("[CAM] %s — RESTARTING the mount's Bluetooth\n", text);
+    if (_bc_resets < 255) _bc_resets++;
+    _bc_reset_ms    = now ? now : 1;
+    _bc_kick_run    = 0;
+    _bc_never_ready = 0;
+    _bc_kick_ms     = 0;
+    _bc_retry_ms    = now ? now : 1;          // give it CAM_RETRY_MS to resync
+    if (!_bc_down_ms) {
+        _bc_down_ms = now ? now : 1; _bc_down_why = why; _bc_down_link = _bc_link_n;
+    }
+    bc_report(why, MOUNT_CAM_ACT_BT_RESET,
+              _bc_connected ? (now - _bc_since_ms) / 1000UL : 0);
+    if (_bc_scanning) bc_scan_stop();
+    ble_hs_sched_reset(BLE_HS_EAPP);
+    // The reset delivers DISCONNECT for a live link, which clears the rest.
+    // A hung one may not, so do not wait on it.
+    _bc_conn      = BLE_HS_CONN_HANDLE_NONE;
+    _bc_connected = false;
+    _bc_subscribed = false;
+}
+
+// From the hub (CMD_CAM_RECONNECT) or anything else on any task: loop acts.
+void ble_cam_reconnect(bool restart_bluetooth) {
+    if (restart_bluetooth) _bc_reset_req = true;
+    else                   _bc_kick_req  = true;
+}
+
+// The liveness rules.  Runs from ble_cam_poll() on loop().
+static void bc_liveness(uint32_t now) {
+    // Asked for by hand.  A relink with no link to drop starts a fresh search.
+    if (_bc_reset_req) {
+        _bc_reset_req = false;
+        bc_stack_reset(MOUNT_CAM_WHY_MANUAL, "asked to");
+        return;
+    }
+    if (_bc_kick_req) {
+        _bc_kick_req = false;
+        if (_bc_conn != BLE_HS_CONN_HANDLE_NONE) {
+            bc_kick(MOUNT_CAM_WHY_MANUAL, "asked to");
+        } else {
+            Serial.println("[CAM] asked to reconnect — no link up, searching again now");
+            _bc_chosen   = false;
+            _bc_retry_ms = 0;
+        }
+        return;
+    }
+
+    // Any answer from the camera since the last relink means relinking worked.
+    if (_bc_answered) { _bc_answered = false; _bc_kick_run = 0; }
+
+    // A drop we asked for that never completed: the host is wedged.
+    if (_bc_kick_ms && (now - _bc_kick_ms) > CAM_TERM_WAIT_MS) {
+        _bc_kick_ms = 0;
+        bc_stack_reset(MOUNT_CAM_WHY_TERM_HUNG, "the link would not drop");
+        return;
+    }
+    if (_bc_kick_ms && _bc_conn == BLE_HS_CONN_HANDLE_NONE) _bc_kick_ms = 0;
+
+    // Relinking is not helping: reconnects that never get usable, or links
+    // that come back and go deaf again.  Rate-limited — if the camera itself
+    // has hung, restarting the mount's Bluetooth every minute would not help.
+    bool reset_ok = !_bc_reset_ms || (now - _bc_reset_ms) > CAM_RESET_GAP_MS;
+    if (reset_ok && _bc_have_bond && !_bc_pair_mode) {
+        if (_bc_never_ready >= CAM_NEVER_READY_MAX) {
+            bc_stack_reset(MOUNT_CAM_WHY_NEVER_READY, "the camera keeps connecting "
+                           "and never becomes usable");
+            return;
+        }
+        if (_bc_kick_run >= CAM_KICKS_BEFORE_RESET && !_bc_kick_ms) {
+            bc_stack_reset(_bc_down_why ? _bc_down_why : MOUNT_CAM_WHY_NO_REPLY,
+                           "reconnecting has not brought the camera back");
+            return;
+        }
+    }
+
+    // Back: report how long it took, once — on a NEW link, not the old one
+    // still up in the moment between asking for the drop and it happening.
+    if (_bc_down_ms && _bc_connected && _bc_subscribed && _bc_link_n != _bc_down_link) {
+        uint32_t took = (now - _bc_down_ms) / 1000UL;
+        Serial.printf("[CAM] camera usable again after %lus\n", (unsigned long)took);
+        bc_report(_bc_down_why, MOUNT_CAM_ACT_BACK, took);
+        _bc_down_ms  = 0;
+        _bc_down_why = 0;
+    }
+
+    if (!_bc_connected || !_bc_subscribed || _bc_kick_ms || _bc_pair_mode) return;
+
+    // The checks themselves.
+    if (_bc_probe_fail) {
+        _bc_probe_fail = 0;
+        bc_kick(MOUNT_CAM_WHY_NO_REPLY, "the camera stopped answering");
+        return;
+    }
+    if (_bc_probe_out && (now - _bc_probe_ms) > CAM_ANSWER_MS) {
+        bc_kick(MOUNT_CAM_WHY_NO_REPLY, "the liveness read was never answered");
+        return;
+    }
+    uint32_t ww = _bc_wr_wait_ms;
+    if (bc_wr_pending() && ww && (now - ww) > CAM_ANSWER_MS) {
+        bc_kick(MOUNT_CAM_WHY_WRITE_STUCK, "a command was never answered");
+        return;
+    }
+    if (_bc_wr_refused >= CAM_WR_REFUSED_MAX) {
+        bc_kick(MOUNT_CAM_WHY_WRITE_REFUSED, "the camera is refusing commands");
+        return;
+    }
+#if CAM_REFRESH_H
+    if ((now - _bc_since_ms) > (uint32_t)CAM_REFRESH_H * 3600000UL &&
+            (now - _bc_last_cmd_ms) > CAM_REFRESH_IDLE_MS &&
+            !bc_wr_pending() && !_bc_probe_out) {
+        bc_kick(MOUNT_CAM_WHY_REFRESH, "routine refresh of a long-lived link");
+        return;
+    }
+#endif
+    // Ask, when nothing else is in flight on the link: NimBLE runs one GATT
+    // procedure per connection at a time (see the discovery chain above).
+    if (!_bc_probe_out && !bc_wr_pending() && !_bc_slow_at_ms &&
+            (now - _bc_probe_ms) > CAM_PROBE_MS) {
+        _bc_probe_ms = now;
+        bc_probe_start();
+    }
+}
+
 static void ble_cam_poll() {
     uint32_t now = millis();
+    bc_liveness(now);
 
     // ble_gap_connect() is asynchronous: this only starts an attempt, and
     // bc_gap_event() carries it through connect -> passkey -> encrypted.  So

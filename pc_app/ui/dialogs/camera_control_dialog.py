@@ -133,7 +133,28 @@ class _CamRow(QWidget):
         self._rec.clicked.connect(self._on_record)
         hl.addWidget(self._rec)
 
+        # Reconnect: drop the camera's Bluetooth link and make a new one, bond
+        # kept.  The mount does this itself when the camera stops answering;
+        # this is for a camera that is still answering but not acting.  Enabled
+        # whenever a paired camera is expected — including "camera off", where
+        # it starts a fresh search — because that is exactly when it is wanted.
+        self._relink = QPushButton("Reconnect")
+        self._relink.setFixedHeight(44)
+        self._relink.setMinimumWidth(100)
+        self._relink.setToolTip("Drop and remake this camera's Bluetooth link "
+                                "(no re-pairing).  Shift-click restarts the "
+                                "mount's Bluetooth instead.")
+        self._relink.clicked.connect(self._on_reconnect)
+        hl.addWidget(self._relink)
+
         self.refresh()
+
+    def _on_reconnect(self) -> None:
+        from PyQt6.QtWidgets import QApplication
+        full = bool(QApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier)
+        self._mm.send_cam_reconnect(self._mount_id, restart_bluetooth=full)
+        self._relink.setEnabled(False)          # the link takes seconds to remake
+        QTimer.singleShot(5000, self.refresh)
 
     def _on_record(self) -> None:
         st = self._mm.state(self._mount_id)
@@ -190,6 +211,7 @@ class _CamRow(QWidget):
         self._state_lbl.setText(f"<span style='color:{colour}'>{text}</span>")
         ready = (key == "ready")
         self._af.setEnabled(ready)
+        self._relink.setEnabled(key in ("ready", "off"))
         self._set_btn_style()
         self._set_rec_style()
 

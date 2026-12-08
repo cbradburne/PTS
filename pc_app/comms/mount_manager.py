@@ -70,6 +70,9 @@ from .protocol import (
     decode_mount_link_run,
     MOUNT_EVENT_LINK_PAYLOAD_LEN_V2, decode_mount_link_radio,
     MOUNT_EVENT_NOMEM_PAYLOAD_LEN_V2,
+    MOUNT_EVENT_CAM_RELINK, MOUNT_EVENT_CAM_PAYLOAD_LEN,
+    MOUNT_CAM_ACT_DROPPED, MOUNT_CAM_ACT_BT_RESET, MOUNT_CAM_ACT_BACK,
+    pkt_cam_reconnect,
     MOUNT_SCAN_BOOT, MOUNT_SCAN_SILENT, MOUNT_SCAN_RESCAN, MOUNT_SCAN_SETUP,
     MOUNT_SCAN_BUTTON, MOUNT_WEV_SCAN_DONE, MOUNT_WEV_STA_START, MOUNT_WEV_STA_STOP,
     MOUNT_WEV_STA_CONNECTED, MOUNT_WEV_STA_DISCONNECTED, MOUNT_WEV_WIFI_READY,
@@ -435,6 +438,36 @@ def _nomem_ladder_text(l, kind: int) -> tuple[str, Optional[tuple[int, str]]]:
                  (l.t_reserve_ms, "the reserve was released",  MOUNT_NOMEM_STEP_RESERVE))
              if l.steps & bit and t != 0xFFFF and t <= l.t_end_ms]
     return "ladder: " + " -> ".join(parts), (max(taken) if taken else None)
+
+
+_CAM_WHY = {
+    1: "the camera stopped answering the liveness read",
+    2: "a command to the camera was never answered",
+    3: "the camera kept refusing commands",
+    4: "routine refresh of a long-lived, idle link",
+    5: "asked to from the app",
+    6: "reconnects kept failing before the camera became usable",
+    7: "the link would not drop when asked",
+}
+
+
+def _cam_relink_text(t: bytes) -> str:
+    """One line for a MOUNT_EVENT_CAM_RELINK tail (11 bytes)."""
+    why, act = t[0], t[1]
+    kicks  = (t[2] << 8) | t[3]
+    resets = t[4]
+    err    = (t[5] << 8) | t[6]
+    secs   = int.from_bytes(t[7:11], "big")
+    reason = _CAM_WHY.get(why, f"reason {why}")
+    tally  = f"{kicks} relink(s), {resets} Bluetooth restart(s) since boot"
+    errtxt = f", last BLE status {err}" if err else ""
+    if act == MOUNT_CAM_ACT_BACK:
+        return (f"CAMERA LINK BACK after {secs}s — camera usable again "
+                f"(it went because {reason}) | {tally}")
+    what = ("RESTARTED BLUETOOTH" if act == MOUNT_CAM_ACT_BT_RESET
+            else "DROPPED THE CAMERA LINK to reconnect" if act == MOUNT_CAM_ACT_DROPPED
+            else f"camera action {act}")
+    return f"CAMERA LINK: {what} — {reason} (link had been up {secs}s{errtxt}) | {tally}"
 
 
 def _nomem_event_text(kind: int, b: bytes, txf: int, rei: int, ref: int,
@@ -1133,6 +1166,17 @@ class MountManager(QObject):
         self._send(pkt_get_config(mount_id))
         self._note_tracked_send(mount_id)
 
+    def send_cam_reconnect(self, mount_id: int, restart_bluetooth: bool = False) -> None:
+        """Drop that mount's camera link and reconnect (bond kept).
+
+        The mount does this by itself when the camera stops answering; this is
+        the manual version.  The result shows up as a MOUNT EVENT CAMERA LINK
+        line in comms.log, and in the camera state a few seconds later.
+        """
+        log.info("CAM cam%d: %s requested", mount_id,
+                 "Bluetooth restart" if restart_bluetooth else "camera reconnect")
+        self._send(pkt_cam_reconnect(mount_id, restart_bluetooth))
+
     def send_cam_autofocus(self, mount_id: int) -> None:
         """Instantaneous autofocus on that mount's Blackmagic camera.
 
@@ -1562,6 +1606,15 @@ class MountManager(QObject):
             ref  = (b[9] << 8) | b[10]
             err  = (b[11] << 8) | b[12]
             wifi = b[13]
+            if kind == MOUNT_EVENT_CAM_RELINK:
+                # The camera's BLE link, not ESP-NOW and not a restart.
+                if len(b) < MOUNT_EVENT_CAM_PAYLOAD_LEN:
+                    log.warning("MOUNT EVENT cam%d camera-link report too short "
+                                "(%d bytes)", mid, len(b))
+                    return
+                log.warning("MOUNT EVENT cam%d %s", mid, _cam_relink_text(
+                    b[MOUNT_EVENT_PAYLOAD_LEN:MOUNT_EVENT_CAM_PAYLOAD_LEN]))
+                return
             if kind == MOUNT_EVENT_LINK_RUN:
                 # Not a restart: a run of unanswered sends the mount came out of
                 # by itself, told the moment a send got through again.

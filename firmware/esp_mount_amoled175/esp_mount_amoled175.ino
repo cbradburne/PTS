@@ -2409,6 +2409,13 @@ static void handle_hub_packet(const ParsedPacket &pkt) {
             Serial.println("[BLECAM] camera command dropped — no link");
         return;
     }
+    // Drop and remake the camera link, or restart Bluetooth (payload 1).  The
+    // mount does this itself when the camera stops answering; this is the
+    // same on demand.  Never reaches the Teensy.
+    if (pkt.cmd == CMD_CAM_RECONNECT) {
+        ble_cam_reconnect(pkt.payload_len >= 1 && pkt.payload[0] == 1);
+        return;
+    }
 
     // Cycle the stored positions: the mount's own run, like the look-at one
     // below.  Consumed here — the Teensy has no idea what a run is.
@@ -4325,6 +4332,12 @@ void setup() {
         uint8_t buf[PKT_BUF_SIZE + 4];
         espnow_tx(buf,
                   build_packet(buf, _mount_id, ++_tx_seq, CMD_CAM_STATUS, d, n));
+    });
+    // Camera link drops, Bluetooth restarts and recoveries — the mount's
+    // serial is inside the enclosure on a rig, so comms.log is where they
+    // have to land.  MOUNT_EVENT_CAM_RELINK, built by the BLE layer.
+    ble_cam_on_event([](const uint8_t *p, uint8_t n) {
+        send_to_hub(CMD_MOUNT_EVENT, p, n);
     });
     ble_cam_setup();
 }

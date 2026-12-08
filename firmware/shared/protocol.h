@@ -395,6 +395,40 @@ static_assert(MOUNT_EVENT_LINK_PAYLOAD_LEN_V2 ==
 static_assert(MOUNT_EVENT_NOMEM_PAYLOAD_LEN_V2 ==
               MOUNT_EVENT_NOMEM_PAYLOAD_LEN + MOUNT_EVENT_LINK_TAIL_LEN,
               "the stall event v2 is the v1 event and the radio tail");
+// The mount's camera link was found dead, or refreshed, or came back.  Not a
+// restart and not ESP-NOW: the BLE link to the camera.
+//
+// Why it exists.  A mount running for days lost control of its camera while
+// its health said "BLE PAIRED" the whole time and its drop counter never left
+// 0.  The link was up and the camera had stopped answering on it, and nothing
+// looked.  The mount now checks (a read every CAM_PROBE_MS, and the camera's
+// answer to every command) and drops the link to reconnect when it fails —
+// and says so here, because a mount on a rig has no readable serial.
+//
+// The 14-byte header carries only the kind; the rest of it is zero.  Then:
+//   [14]     reason   MOUNT_CAM_WHY_*
+//   [15]     action   MOUNT_CAM_ACT_*
+//   [16..17] kicks    u16 BE  links this mount has dropped on purpose since boot
+//   [18]     resets   u8      Bluetooth restarts since boot
+//   [19..20] err      u16 BE  the last NimBLE status that tripped it (0 = none)
+//   [21..24] secs     u32 BE  DROPPED/RESET: how long the link had been up.
+//                             BACK: how long it took to come back.
+#define MOUNT_EVENT_CAM_RELINK          7
+#define MOUNT_EVENT_CAM_TAIL_LEN        11
+#define MOUNT_EVENT_CAM_PAYLOAD_LEN     25
+static_assert(MOUNT_EVENT_CAM_PAYLOAD_LEN ==
+              MOUNT_EVENT_PAYLOAD_LEN + MOUNT_EVENT_CAM_TAIL_LEN,
+              "the camera event is the header and its tail");
+#define MOUNT_CAM_WHY_NO_REPLY          1   // the liveness read went unanswered
+#define MOUNT_CAM_WHY_WRITE_STUCK       2   // a command went unanswered
+#define MOUNT_CAM_WHY_WRITE_REFUSED     3   // commands answered with errors, several in a row
+#define MOUNT_CAM_WHY_REFRESH           4   // routine refresh of a long-lived, idle link
+#define MOUNT_CAM_WHY_MANUAL            5   // asked for (CMD_CAM_RECONNECT)
+#define MOUNT_CAM_WHY_NEVER_READY       6   // reconnects kept failing before the link was usable
+#define MOUNT_CAM_WHY_TERM_HUNG         7   // the drop itself never finished
+#define MOUNT_CAM_ACT_DROPPED           1   // the link was dropped to reconnect
+#define MOUNT_CAM_ACT_BT_RESET          2   // the whole Bluetooth stack was restarted
+#define MOUNT_CAM_ACT_BACK              3   // the camera is usable again
 #define MOUNT_LINK_WEV_SLOTS            5
 #define MOUNT_SCAN_BOOT                 1   // the one choice of base at power-on
 #define MOUNT_SCAN_SILENT               2   // the base went quiet (BASE_SILENT_MS)
@@ -854,6 +888,13 @@ typedef enum : uint8_t {
     // reached the hub through its network port and who sent the most of it,
     // and the TCP connections it holds.  Layout with the HUB_NET_ constants.
     CMD_HUB_NET           = 0xAF,
+    // client → hub → mount, 0-1B: drop the camera's BLE link and reconnect.
+    // Payload byte 0 = 1 restarts the mount's whole Bluetooth stack instead.
+    // The mount does this on its own when the camera stops answering (see
+    // MOUNT_EVENT_CAM_RELINK); this is the same thing on demand, for a camera
+    // that is misbehaving in a way the mount cannot see.  The bond is kept,
+    // so nothing has to be re-paired.
+    CMD_CAM_RECONNECT     = 0xB0,
 
 
                                    //   0        = direct, on the hub's own ESP-NOW radio
