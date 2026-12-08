@@ -127,7 +127,7 @@ change the defaults in `board_p4.h` (or the `.ino` for `PAD_USB`).
     without the board.
 - **Controller.** Plug one in.  The log should show
   `[PAD] plugged in: 054c:0ce6 ...` and then `[PAD] reading DualSense ...`.
-  Then tap **PAD** in the top bar: the bars move with the sticks.
+  Then tap **Config**, then **Pad**: the bars move with the sticks.
 
 ## The layout
 
@@ -143,6 +143,22 @@ up.  Every coordinate in the file is still in the S3's 800 × 480 units.
 That keeps the two files in step.  Diff them, and the only differences are the
 scale block, the hardware layer and the controller, each marked **(P4)**.  To
 port a change to the S3 UI, copy the changed function across.
+
+## Config
+
+The **Config** tab opens a landing page of four tiles, each with a line of status:
+
+| Tile         | Opens                                                                 |
+|--------------|-----------------------------------------------------------------------|
+| Camera setup | The per-camera screen: speeds, Find Home, Set Ref 0/0, mount options. Tap the lit **Config** tab to go back. |
+| Mounts       | The paired mounts, with Forget.                                       |
+| Pad          | The USB controller: On switch, the camera it drives, the stick bars.  |
+| System       | The hub's name, Ethernet and WiFi AP addresses (IP and MAC), uptime and clients; this board's chip and build. |
+
+The top bar keeps a small **PAD n** tag, not a button, saying which camera the
+controller drives.  System asks the hub with `DISP_MSG_GET_HUB_INFO` (every two
+seconds while it is up); a hub from before that message never answers, and the
+page says it is waiting.
 
 ## The controller
 
@@ -177,8 +193,8 @@ joystick does, with the same deadzone, smoothing and 20 Hz jogs:
 - A finger on the touch joystick or a slider has the camera; the controller
   waits until the finger lifts.
 - Unplugging it mid-move sends that camera its zero jog.
-- The **PAD** panel shows the controller and the jog it is sending, and has an
-  **On** switch to take it out of play.
+- The **Pad** page (**Config → Pad**) shows the controller and the jog it is
+  sending, and has an **On** switch to take it out of play.
 
 **Supported controllers:**
 - DualSense, DualShock 4, Xbox 360-type, Xbox One / Series, Switch Pro;

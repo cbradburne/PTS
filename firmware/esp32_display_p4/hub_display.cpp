@@ -180,7 +180,8 @@ static void              *_draw_buf1        = nullptr;
 enum class NavAction : uint8_t {
     NONE = 0,
     GOTO_POSITIONS,
-    GOTO_CONFIG,
+    GOTO_CONFIG,                // (P4) the Config landing page: three tiles
+    GOTO_CAM_SETUP,             // (P4) its Camera setup tile: the per-camera config screen
     GOTO_STATUS_FROM_POSITIONS, // positions back button
     GOTO_STATUS_FROM_CONFIG,    // config back button / ev_goto_status
     OPEN_DETAIL,                // tap a camera tile on the status screen
@@ -397,7 +398,7 @@ static TileDial _pos_sl_dial[5];
 // ============================================================
 
 static lv_obj_t *_scr_status     = nullptr;
-static lv_obj_t *_lbl_clients[3] = {};   // [0]=Home, [1]=Positions, [2]=Config
+static lv_obj_t *_lbl_clients[4] = {};   // [0]=Home, [1]=Positions, [2]=Camera setup, [3]=Config landing (P4)
 
 static lv_obj_t *_tile_obj  [5];
 static lv_obj_t *_tile_dot  [5];
@@ -824,8 +825,8 @@ static void touch_read_cb_1(lv_indev_t *, lv_indev_data_t *data) {
 // The panel and the 20 Hz tick that reads the controller come later, after
 // everything they call: see "USB controller (P4) — panel and tick".
 
-static lv_obj_t *_pad_btn[3]     = {};   // PAD button per top bar: [0]=Home, [1]=Positions, [2]=Config
-static lv_obj_t *_pad_btn_lbl[3] = {};
+static lv_obj_t *_pad_btn[4]     = {};   // PAD tag per top bar, indexed as _lbl_clients
+static lv_obj_t *_pad_btn_lbl[4] = {};
 static lv_obj_t *_tile_pad[5]    = {};   // the controller mark on the driven camera's tile
 static lv_obj_t *_tile_top[5]    = {};   // a Home tile's upper card: tap = this camera for the controller
 static void      ev_pad_open(lv_event_t *e);
@@ -844,7 +845,9 @@ static void ev_tab_config    (lv_event_t *e);
 // E-STOP callback (implemented in the navigation section)
 static void ev_estop         (lv_event_t *e);
 
-// active_tab: 0 = Home, 1 = Positions, 2 = Config
+// active_tab: 0 = Home, 1 = Positions, 2 = Camera setup, 3 = Config landing.
+// (P4) Both 2 and 3 light the Config tab; on Camera setup it stays tappable and
+// goes back to the landing page.
 // Builds the 50px header on *screen* and stores its client label in _lbl_clients[active_tab].
 static void ev_mounts_open(lv_event_t *e);   // pairing panel (defined with it)
 
@@ -869,11 +872,7 @@ static void build_top_bar(lv_obj_t *screen, int active_tab) {
     lv_obj_align(cl_lbl, LV_ALIGN_LEFT_MID, 0, 0);
     _lbl_clients[active_tab] = cl_lbl;
 
-    // Paired-mounts panel (pairing stage 3) — small button after the counts
-    lv_obj_t *mts = make_button(hdr, "Mounts", C_SURF2, ev_mounts_open);
-    lv_obj_set_size(mts, 78, 34);
-    lv_obj_align(mts, LV_ALIGN_LEFT_MID, 128, 0);
-    lv_obj_set_style_text_color(lv_obj_get_child(mts, 0), lv_color_hex(C_TEXT), 0);
+    // (P4) The paired-mounts panel opens from the Config landing page now.
 
     // Navigation tabs — centred in the header
     lv_obj_t *tabs = lv_obj_create(hdr);
@@ -910,20 +909,23 @@ static void build_top_bar(lv_obj_t *screen, int active_tab) {
     }
     // Config tab
     {
-        bool active = (active_tab == 2);
+        bool active = (active_tab >= 2);
         lv_obj_t *btn = make_button(tabs, "Config",
                                     active ? C_ACCENT : C_SURF2,
-                                    active ? nullptr : ev_tab_config);
+                                    active_tab == 3 ? nullptr : ev_tab_config);
         lv_obj_set_size(btn, 100, 34);
         lv_obj_set_style_text_color(lv_obj_get_child(btn, 0),
                                     lv_color_hex(active ? 0xFFFFFF : C_TEXT), 0);
     }
 
-    // USB controller (P4) — between the tabs and E-STOP.  Says which camera a
-    // controller drives, and opens its panel.
+    // USB controller (P4) — between the tabs and E-STOP.  A tag, not a button:
+    // it says which camera a controller drives.  Its panel is behind Config.
     {
-        lv_obj_t *pb = make_button(hdr, "PAD", C_SURF2, ev_pad_open);
-        lv_obj_set_size(pb, 62, 34);
+        lv_obj_t *pb = make_button(hdr, "PAD", C_SURF2, nullptr);
+        lv_obj_remove_flag(pb, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_style_radius(pb, LV_RADIUS_CIRCLE, 0);
+        lv_obj_set_style_shadow_width(pb, 0, 0);
+        lv_obj_set_size(pb, 62, 26);
         lv_obj_align(pb, LV_ALIGN_RIGHT_MID, -158, 0);
         _pad_btn[active_tab]     = pb;
         _pad_btn_lbl[active_tab] = lv_obj_get_child(pb, 0);
@@ -3426,11 +3428,20 @@ static void conflict_panel_fill() {
     lv_label_set_text(_pc_l2, buf);
 }
 
+// (P4) The Mounts, Pad and System pages of the Config landing: panels on
+// lv_layer_top(), the width of the screen under the top bar.
+#define CFG_PAGE_X  10
+#define CFG_PAGE_Y  56
+#define CFG_PAGE_W  (LCD_WIDTH - 2 * CFG_PAGE_X)
+#define CFG_PAGE_H  (LCD_HEIGHT - CFG_PAGE_Y - 6)
+
 static void build_pairing_overlays() {
     // ── Mounts panel ─────────────────────────────────────────────────────
+    // (P4) A page of the Config landing: the width of the screen, under the
+    // top bar, which stays live (a tab hides it: hide_config_panels()).
     _mp_panel = lv_obj_create(lv_layer_top());
-    lv_obj_set_size(_mp_panel, 620, 424);
-    lv_obj_center(_mp_panel);
+    lv_obj_set_size(_mp_panel, CFG_PAGE_W, CFG_PAGE_H);
+    lv_obj_set_pos(_mp_panel, CFG_PAGE_X, CFG_PAGE_Y);
     card_style(_mp_panel, C_SURF, C_ACCENT);
     lv_obj_set_style_border_width(_mp_panel, 2, 0);
     lv_obj_set_style_pad_all(_mp_panel, 16, 0);
@@ -3457,7 +3468,7 @@ static void build_pairing_overlays() {
         _mp_forget_btn[i] = make_button(_mp_panel, "FORGET", C_RED,
                                         ev_mounts_forget, (void *)(uintptr_t)(i + 1));
         lv_obj_set_size(_mp_forget_btn[i], 92, 36);
-        lv_obj_set_pos(_mp_forget_btn[i], 480, y);
+        lv_obj_set_pos(_mp_forget_btn[i], CFG_PAGE_W - 32 - 92, y);
         lv_obj_add_flag(_mp_forget_btn[i], LV_OBJ_FLAG_HIDDEN);
     }
 
@@ -3467,9 +3478,9 @@ static void build_pairing_overlays() {
         &lv_font_montserrat_12, C_DIM);
     lv_obj_set_pos(hint, 4, 334);
 
-    lv_obj_t *close = make_button(_mp_panel, "CLOSE", C_SURF2, ev_mounts_close);
+    lv_obj_t *close = make_button(_mp_panel, LV_SYMBOL_LEFT "  Config", C_SURF2, ev_mounts_close);
     lv_obj_set_size(close, 110, 40);
-    lv_obj_set_pos(close, 462, 340);
+    lv_obj_set_pos(close, CFG_PAGE_W - 32 - 110, 340);
 
     // ── Conflict prompt ──────────────────────────────────────────────────
     _pc_panel = lv_obj_create(lv_layer_top());
@@ -3583,7 +3594,7 @@ static void pad_ui_refresh() {
     bool live = _pad.connected && _pad_enabled;
     uint8_t cam = pad_target();
     char buf[64];
-    for (int t = 0; t < 3; t++) {
+    for (int t = 0; t < 4; t++) {
         if (!_pad_btn[t] || !_pad_btn_lbl[t]) continue;
         uint32_t bg = C_SURF2, fg = C_DIM;
         if (!_pad.connected)    snprintf(buf, sizeof buf, "PAD");
@@ -3826,8 +3837,8 @@ static void ev_pad_cam(lv_event_t *e) {
 // Built once, on lv_layer_top() like the Mounts panel, and the same size.
 static void build_pad_panel() {
     _pp_panel = lv_obj_create(lv_layer_top());
-    lv_obj_set_size(_pp_panel, 620, 424);
-    lv_obj_center(_pp_panel);
+    lv_obj_set_size(_pp_panel, CFG_PAGE_W, CFG_PAGE_H);
+    lv_obj_set_pos(_pp_panel, CFG_PAGE_X, CFG_PAGE_Y);
     card_style(_pp_panel, C_SURF, C_ACCENT);
     lv_obj_set_style_border_width(_pp_panel, 2, 0);
     lv_obj_set_style_pad_all(_pp_panel, 16, 0);
@@ -3838,10 +3849,10 @@ static void build_pad_panel() {
     lv_obj_set_pos(t, 4, 0);
 
     lv_obj_t *on_lbl = make_label(_pp_panel, "On", &lv_font_montserrat_12, C_TEXT);
-    lv_obj_set_pos(on_lbl, 470, 4);
+    lv_obj_set_pos(on_lbl, CFG_PAGE_W - 620 + 470, 4);
     _pp_sw = lv_switch_create(_pp_panel);
     lv_obj_set_size(_pp_sw, 60, 28);
-    lv_obj_set_pos(_pp_sw, 508, -2);
+    lv_obj_set_pos(_pp_sw, CFG_PAGE_W - 620 + 508, -2);
     lv_obj_add_state(_pp_sw, LV_STATE_CHECKED);
     lv_obj_add_event_cb(_pp_sw, ev_pad_enable, LV_EVENT_VALUE_CHANGED, nullptr);
 
@@ -3856,10 +3867,10 @@ static void build_pad_panel() {
     lv_obj_set_pos(_pp_cam, 76, 96);
     lv_obj_t *prev = make_button(_pp_panel, LV_SYMBOL_LEFT, C_SURF2, ev_pad_cam, (void *)(intptr_t)-1);
     lv_obj_set_size(prev, 70, 40);
-    lv_obj_set_pos(prev, 422, 92);
+    lv_obj_set_pos(prev, CFG_PAGE_W - 620 + 422, 92);
     lv_obj_t *next = make_button(_pp_panel, LV_SYMBOL_RIGHT, C_SURF2, ev_pad_cam, (void *)(intptr_t)1);
     lv_obj_set_size(next, 70, 40);
-    lv_obj_set_pos(next, 502, 92);
+    lv_obj_set_pos(next, CFG_PAGE_W - 620 + 502, 92);
 
     static const char *const AXES[4] = { "PAN", "TILT", "SLIDER", "ZOOM" };
     for (int i = 0; i < 4; i++) {
@@ -3867,7 +3878,7 @@ static void build_pad_panel() {
         lv_obj_t *n = make_label(_pp_panel, AXES[i], &lv_font_montserrat_12, C_DIM);
         lv_obj_set_pos(n, 4, y);
         lv_obj_t *bar = lv_bar_create(_pp_panel);
-        lv_obj_set_size(bar, 380, 14);
+        lv_obj_set_size(bar, CFG_PAGE_W - 620 + 380, 14);
         lv_obj_set_pos(bar, 86, y + 2);
         lv_bar_set_range(bar, -PAD_JOG_FULL, PAD_JOG_FULL);
         lv_bar_set_mode(bar, LV_BAR_MODE_SYMMETRICAL);
@@ -3876,7 +3887,7 @@ static void build_pad_panel() {
         lv_obj_set_style_bg_color(bar, lv_color_hex(C_ARC_ACCENT), LV_PART_INDICATOR);
         _pp_bar[i] = bar;
         _pp_val[i] = make_label(_pp_panel, "+0", &lv_font_montserrat_12, C_TEXT);
-        lv_obj_set_pos(_pp_val[i], 486, y);
+        lv_obj_set_pos(_pp_val[i], CFG_PAGE_W - 620 + 486, y);
     }
     _pp_raw = make_label(_pp_panel, "", &lv_font_montserrat_10, C_DIM);
     lv_obj_set_pos(_pp_raw, 4, 272);
@@ -3888,14 +3899,270 @@ static void build_pad_panel() {
         &lv_font_montserrat_10, C_DIM);
     lv_obj_set_pos(map, 4, 300);
 
-    lv_obj_t *close = make_button(_pp_panel, "CLOSE", C_SURF2, ev_pad_close);
+    lv_obj_t *close = make_button(_pp_panel, LV_SYMBOL_LEFT "  Config", C_SURF2, ev_pad_close);
     lv_obj_set_size(close, 110, 40);
-    lv_obj_set_pos(close, 462, 340);
+    lv_obj_set_pos(close, CFG_PAGE_W - 32 - 110, 340);
+}
+
+// ============================================================
+//  Config landing page (P4)
+// ============================================================
+// The Config tab opens four tiles: Camera setup (the per-camera config
+// screen), Mounts (the paired-mounts panel), Pad (the controller panel) and
+// System (the hub's network and this board, below).
+// Built once and kept, like the Home screen; each tile carries a line of
+// status, refreshed once a second while the page is up.
+
+static lv_obj_t *_scr_cfg_menu = nullptr;
+static lv_obj_t *_cm_st[4]     = {};      // status line per tile
+
+// ---- System page: the hub's network (DISP_MSG_HUB_INFO) and this board ----
+static uint8_t        _hub_info[DISP_HUB_INFO_LEN] = {};
+static bool           _hub_info_valid   = false;   // LVGL task's copy is filled
+static uint8_t        _hub_info_in[DISP_HUB_INFO_LEN];
+static volatile bool  _hub_info_pending = false;   // loop() → LVGL task, as _mounts_table_pending
+static char           _board_info[96]   = "";
+static lv_obj_t      *_sy_panel = nullptr;
+static lv_obj_t      *_sy_val[10] = {};
+
+void hub_ui_update_hub_info(const uint8_t *d, uint8_t len) {
+    if (len < DISP_HUB_INFO_LEN) return;
+    memcpy(_hub_info_in, d, DISP_HUB_INFO_LEN);
+    _hub_info_pending = true;
+}
+
+void hub_ui_set_board_info(const char *line) {
+    snprintf(_board_info, sizeof _board_info, "%s", line ? line : "");
+}
+
+static void fmt_ip(char *out, size_t n, const uint8_t *ip) {
+    snprintf(out, n, "%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
+}
+
+static void fmt_uptime(char *out, size_t n, uint32_t s) {
+    unsigned d = s / 86400, h = s / 3600 % 24, m = s / 60 % 60;
+    if (d) snprintf(out, n, "%ud %uh %02um", d, h, m);
+    else   snprintf(out, n, "%uh %02um %02us", h, m, (unsigned)(s % 60));
+}
+
+static void ev_sys_close(lv_event_t *) {
+    if (_sy_panel) lv_obj_add_flag(_sy_panel, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void sys_panel_refresh() {
+    if (!_sy_panel) return;
+    char buf[96], a[24], b[24];
+    const uint8_t *h = _hub_info;
+    bool v = _hub_info_valid;
+    const char *wait = "waiting for the hub";
+    // Hub
+    if (!v) snprintf(buf, sizeof buf, "%s", wait);
+    else    snprintf(buf, sizeof buf, "%.32s", (const char *)h + 26);
+    lv_label_set_text(_sy_val[0], buf);
+    if (!v) snprintf(buf, sizeof buf, "-");
+    else if (!(h[0] & DISP_HUB_WIRED)) snprintf(buf, sizeof buf, "none on this hub (WiFi only)");
+    else if (!(h[0] & DISP_HUB_ETH_UP)) snprintf(buf, sizeof buf, "cable out / no link");
+    else snprintf(buf, sizeof buf, "link up,  %s %s",
+                  h[0] & DISP_HUB_ETH_100M ? "100 Mbit/s" : "10 Mbit/s",
+                  h[0] & DISP_HUB_ETH_FULL ? "full duplex" : "half duplex");
+    lv_label_set_text(_sy_val[1], buf);
+    lv_obj_set_style_text_color(_sy_val[1], lv_color_hex(
+        v && (h[0] & DISP_HUB_ETH_UP) ? C_GREEN_LIT : v && (h[0] & DISP_HUB_WIRED) ? C_ORANGE : C_TEXT), 0);
+    if (v && (h[0] & DISP_HUB_WIRED)) {
+        fmt_ip(a, sizeof a, h + 7);
+        fmt_mac(b, sizeof b, h + 1);
+        snprintf(buf, sizeof buf, "%s", (h[7] | h[8] | h[9] | h[10]) ? a : "no address yet");
+        lv_label_set_text(_sy_val[2], buf);
+        lv_label_set_text(_sy_val[3], b);
+    } else {
+        lv_label_set_text(_sy_val[2], "-");
+        lv_label_set_text(_sy_val[3], "-");
+    }
+    if (v) {
+        fmt_ip(a, sizeof a, h + 17);
+        fmt_mac(b, sizeof b, h + 11);
+        snprintf(buf, sizeof buf, "%s,  channel %u", a, h[21]);
+        lv_label_set_text(_sy_val[4], buf);
+        lv_label_set_text(_sy_val[5], b);
+        uint32_t up = (uint32_t)h[22] << 24 | (uint32_t)h[23] << 16 | (uint32_t)h[24] << 8 | h[25];
+        fmt_uptime(buf, sizeof buf, up);
+        lv_label_set_text(_sy_val[6], buf);
+    } else {
+        lv_label_set_text(_sy_val[4], "-");
+        lv_label_set_text(_sy_val[5], "-");
+        lv_label_set_text(_sy_val[6], "-");
+    }
+    snprintf(buf, sizeof buf, "TCP %u,  WebSocket %u", _tcp_clients, _ws_clients);
+    lv_label_set_text(_sy_val[7], buf);
+    // This display
+    lv_label_set_text(_sy_val[8], _board_info[0] ? _board_info : "-");
+    char up[24];
+    fmt_uptime(up, sizeof up, millis() / 1000);
+    snprintf(buf, sizeof buf, "built " __DATE__ " " __TIME__ ",  up %s", up);
+    lv_label_set_text(_sy_val[9], buf);
+}
+
+static void build_sys_panel() {
+    _sy_panel = lv_obj_create(lv_layer_top());
+    lv_obj_set_size(_sy_panel, CFG_PAGE_W, CFG_PAGE_H);
+    lv_obj_set_pos(_sy_panel, CFG_PAGE_X, CFG_PAGE_Y);
+    card_style(_sy_panel, C_SURF, C_ACCENT);
+    lv_obj_set_style_border_width(_sy_panel, 2, 0);
+    lv_obj_set_style_pad_all(_sy_panel, 16, 0);
+    lv_obj_remove_flag(_sy_panel, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(_sy_panel, LV_OBJ_FLAG_HIDDEN);
+
+    lv_obj_t *t = make_label(_sy_panel, "HUB", &lv_font_montserrat_16, C_ACCENT2);
+    lv_obj_set_pos(t, 4, 0);
+    static const char *const KEYS[10] = {
+        "Name (WiFi AP)", "Ethernet", "Ethernet IP", "Ethernet MAC",
+        "WiFi AP IP", "WiFi AP MAC", "Up for", "Clients",
+        "Board", "Firmware",
+    };
+    for (int i = 0; i < 10; i++) {
+        int y = 30 + i * 28 + (i >= 8 ? 36 : 0);
+        if (i == 8) {
+            lv_obj_t *d = make_label(_sy_panel, "THIS DISPLAY", &lv_font_montserrat_16, C_ACCENT2);
+            lv_obj_set_pos(d, 4, y - 34);
+        }
+        lv_obj_t *k = make_label(_sy_panel, KEYS[i], &lv_font_montserrat_12, C_DIM);
+        lv_obj_set_pos(k, 4, y);
+        _sy_val[i] = make_label(_sy_panel, "-", &lv_font_montserrat_12, C_TEXT);
+        lv_obj_set_pos(_sy_val[i], 150, y);
+    }
+    lv_obj_t *close = make_button(_sy_panel, LV_SYMBOL_LEFT "  Config", C_SURF2, ev_sys_close);
+    lv_obj_set_size(close, 110, 40);
+    lv_obj_set_pos(close, CFG_PAGE_W - 32 - 110, 340);
+}
+
+static void ev_sys_open(lv_event_t *) {
+    if (!_sy_panel) return;
+    sys_panel_refresh();
+    lv_obj_remove_flag(_sy_panel, LV_OBJ_FLAG_HIDDEN);
+    disp_send_raw(DISP_MSG_GET_HUB_INFO, nullptr, 0);
+}
+
+static void hide_config_panels() {
+    if (_mp_panel) lv_obj_add_flag(_mp_panel, LV_OBJ_FLAG_HIDDEN);
+    if (_pp_panel) lv_obj_add_flag(_pp_panel, LV_OBJ_FLAG_HIDDEN);
+    if (_sy_panel) lv_obj_add_flag(_sy_panel, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void cfg_menu_refresh() {
+    if (!_scr_cfg_menu) return;
+    char buf[64];
+    int online = 0, paired = 0, paired_on = 0;
+    for (int i = 0; i < 5; i++) {
+        if (_cam[i].connected) online++;
+        if (table_mac_valid(i)) { paired++; if (_cam[i].connected) paired_on++; }
+    }
+    snprintf(buf, sizeof buf, "CAM 1 - 5,  %d online", online);
+    lv_label_set_text(_cm_st[0], buf);
+
+    snprintf(buf, sizeof buf, "%d of 5 paired,  %d online", paired, paired_on);
+    lv_label_set_text(_cm_st[1], buf);
+    lv_obj_set_style_text_color(_cm_st[1],
+        lv_color_hex(paired == 0 ? C_DIM : paired_on == paired ? C_GREEN_LIT : C_ORANGE), 0);
+
+    uint32_t col = C_GREEN_LIT;
+    if (!_pad.connected)    { snprintf(buf, sizeof buf, "No controller");  col = C_DIM; }
+    else if (!_pad_enabled) { snprintf(buf, sizeof buf, "%s,  switched off", pad_kind_name(_pad.kind)); col = C_ORANGE; }
+    else snprintf(buf, sizeof buf, "%s,  drives CAM %u", pad_kind_name(_pad.kind), pad_target() + 1);
+    lv_label_set_text(_cm_st[2], buf);
+    lv_obj_set_style_text_color(_cm_st[2], lv_color_hex(col), 0);
+
+    char ip[24];
+    col = C_TEXT;
+    if (!_hub_info_valid)                       { snprintf(buf, sizeof buf, "Hub: no report yet"); col = C_DIM; }
+    else if (!(_hub_info[0] & DISP_HUB_WIRED))  { fmt_ip(ip, sizeof ip, _hub_info + 17); snprintf(buf, sizeof buf, "Hub AP  %s", ip); }
+    else if (!(_hub_info[0] & DISP_HUB_ETH_UP)) { snprintf(buf, sizeof buf, "Hub Ethernet: no link"); col = C_ORANGE; }
+    else { fmt_ip(ip, sizeof ip, _hub_info + 7); snprintf(buf, sizeof buf, "Hub  %s", ip); col = C_GREEN_LIT; }
+    lv_label_set_text(_cm_st[3], buf);
+    lv_obj_set_style_text_color(_cm_st[3], lv_color_hex(col), 0);
+}
+
+// Once a second: the landing's status lines while it is up, and the System
+// page's, which asks the hub again every other second (its uptime and link).
+// Runs four times a second so the hub's answer shows at once.
+static void cfg_menu_timer_cb(lv_timer_t *) {
+    static uint8_t tick = 0;
+    bool fresh = false;
+    if (_hub_info_pending) {
+        _hub_info_pending = false;
+        memcpy(_hub_info, _hub_info_in, sizeof _hub_info);
+        _hub_info_valid = true;
+        fresh = true;
+    }
+    bool second = (++tick % 4) == 0;
+    if (!_scr_cfg_menu || lv_scr_act() != _scr_cfg_menu || !(second || fresh)) return;
+    cfg_menu_refresh();
+    if (_sy_panel && !lv_obj_has_flag(_sy_panel, LV_OBJ_FLAG_HIDDEN)) {
+        sys_panel_refresh();
+        if (tick % 8 == 0) disp_send_raw(DISP_MSG_GET_HUB_INFO, nullptr, 0);
+    }
+}
+
+static void ev_cm_cam_setup(lv_event_t *) { _pending_action = NavAction::GOTO_CAM_SETUP; }
+
+static void build_cfg_menu() {
+    _scr_cfg_menu = lv_obj_create(nullptr);
+    lv_obj_set_size(_scr_cfg_menu, LCD_WIDTH, LCD_HEIGHT);
+    lv_obj_set_style_bg_color(_scr_cfg_menu, lv_color_hex(C_BG), 0);
+    lv_obj_set_style_pad_all(_scr_cfg_menu, 0, 0);
+    lv_obj_remove_flag(_scr_cfg_menu, LV_OBJ_FLAG_SCROLLABLE);
+
+    build_top_bar(_scr_cfg_menu, 3);
+
+    struct Tile { const char *icon, *title, *sub; lv_event_cb_t cb; };
+    static const Tile TILES[4] = {
+        { LV_SYMBOL_SETTINGS, "Camera setup",
+          "Per camera: speeds, Find Home, Set Ref 0/0,\n"
+          "invert / LANC / slider / look-at, slider angle.", ev_cm_cam_setup },
+        { LV_SYMBOL_SHUFFLE, "Mounts",
+          "Paired mounts: MAC, online, signal.\n"
+          "Forget a slot.", ev_mounts_open },
+        { LV_SYMBOL_USB, "Pad",
+          "USB controller: On switch, the camera\n"
+          "it drives, live stick bars, button help.", ev_pad_open },
+        { LV_SYMBOL_LIST, "System",
+          "The hub's network: Ethernet and WiFi AP\n"
+          "IP and MAC, uptime.  This display's chip and build.", ev_sys_open },
+    };
+    // Two by two, filling the screen under the top bar.
+    const int gap = 10, x0 = 10, y0 = 60;
+    const int w = (LCD_WIDTH - 2 * x0 - gap) / 2, h = (LCD_HEIGHT - y0 - 10 - gap) / 2;
+    for (int i = 0; i < 4; i++) {
+        lv_obj_t *t = lv_button_create(_scr_cfg_menu);
+        lv_obj_set_size(t, w, h);
+        lv_obj_set_pos(t, x0 + (i % 2) * (w + gap), y0 + (i / 2) * (h + gap));
+        card_style(t, C_SURF);
+        lv_obj_set_style_radius(t, 10, 0);
+        lv_obj_set_style_shadow_width(t, 0, 0);
+        lv_obj_set_style_bg_color(t, lv_color_hex(C_SURF2), LV_STATE_PRESSED);
+        lv_obj_set_style_border_color(t, lv_color_hex(C_ACCENT2), LV_STATE_PRESSED);
+        lv_obj_set_style_pad_all(t, 16, 0);
+        lv_obj_remove_flag(t, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_event_cb(t, TILES[i].cb, LV_EVENT_CLICKED, nullptr);
+
+        lv_obj_t *ic = make_label(t, TILES[i].icon, &lv_font_montserrat_22, C_ACCENT2);
+        lv_obj_set_pos(ic, 0, 0);
+        lv_obj_t *ar = make_label(t, LV_SYMBOL_RIGHT, &lv_font_montserrat_16, C_DIM);
+        lv_obj_align(ar, LV_ALIGN_TOP_RIGHT, 0, 2);
+        lv_obj_t *ti = make_label(t, TILES[i].title, &lv_font_montserrat_22, C_TEXT);
+        lv_obj_set_pos(ti, 40, 0);
+        lv_obj_t *sb = make_label(t, TILES[i].sub, &lv_font_montserrat_12, C_DIM);
+        lv_obj_set_pos(sb, 0, 44);
+        _cm_st[i] = make_label(t, "", &lv_font_montserrat_14, C_TEXT);
+        lv_obj_align(_cm_st[i], LV_ALIGN_BOTTOM_LEFT, 0, 0);
+    }
+    if (!_sy_panel) build_sys_panel();
+    cfg_menu_refresh();
 }
 
 static void lvgl_task_fn(void *arg) {
     lv_timer_create(la_flash_timer_cb, 500, nullptr);
     lv_timer_create(pad_timer_cb, 1000 / PAD_JOG_RATE_HZ, nullptr);   // (P4) the USB controller
+    lv_timer_create(cfg_menu_timer_cb, 250, nullptr);                 // (P4) Config landing's status lines
     for (;;) {
         if (xSemaphoreTake(_lvgl_mux, portMAX_DELAY)) {
 
@@ -3906,6 +4173,7 @@ static void lvgl_task_fn(void *arg) {
             if (_pending_action != NavAction::NONE) {
                 NavAction act  = _pending_action;
                 _pending_action = NavAction::NONE;
+                hide_config_panels();   // (P4) the Mounts / Pad pages sit over the screen
                 switch (act) {
                 case NavAction::GOTO_POSITIONS:
                     if (lv_scr_act() == _scr_config) ev_send_config(nullptr);
@@ -3919,8 +4187,18 @@ static void lvgl_task_fn(void *arg) {
                     lv_scr_load(_scr_positions);
                     break;
                 case NavAction::GOTO_CONFIG:
+                    // (P4) The landing page.  Back from Camera setup saves first.
+                    if (_scr_config && lv_scr_act() == _scr_config) ev_send_config(nullptr);
                     destroy_detail_screen();
                     destroy_positions_screen();
+                    destroy_config_screen();
+                    if (!_scr_cfg_menu) build_cfg_menu();
+                    cfg_menu_refresh();
+                    lv_obj_update_layout(_scr_cfg_menu);
+                    lv_scr_load(_scr_cfg_menu);
+                    disp_send_raw(DISP_MSG_GET_MOUNT_TABLE, nullptr, 0);   // the Mounts tile's count
+                    break;
+                case NavAction::GOTO_CAM_SETUP:
                     _cfg_cam = 0;
                     if (!_scr_config) build_config_screen();
                     lv_obj_update_layout(_scr_config);
@@ -3940,7 +4218,7 @@ static void lvgl_task_fn(void *arg) {
                     }
                     break;
                 case NavAction::GOTO_STATUS_FROM_CONFIG:
-                    ev_send_config(nullptr);   // sliders still exist, save first
+                    if (_scr_config) ev_send_config(nullptr);   // sliders still exist, save first
                     lv_scr_load(_scr_status);
                     destroy_config_screen();
                     if (!_scr_detail) {
@@ -4570,7 +4848,7 @@ void hub_ui_update_clients(uint8_t tcp_count, uint8_t ws_count) {
     if (!xSemaphoreTake(_lvgl_mux, pdMS_TO_TICKS(100))) return;
     char buf[32];
     snprintf(buf, sizeof(buf), "TCP: %u   WS: %u", tcp_count, ws_count);
-    for (int t = 0; t < 3; t++)
+    for (int t = 0; t < 4; t++)
         if (_lbl_clients[t]) lv_label_set_text(_lbl_clients[t], buf);
     xSemaphoreGive(_lvgl_mux);
 }
