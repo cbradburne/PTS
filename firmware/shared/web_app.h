@@ -2384,19 +2384,24 @@ function makeCamBtns(containerId) {
             // PC app's camera buttons do — a running camera's button stops it
             // even with Run disarmed, rather than selecting it.
             if (_runMode || camRunning(i)) { toggleRun(i); return; }
-            selCam = i;
-            const col = CAM_ACCENT[i];
-            document.documentElement.style.setProperty('--cam-color', col);
-            document.documentElement.style.setProperty('--cam-bg', CAM_BG[i]);
-            refreshCamBtns();
-            refreshPosGrid();
-            showSelPresets();
-            if (arcPT) arcPT.setColor(col);
-            if (arcSZ) arcSZ.setColor(col);
-            if (_extActive && _extPage === 'positions') refreshExtPositions();
+            selectCam(i);
         });
         bar.appendChild(btn);
     }
+}
+
+// Makes camera i the selected one: a tap on its button, or a controller's L1 / R1.
+function selectCam(i) {
+    selCam = i;
+    const col = CAM_ACCENT[i];
+    document.documentElement.style.setProperty('--cam-color', col);
+    document.documentElement.style.setProperty('--cam-bg', CAM_BG[i]);
+    refreshCamBtns();
+    refreshPosGrid();
+    showSelPresets();
+    if (arcPT) arcPT.setColor(col);
+    if (arcSZ) arcSZ.setColor(col);
+    if (_extActive && _extPage === 'positions') refreshExtPositions();
 }
 
 function refreshCamBtns() {
@@ -3166,12 +3171,23 @@ function _stopJogLoop() {
 //   (left stick Y unused)         right stick Y -> tilt
 //   LT / RT triggers -> zoom      (zoom = RT - LT, so both fully
 //                                  pressed cancels to 0)
+// Buttons, as the P4 display does them (hub_display.cpp pad_buttons()):
+//   Cross / A        -> one autofocus on the selected camera
+//   L1 / R1          -> previous / next connected camera
+//   D-pad up / down  -> pan/tilt speed preset up / down
+//   D-pad right/left -> slider/zoom speed preset up / down
+// A press acts once; a button already held when the pad appears is not one.
 // Drives the *selected* camera through the same jog path as the
 // on-screen sticks (_jl / _jr + _sendJog), so the at-position and
 // look-at side-effects and the 80 ms rate-limit come along for free.
 // ============================================================
 let _padRaf   = null;    // non-null while polling a connected pad
 let _padDrive = false;   // pad is commanding motion (owes a zero-stop on release)
+let _padPrev  = null;    // buttons held at the last poll (null: none read yet)
+
+// The Gamepad API's standard layout.
+const PAD_CROSS = 0, PAD_L1 = 4, PAD_R1 = 5,
+      PAD_UP = 12, PAD_DOWN = 13, PAD_LEFT = 14, PAD_RIGHT = 15;
 
 // Per-axis deadzone with edge rescaling (same shape as the on-screen sticks).
 function _padDead(v, dz) {
@@ -3183,6 +3199,65 @@ function _padAxis(gp, i) { return (gp.axes && gp.axes.length > i) ? gp.axes[i] :
 function _padTrig(gp, i) { const b = gp.buttons && gp.buttons[i];
     return b == null ? 0 : (typeof b === 'object' ? b.value : b); }
 
+function _padHeld(gp) {
+    const held = [];
+    if (gp.buttons) for (let i = 0; i < gp.buttons.length; i++) {
+        const b = gp.buttons[i];
+        held[i] = typeof b === 'object' ? b.pressed : b > 0.5;
+    }
+    return held;
+}
+
+// Stops the selected camera if the pad was driving it.
+function _padStopDrive() {
+    if (!_padDrive) return;
+    _jr.x = _jr.y = _jl.x = _jl.y = 0;
+    _sendJog(true);             // guaranteed zero-velocity stop
+    _padDrive = false;
+}
+
+// L1 / R1: the next connected camera that way, wrapping round.  The camera
+// it was moving stops first.  Nothing happens when no other is connected.
+function _padStepCam(step) {
+    let next = -1;
+    for (let k = 1; k <= NUM_MOUNTS && next < 0; k++) {
+        const c = ((selCam - 1 + step * k) % NUM_MOUNTS + NUM_MOUNTS) % NUM_MOUNTS + 1;
+        if (camSt[c].connected) next = c;
+    }
+    if (next < 0 || next === selCam) return;
+    _padStopDrive();
+    selectCam(next);
+    _padToast('🎮 ' + camName(next));
+}
+
+// A speed dial one step, as a tap on it: the dial itself moves when the
+// mount's STATUS says it has.  Off (dormant) dials take nothing, as taps.
+function _padSpeed(which, step) {
+    if (!presetDialLive(which)) return;
+    const cs  = camSt[selCam];
+    const cur = which === 'pt' ? cs.activePtPreset : cs.activeSlPreset;
+    if (!cur) return;
+    const np = cur + step;
+    if (np < 1 || np > 4) return;
+    setPreset(which, np, true);
+}
+
+function _padButtons(gp) {
+    const held = _padHeld(gp);
+    const prev = _padPrev || held;      // the first read is not a press
+    _padPrev = held;
+    const pressed = i => held[i] && !prev[i];
+    if (pressed(PAD_L1)) _padStepCam(-1);
+    if (pressed(PAD_R1)) _padStepCam(+1);
+    // Cross / A, not a stick click: R3 goes down by accident in the middle of a pan.
+    if (pressed(PAD_CROSS) && !camAutofocus(selCam))
+        _padToast('🎮 ' + camName(selCam) + ': no camera linked for focus');
+    if (pressed(PAD_UP))    _padSpeed('pt', +1);
+    if (pressed(PAD_DOWN))  _padSpeed('pt', -1);
+    if (pressed(PAD_RIGHT)) _padSpeed('sz', +1);
+    if (pressed(PAD_LEFT))  _padSpeed('sz', -1);
+}
+
 function _padActivePad() {
     const pads = navigator.getGamepads ? navigator.getGamepads() : [];
     for (const p of pads) if (p && p.connected) return p;
@@ -3192,6 +3267,7 @@ function _padActivePad() {
 function _padPoll() {
     const gp = _padActivePad();
     if (gp) {
+        _padButtons(gp);
         const DZ = 0.10, TDZ = 0.04;
         let   slider = _padDead(_padAxis(gp, 0), DZ);   // left stick X
         const pan    = _padDead(_padAxis(gp, 2), DZ);   // right stick X
@@ -3206,11 +3282,11 @@ function _padPoll() {
             _jl.x = slider; _jl.y = zoom;
             _padDrive = true;
             _sendJog(false);            // rate-limited to 80 ms internally
-        } else if (_padDrive) {
-            _jr.x = _jr.y = _jl.x = _jl.y = 0;
-            _sendJog(true);             // guaranteed zero-velocity stop
-            _padDrive = false;
+        } else {
+            _padStopDrive();
         }
+    } else {
+        _padPrev = null;
     }
     _padRaf = requestAnimationFrame(_padPoll);
 }
@@ -3218,7 +3294,8 @@ function _padPoll() {
 function _startPad() { if (_padRaf === null) _padRaf = requestAnimationFrame(_padPoll); }
 function _stopPad() {
     if (_padRaf !== null) { cancelAnimationFrame(_padRaf); _padRaf = null; }
-    if (_padDrive) { _jr.x = _jr.y = _jl.x = _jl.y = 0; _sendJog(true); _padDrive = false; }
+    _padStopDrive();
+    _padPrev = null;
 }
 
 // Small auto-hiding toast so the operator knows a controller is live.
@@ -4103,15 +4180,23 @@ function wireFocusBtn(btn) {
     btn.setAttribute('aria-label', 'Auto focus');
     btn.addEventListener('click', e => {
         e.stopPropagation();
-        const m = focusCamOf(btn);
-        if (camLinkState(m) !== 'ready') return;
-        camSend(m, bmdAutofocus());
-        // Green for as long as the camera panel's Auto Focus flashes: the
-        // command LEFT, and nothing more can be known.
-        btn.classList.add('sent');
-        clearTimeout(btn._flashT);
-        btn._flashT = setTimeout(() => btn.classList.remove('sent'), 400);
+        camAutofocus(focusCamOf(btn));
     });
+}
+// One autofocus on camera m: a Focus button, or a controller's Cross / A.
+// Every Focus button for that camera flashes green for as long as the camera
+// panel's Auto Focus does: the command LEFT, and nothing more can be known.
+// False when the camera is not ready to take it.
+function camAutofocus(m) {
+    if (camLinkState(m) !== 'ready') return false;
+    camSend(m, bmdAutofocus());
+    document.querySelectorAll('.focus-btn').forEach(b => {
+        if (focusCamOf(b) !== m) return;
+        b.classList.add('sent');
+        clearTimeout(b._flashT);
+        b._flashT = setTimeout(() => b.classList.remove('sent'), 400);
+    });
+    return true;
 }
 function refreshFocusBtns() {
     document.querySelectorAll('.focus-btn').forEach(b => {
