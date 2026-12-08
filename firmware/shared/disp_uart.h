@@ -78,6 +78,22 @@
                                           //           slot number, which is what it did before names
                                           //           existed. UPDATE_CAM says WHICH satellite a
                                           //           mount is on; this says what to call it.
+// v4 — the display's System page
+#define DISP_MSG_HUB_INFO          0x17   // hub → display, DISP_HUB_INFO_LEN bytes:
+                                          //   [0]      DISP_HUB_* flags
+                                          //   [1..6]   Ethernet MAC   (zero on a WiFi-only hub)
+                                          //   [7..10]  Ethernet IPv4  (zero until DHCP / link-local)
+                                          //   [11..16] WiFi AP MAC
+                                          //   [17..20] WiFi AP IPv4
+                                          //   [21]     WiFi AP channel
+                                          //   [22..25] hub uptime, seconds, big-endian
+                                          //   [26..57] AP SSID, NUL-padded
+#define DISP_MSG_GET_HUB_INFO      0x18   // display → hub, 0 bytes: asks for a DISP_MSG_HUB_INFO
+#define DISP_HUB_INFO_LEN          58
+#define DISP_HUB_WIRED             0x01   // the hub has Ethernet (HUB_WIRED build)
+#define DISP_HUB_ETH_UP            0x02   // ...and its link is up
+#define DISP_HUB_ETH_100M          0x04   // 100 Mbit/s (else 10)
+#define DISP_HUB_ETH_FULL          0x08   // full duplex
 
 #define DISP_UART_MAX_PAYLOAD      80
 

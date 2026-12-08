@@ -413,6 +413,34 @@ static void disp_send_mount_table() {
     bcast_mount_table();                        // ...and to TCP / WS / USB clients
 }
 
+// The hub's own network details, for the display's System page.  Sent when the
+// display asks (DISP_MSG_GET_HUB_INFO), which it does every two seconds while
+// that page is up.  Layout in disp_uart.h.
+static void disp_send_hub_info() {
+    uint8_t b[DISP_HUB_INFO_LEN] = {};
+#if HUB_WIRED
+    b[0] |= DISP_HUB_WIRED;
+    if (ETH.linkUp()) {
+        b[0] |= DISP_HUB_ETH_UP;
+        if (ETH.linkSpeed() == 100) b[0] |= DISP_HUB_ETH_100M;
+        if (ETH.fullDuplex())       b[0] |= DISP_HUB_ETH_FULL;
+    }
+    ETH.macAddress(b + 1);
+    IPAddress eip = ETH.localIP();
+    for (int i = 0; i < 4; i++) b[7 + i] = eip[i];
+#endif
+    WiFi.softAPmacAddress(b + 11);
+    IPAddress apip = WiFi.softAPIP();
+    for (int i = 0; i < 4; i++) b[17 + i] = apip[i];
+    b[21] = (uint8_t)AP_CHANNEL;
+    uint32_t up = millis() / 1000;
+    b[22] = up >> 24; b[23] = up >> 16; b[24] = up >> 8; b[25] = up;
+    strncpy((char *)b + 26, AP_SSID, 31);       // the last byte stays NUL
+    disp_lock();
+    disp_uart_send(Serial1, DISP_MSG_HUB_INFO, b, sizeof(b));
+    disp_unlock();
+}
+
 // Show (cam 1-5) or dismiss (cam 0) the pairing-conflict prompt on the display.
 static void disp_send_pair_conflict(uint8_t cam, const uint8_t *new_mac,
                                     const uint8_t *old_mac) {
@@ -2730,6 +2758,10 @@ static void dispatch_disp_msg(uint8_t type, uint8_t len, const uint8_t *d) {
         // a screen that booted after the satellites would show "SAT 2" until
         // one of them happened to reconnect.
         disp_send_sat_names();
+        return;
+    }
+    if (type == DISP_MSG_GET_HUB_INFO) {
+        disp_send_hub_info();
         return;
     }
     if (type == DISP_MSG_HEALTH && len >= 24) {

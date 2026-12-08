@@ -73,6 +73,13 @@ void hub_ui_update_mount_table(const uint8_t *macs30);
 void hub_ui_notify_pair_conflict(uint8_t cam, const uint8_t *new_mac,
                                  const uint8_t *old_mac);
 
+// ---- System page (P4) ----
+// DISP_MSG_HUB_INFO from the hub: DISP_HUB_INFO_LEN bytes, laid out in disp_uart.h.
+void hub_ui_update_hub_info(const uint8_t *d, uint8_t len);
+// One line about this board for the System page, from the sketch's setup()
+// (the chip and memory calls stay out of the UI file, which also builds on a Mac).
+void hub_ui_set_board_info(const char *line);
+
 // Raw display→hub UART send (pairing decisions / table requests).
 // Implemented by the sketch (esp32_display.ino).
 void disp_send_raw(uint8_t type, const uint8_t *payload, uint8_t len);

@@ -29,6 +29,7 @@
 #include "../shared/disp_uart.h"
 #include "../shared/protocol.h"
 #include <esp_heap_caps.h>
+#include <esp_chip_info.h>
 
 // PAD_USB=0 builds it without the USB controller: the USB host never starts
 // and the PAD button just says PAD.
@@ -86,6 +87,16 @@ void setup() {
     Serial.printf("[DISP] internal RAM free %u KB, PSRAM free %u KB\n",
                   (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
                   (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
+
+    // For the System page.
+    esp_chip_info_t ci;
+    esp_chip_info(&ci);
+    char info[96];
+    snprintf(info, sizeof info, "ESP32-P4 v%d.%d,  PSRAM %u MB,  %u KB RAM free at boot",
+             ci.revision / 100, ci.revision % 100,
+             (unsigned)(ESP.getPsramSize() >> 20),
+             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024));
+    hub_ui_set_board_info(info);
 }
 
 void loop() {
@@ -240,6 +251,11 @@ static void dispatch_msg(uint8_t type, uint8_t len, const uint8_t *d) {
             // payload: 5 × MAC(6) — paired-mount table (all-zero = unbound)
             if (len < 30) break;
             hub_ui_update_mount_table(d);
+            break;
+
+        case DISP_MSG_HUB_INFO:
+            if (len < DISP_HUB_INFO_LEN) break;
+            hub_ui_update_hub_info(d, len);
             break;
 
         case DISP_MSG_PAIR_CONFLICT:

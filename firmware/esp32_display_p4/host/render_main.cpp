@@ -145,12 +145,8 @@ static void script() {
     int s = _step++;
     switch (s) {
     case 0: shot("1_home"); break;
-    case 1: _fake_pad.in.rx = 0.62f; _fake_pad.in.ly = -0.35f;   // a stick held, for the panel's bars
-            ev_pad_open(nullptr); break;
-    case 2: shot("2_controller_panel");
-            ev_pad_close(nullptr);
-            _fake_pad.in = PadInput();
-            _pending_cam = 1; _pending_action = NavAction::OPEN_DETAIL; break;
+    case 2: _pending_cam = 1; _pending_action = NavAction::OPEN_DETAIL; break;
+            // (the controller panel is behind Config now: 6b_pad_page)
     case 3: shot("3_detail_cam2");
             run_press(); break;                                    // RUN held: four positions
     case 8: shot("3j_detail_cam2_run_held"); break;               // two seconds in
@@ -183,11 +179,33 @@ static void script() {
              _fake_pad.in.buttons = PAD_BTN_SOUTH; break;          // Cross: autofocus, pad's camera
     case 26: _fake_pad.in.buttons = 0;
              shot("4_positions"); _pending_action = NavAction::GOTO_CONFIG; break;
-    case 27: shot("5_config"); _pending_action = NavAction::GOTO_STATUS_FROM_CONFIG; break;
-    case 28: _mp_act_open = true; break;
-    case 29: shot("6_mounts_panel"); _mp_act_close = true; pad_plugged(false); break;
-    case 30: shot("7_home_no_controller"); break;
-    default: if (s > 30) longjmp(_done, 1);                        // the rest: RUN's hold running
+    case 27: shot("5_config_landing_no_hub_info");
+             { // the hub's answer to DISP_MSG_GET_HUB_INFO: a wired hub, link up
+                 uint8_t h[DISP_HUB_INFO_LEN] = {};
+                 h[0] = DISP_HUB_WIRED | DISP_HUB_ETH_UP | DISP_HUB_ETH_100M | DISP_HUB_ETH_FULL;
+                 const uint8_t emac[6] = { 0x24, 0x58, 0x7C, 0x0A, 0x11, 0x23 }, eip[4] = { 192, 168, 1, 50 };
+                 const uint8_t amac[6] = { 0x24, 0x58, 0x7C, 0x0A, 0x11, 0x21 }, aip[4] = { 192, 168, 4, 1 };
+                 memcpy(h + 1, emac, 6); memcpy(h + 7, eip, 4);
+                 memcpy(h + 11, amac, 6); memcpy(h + 17, aip, 4);
+                 h[21] = 1; h[24] = 0x0E; h[25] = 0x10;           // up an hour
+                 strcpy((char *)h + 26, "PTS-Hub");
+                 hub_ui_update_hub_info(h, sizeof h);
+                 hub_ui_set_board_info("ESP32-P4 v3.2,  PSRAM 32 MB,  412 KB RAM free at boot");
+             }
+             break;
+    case 29: shot("5_config_landing"); _pending_action = NavAction::GOTO_CAM_SETUP; break;
+    case 30: shot("5b_config_camera_setup"); _pending_action = NavAction::GOTO_CONFIG; break;
+    case 31: _mp_act_open = true; break;
+    case 32: shot("6_mounts_page"); _mp_act_close = true;
+             _fake_pad.in.rx = 0.62f; _fake_pad.in.ly = -0.35f;
+             ev_pad_open(nullptr); break;
+    case 33: shot("6b_pad_page"); ev_pad_close(nullptr); _fake_pad.in = PadInput();
+             ev_sys_open(nullptr); break;
+    case 35: shot("6c_system_page");
+             _pending_action = NavAction::GOTO_STATUS_FROM_CONFIG; break;   // Home, from a page: it hides
+    case 36: shot("6d_home_after_system_page"); pad_plugged(false); break;
+    case 37: shot("7_home_no_controller"); break;
+    default: if (s > 37) longjmp(_done, 1);                        // the rest: RUN's hold running
     }
 }
 #endif
