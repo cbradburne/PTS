@@ -145,11 +145,12 @@ for what, why in (("MALLOC_CAP_INTERNAL", "internal RAM, which free_heap cannot 
                   ("esp_wifi_get_channel", "whether the channel had moved"),
                   ("ble_cam_activity_bits()", "what BLE was doing")):
     assert what in snap, f"the snapshot does not record {why}"
-assert "ble_cam_health_flags" not in snap, \
-    "the snapshot calls ble_cam_health_flags(), which CLEARS the camera write-\n" \
-    "    error latch — a snapshot would swallow a fault the PC app has not seen"
+assert "ble_cam_health_flags" not in snap and "ble_cam_take_cmd_window" not in snap, \
+    "the snapshot reads the health report's camera part — taking its window\n" \
+    "    would swallow a camera fault the PC app has not been sent"
 act = body(BLE, "static uint8_t ble_cam_activity_bits(")
-assert "_bc_write_err" not in act, "ble_cam_activity_bits() touches the latch"
+assert "_bc_n_" not in act and "ble_cam_take_cmd_window" not in act, \
+    "ble_cam_activity_bits() touches the camera-command window"
 sent = body(INO, "static void on_espnow_sent(")
 assert sent.index("_espnow_cb_last_ms") < sent.index("if (s == ESP_NOW_SEND_SUCCESS)"), \
     "the completion clock is set on one status only; a FAIL returns the buffer\n" \

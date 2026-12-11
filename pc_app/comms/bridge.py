@@ -43,6 +43,7 @@ from .protocol import (PacketReader, Packet, Cmd, decode_health, bridge_reinits,
                        SAT_DOWNLINK_PAYLOAD_LEN, SAT_DOWNLINK_MIN_LEN,
                        MOUNT_OUTAGE_PAYLOAD_LEN,
                        decode_mount_outage, EspnowRejectCode, HEALTH_PACE_OFF,
+                       describe_cam_fail,
                        decode_sat_ips, decode_hub_net, HUB_NET_PAYLOAD_LEN,
                        HUB_NET_LINK_UP, HUB_NET_LINK_FULL, HUB_NET_LINK_COUNTED,
                        HUB_NET_LINK_100, HUB_NET_LINK_10, HUB_NET_TO_HUB,
@@ -1311,8 +1312,24 @@ class Bridge:
                     # that drops what it receives, and they look the same
                     # without this.
                     ble += " (subscribed but camera has never reported)"
+            # The camera's commands this window, on firmware that queues them
+            # (shared/cam_cmd_queue.h): only when there were any, so a quiet
+            # mount's line stays as it was.  "Replaced" is a held button doing
+            # its job — the camera got the value it reached, not every step.
+            if h.cam_sent is not None and (h.cam_sent or h.cam_replaced):
+                ble += " | camera commands: %d sent%s, slowest answer %d ms" % (
+                    h.cam_sent,
+                    (", %d replaced by a newer value" % h.cam_replaced
+                     if h.cam_replaced else ""),
+                    h.cam_slowest_ms)
             if h.flags & HEALTH_FLAG_CAM_WR_ERR:
                 ble += " | CAMERA WRITE FAILED"
+                # How many, and why the last one did — the camera's own refusal
+                # included, which no firmware before the queue could see.
+                if h.cam_failed:
+                    ble += " — %d command%s; the last: %s" % (
+                        h.cam_failed, "" if h.cam_failed == 1 else "s",
+                        describe_cam_fail(h.cam_fail_code))
             if h.flags & HEALTH_FLAG_CAM_CACHE_FULL:
                 # Silent data loss otherwise: some camera value simply never
                 # arrives, and the only symptom is a dash where a number

@@ -192,9 +192,6 @@ static uint16_t _bc_conn = BLE_HS_CONN_HANDLE_NONE;
 // connection.  0 = not discovered yet, and a write before then is dropped
 // rather than guessed at.
 static uint16_t _bc_ctrl_handle = 0;
-// Sticky until reported: a write that fails between two health sends must not
-// be lost just because the next one succeeded.
-static bool     _bc_write_err   = false;
 // Notify handle for the camera's status characteristic, and its CCCD.  A
 // characteristic is not enough: notifications only start once 0x0001 is written
 // to the Client Characteristic Configuration Descriptor, which has to be
@@ -458,14 +455,169 @@ static int bc_on_svc(uint16_t conn, const struct ble_gatt_error *err,
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// Camera commands: one write out at a time, the newest value winning
+// ---------------------------------------------------------------------------
+// Every command used to go straight to NimBLE, which sends up to four writes
+// without waiting for the camera's answer and refuses the rest — see
+// shared/cam_cmd_queue.h for the bursts that failed.  Now one write is out at a
+// time, and the queue holds what comes in meanwhile.
+//
+// Each write now also asks for the camera's answer.  It went with no callback,
+// so the only failure the mount could see was NimBLE refusing a write on the
+// spot; a camera that answered "no" looked exactly like one that obeyed.  On
+// 2026-12-11 cam1's camera ignored three autofocus presses, and all the log
+// could say was that the mount had passed them on.  The answer is now counted
+// and its code reported, in the health report's camera part ([60..69]).
+#define CAM_WQ_DEPTH       8
+// NimBLE gives up on an unanswered write after 30 s and calls back with
+// BLE_HS_ETIMEOUT.  This is the mount's own backstop past that: a callback that
+// never came would otherwise stop camera control for the rest of the link.
+#define CAM_WR_GIVE_UP_MS  35000UL
+
+// The PC app names these codes from protocol.h; it has no NimBLE to ask.
+static_assert(BLE_HS_ENOTCONN == CAM_FAIL_NOT_CONNECTED, "NimBLE's ENOTCONN moved");
+static_assert(BLE_HS_ETIMEOUT == CAM_FAIL_TIMEOUT, "NimBLE's ETIMEOUT moved");
+static_assert(BLE_HS_ERR_ATT_BASE == CAM_FAIL_ATT_BASE, "NimBLE's ATT error base moved");
+
+// shared/cam_cmd_queue.h, included by the sketch before this file.
+typedef CamCmdQueue<CAM_WQ_DEPTH, CAM_CONTROL_MAX_LEN> BcCmdQueue;
+static BcCmdQueue _bc_wq;   // loop task only
+
+// The write the camera has not answered yet, and its answer once it comes.  The
+// callback runs on the NimBLE host task, so these are touched only under the
+// lock.  An id rather than a flag: the answer to a write from a link that has
+// since dropped, or to one the backstop gave up on, must not release the write
+// that is out now.
+static portMUX_TYPE _bc_wr_mux     = portMUX_INITIALIZER_UNLOCKED;
+static uint32_t     _bc_wr_out     = 0;   // id of the write out, 0 = none
+static uint32_t     _bc_wr_ans     = 0;   // id answered and not yet counted
+static uint16_t     _bc_wr_ans_rc  = 0;   // its status: 0 = the camera took it
+static uint32_t     _bc_wr_ans_ms  = 0;
+// Loop task only.
+static uint32_t     _bc_wr_seq     = 0;
+static uint32_t     _bc_wr_sent_ms = 0;
+
+// Since the last health report, for the bridge tail.  Loop task only: the
+// callback hands its answer over, and bc_pump() counts it here.
+static uint16_t _bc_n_sent = 0, _bc_n_replaced = 0, _bc_n_failed = 0;
+static uint16_t _bc_fail_code = 0, _bc_slowest_ms = 0;
+
+static void bc_cmd_failed(uint16_t code, unsigned n = 1) {
+    _bc_n_failed  = (_bc_n_failed + n > 0xFFFF) ? 0xFFFF : (uint16_t)(_bc_n_failed + n);
+    _bc_fail_code = code;
+    Serial.printf("[CAM] %u command%s failed, code 0x%X\n", n, n == 1 ? "" : "s", code);
+}
+
+static int bc_on_write(uint16_t, const struct ble_gatt_error *err,
+                       struct ble_gatt_attr *, void *arg) {
+    uint32_t id = (uint32_t)(uintptr_t)arg;
+    uint16_t rc = err ? err->status : 0;
+    uint32_t t  = millis();
+    portENTER_CRITICAL(&_bc_wr_mux);
+    if (id == _bc_wr_out) {
+        _bc_wr_out    = 0;
+        _bc_wr_ans    = id;
+        _bc_wr_ans_rc = rc;
+        _bc_wr_ans_ms = t;
+    }
+    portEXIT_CRITICAL(&_bc_wr_mux);
+    return 0;
+}
+
+// Counts the last answer, and sends the next command once nothing is out.  Runs
+// on the loop task: from ble_cam_poll() every pass, and from ble_cam_send() so a
+// command with nothing ahead of it goes at once.
+static void bc_pump() {
+    portENTER_CRITICAL(&_bc_wr_mux);
+    uint32_t ans = _bc_wr_ans, ans_ms = _bc_wr_ans_ms, out = _bc_wr_out;
+    uint16_t ans_rc = _bc_wr_ans_rc;
+    _bc_wr_ans = 0;
+    portEXIT_CRITICAL(&_bc_wr_mux);
+
+    // Only one write is ever out, so an answer is to the last one sent.
+    if (ans) {
+        uint32_t took = ans_ms - _bc_wr_sent_ms;
+        if (took > _bc_slowest_ms) _bc_slowest_ms = took > 0xFFFF ? 0xFFFF : (uint16_t)took;
+        if (ans_rc) bc_cmd_failed(ans_rc);
+    }
+    if (out && (uint32_t)(millis() - _bc_wr_sent_ms) > CAM_WR_GIVE_UP_MS) {
+        bool gave_up = false;
+        portENTER_CRITICAL(&_bc_wr_mux);
+        if (_bc_wr_out == out) { _bc_wr_out = 0; gave_up = true; }   // a late answer is ignored
+        portEXIT_CRITICAL(&_bc_wr_mux);
+        if (gave_up) bc_cmd_failed(CAM_FAIL_NO_ANSWER);
+        return;      // an answer that raced in is counted next pass
+    }
+    // The link went with commands still waiting: they will never be sent, and
+    // the next link must not inherit them — the camera may have been changed
+    // by hand since, and a stale value would undo that.
+    if (!_bc_connected || !_bc_ctrl_handle) {
+        unsigned n = _bc_wq.clear();
+        if (n) bc_cmd_failed(CAM_FAIL_NOT_CONNECTED, n);
+        return;
+    }
+    if (out || !_bc_wq.count) return;
+
+    uint8_t  d[CAM_CONTROL_MAX_LEN];
+    uint16_t n = 0;
+    _bc_wq.next(d, &n);
+    uint32_t id = ++_bc_wr_seq;
+    if (!id) id = ++_bc_wr_seq;      // 0 means "none"
+    portENTER_CRITICAL(&_bc_wr_mux);
+    _bc_wr_out = id;
+    portEXIT_CRITICAL(&_bc_wr_mux);
+    _bc_wr_sent_ms = millis();
+    int rc = ble_gattc_write_flat(_bc_conn, _bc_ctrl_handle, d, n,
+                                  bc_on_write, (void *)(uintptr_t)id);
+    if (rc) {
+        // Refused on the spot, so no answer is coming.  The answer is cleared as
+        // well in case NimBLE called back from inside the call: counted twice,
+        // one failure would read as two.
+        portENTER_CRITICAL(&_bc_wr_mux);
+        if (_bc_wr_out == id) _bc_wr_out = 0;
+        if (_bc_wr_ans == id) _bc_wr_ans = 0;
+        portEXIT_CRITICAL(&_bc_wr_mux);
+        bc_cmd_failed((uint16_t)rc);
+    } else if (_bc_n_sent < 0xFFFF) {
+        _bc_n_sent++;
+    }
+}
+
 // Relay a Blackmagic command to the camera, byte for byte.  The mount never
-// interprets it — see CMD_CAM_CONTROL in protocol.h for why.
+// interprets it beyond knowing which setting it sets — see CMD_CAM_CONTROL in
+// protocol.h for why.  False when it cannot go at all, and serial says why.
 bool ble_cam_send(const uint8_t *cmd, uint16_t len) {
-    if (!_bc_connected || !_bc_ctrl_handle) return false;
-    if (!len || len > CAM_CONTROL_MAX_LEN) return false;
-    int rc = ble_gattc_write_flat(_bc_conn, _bc_ctrl_handle, cmd, len, nullptr, nullptr);
-    if (rc) { Serial.printf("[CAM] write rc=%d\n", rc); _bc_write_err = true; }
-    return rc == 0;
+    if (!_bc_connected || !_bc_ctrl_handle) {
+        Serial.println("[CAM] command dropped — no camera link");
+        return false;
+    }
+    switch (_bc_wq.offer(cmd, len)) {
+    case BcCmdQueue::REPLACED:
+        if (_bc_n_replaced < 0xFFFF) _bc_n_replaced++;
+        break;
+    case BcCmdQueue::FULL:
+        bc_cmd_failed(CAM_FAIL_QUEUE_FULL);
+        return false;
+    case BcCmdQueue::BAD_LENGTH:
+        Serial.printf("[CAM] command dropped — %u bytes\n", len);
+        return false;
+    default:
+        break;
+    }
+    bc_pump();
+    return true;
+}
+
+// The camera part of the health report: this window's counts, then a new window.
+static void ble_cam_take_cmd_window(uint16_t *sent, uint16_t *replaced,
+                                    uint16_t *failed, uint16_t *fail_code,
+                                    uint16_t *slowest_ms) {
+    *sent = _bc_n_sent;  *replaced = _bc_n_replaced;  *failed = _bc_n_failed;
+    *fail_code = _bc_n_failed ? _bc_fail_code : 0;
+    *slowest_ms = _bc_slowest_ms;
+    _bc_n_sent = _bc_n_replaced = _bc_n_failed = 0;
+    _bc_fail_code = _bc_slowest_ms = 0;
 }
 
 static int bc_gap_event(struct ble_gap_event *ev, void *) {
@@ -1101,14 +1253,17 @@ static uint8_t ble_cam_health_flags() {
               | (_bc_have_bond ? 0 : HEALTH_FLAG_CAM_UNPAIRED)
               | (_bc_cache_full ? HEALTH_FLAG_CAM_CACHE_FULL : 0)
               | (_bc_subscribed ? HEALTH_FLAG_CAM_SUBSCR : 0)
-              | (_bc_notifies   ? HEALTH_FLAG_CAM_RX     : 0);
-    if (_bc_write_err) { f |= HEALTH_FLAG_CAM_WR_ERR; _bc_write_err = false; }
+              | (_bc_notifies   ? HEALTH_FLAG_CAM_RX     : 0)
+    // A failure this window.  Read, not cleared: the window is taken once per
+    // report, by ble_cam_take_cmd_window() in the same send_health(), so the
+    // flag and the counts in the tail always describe the same commands.
+              | (_bc_n_failed   ? HEALTH_FLAG_CAM_WR_ERR : 0);
     return f;
 }
 
 // What BLE is doing right now, for the NO_MEM snapshot (MOUNT_NOMEM_BLE_*).
-// Not ble_cam_health_flags(): that one latches — it clears _bc_write_err — and
-// a snapshot must never consume a camera fault the PC app has not been sent.
+// Not the health report's: a snapshot must never take the camera-command
+// window, or it would swallow a fault the PC app has not been sent.
 // Called from whichever task hit the refusal, which on a camera mount can be
 // the NimBLE host itself; every read here is a single flag.
 static uint8_t ble_cam_activity_bits() {
@@ -1151,6 +1306,10 @@ static uint8_t ble_cam_nomem_pause(uint32_t hold_ms) {
 }
 
 static void ble_cam_poll() {
+    // First, and before every early return below: the next camera command goes
+    // as soon as the last is answered, and a dropped link's leftovers go too.
+    bc_pump();
+
     uint32_t now = millis();
 
     // ble_gap_connect() is asynchronous: this only starts an attempt, and
@@ -1281,9 +1440,9 @@ static void ble_cam_poll() {
 
 BcPairState ble_cam_pair_state() { return _bc_pair_state; }
 
-// Camera state for the mount's OWN screen.  Separate from ble_cam_health_flags()
-// because that one latches — it clears _bc_write_err as a side effect — and a
-// UI refresh must never consume a fault the PC app has not seen yet.
+// Camera state for the mount's OWN screen.  Separate from ble_cam_health_flags(),
+// which is the PC app's account of the link: a screen standing where the camera
+// is needs only these few states.
 //
 // BCU_NONE for a mount with no camera bond, so the four mounts without one show
 // nothing rather than a permanent empty indicator.

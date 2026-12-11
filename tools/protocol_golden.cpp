@@ -142,6 +142,11 @@ static int do_emit() {
         t.probe_stale         = 0x0D0E;
         t.pace_waited         = 0x0E0F;
         t.pace_deepest        = 5;
+        t.cam_sent            = 0x1112;
+        t.cam_replaced        = 9;
+        t.cam_failed          = 0xFFFF;
+        t.cam_fail_code       = CAM_FAIL_ATT_BASE + 0x0E;
+        t.cam_slowest_ms      = 0x0313;
         encode_health_bridge_tail(hp + 24, &t);
         n = build_packet(buf, 2, 0x0203, CMD_HEALTH, hp, sizeof(hp));
         emit_pkt("health_bridge_tail", buf, n);

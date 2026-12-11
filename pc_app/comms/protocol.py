@@ -931,6 +931,14 @@ class HealthPayload:
     # one in flight, and the most waiting at once (HEALTH_PACE_OFF: not paced).
     pace_waited:         Optional[int] = None
     pace_deepest:        Optional[int] = None
+    # The camera's commands this window (shared/cam_cmd_queue.h on the mount):
+    # written to the camera, replaced by a newer value while they waited, failed,
+    # the last failure's code (CAM_FAIL_*), and the camera's slowest answer.
+    cam_sent:            Optional[int] = None
+    cam_replaced:        Optional[int] = None
+    cam_failed:          Optional[int] = None
+    cam_fail_code:       Optional[int] = None
+    cam_slowest_ms:      Optional[int] = None
 
     @property
     def anomaly(self) -> bool:
@@ -973,13 +981,48 @@ def decode_health(payload: bytes) -> HealthPayload:
         (tail["hb_sent"], tail["hb_stale"], tail["hb_stale_busy"],
          tail["probe_stale"]) = struct.unpack(
             ">HHHH", payload[24 + _HEALTH_BRIDGE_TAIL_V2:24 + _HEALTH_BRIDGE_TAIL_V3])
-    if len(payload) >= 24 + HEALTH_BRIDGE_TAIL_LEN:
+    if len(payload) >= 24 + _HEALTH_BRIDGE_TAIL_V4:
         tail["pace_waited"], tail["pace_deepest"] = struct.unpack(
-            ">HH", payload[24 + _HEALTH_BRIDGE_TAIL_V3:24 + HEALTH_BRIDGE_TAIL_LEN])
+            ">HH", payload[24 + _HEALTH_BRIDGE_TAIL_V3:24 + _HEALTH_BRIDGE_TAIL_V4])
+    if len(payload) >= 24 + HEALTH_BRIDGE_TAIL_LEN:
+        (tail["cam_sent"], tail["cam_replaced"], tail["cam_failed"],
+         tail["cam_fail_code"], tail["cam_slowest_ms"]) = struct.unpack(
+            ">HHHHH", payload[24 + _HEALTH_BRIDGE_TAIL_V4:24 + HEALTH_BRIDGE_TAIL_LEN])
     return HealthPayload(
         node_type=node_type, reset_reason=reset_reason, uptime_s=uptime_s,
         free_heap=free_heap, min_free_heap=min_free, loop_max_ms=loop_max_ms,
         tx_fail=tx_fail, rssi=rssi, flags=flags, node_u32=node_u32, **tail)
+
+
+# The ATT errors a camera can answer a write with (Bluetooth Core, Vol 3 Part F,
+# 3.4.1.1), in the words the log should use.
+_ATT_ERRORS = {
+    0x01: "invalid handle", 0x02: "read not permitted", 0x03: "write not permitted",
+    0x04: "invalid PDU", 0x05: "insufficient authentication",
+    0x06: "request not supported", 0x07: "invalid offset",
+    0x08: "insufficient authorization", 0x09: "prepare queue full",
+    0x0A: "attribute not found", 0x0B: "attribute not long",
+    0x0C: "encryption key too short", 0x0D: "invalid attribute value length",
+    0x0E: "unlikely error", 0x0F: "insufficient encryption",
+    0x10: "unsupported group type", 0x11: "insufficient resources",
+}
+
+
+def describe_cam_fail(code: int) -> str:
+    """Why a camera command failed, from the health report's CAM_FAIL_* code."""
+    if code == CAM_FAIL_QUEUE_FULL:
+        return "too many different settings already waiting, so it was dropped"
+    if code == CAM_FAIL_NO_ANSWER:
+        return "no answer at all, not even Bluetooth's own timeout"
+    if code == CAM_FAIL_NOT_CONNECTED:
+        return "the camera link dropped before it was sent or answered"
+    if code == CAM_FAIL_TIMEOUT:
+        return "the camera did not answer within 30 s"
+    if CAM_FAIL_ATT_BASE <= code < CAM_FAIL_ATT_BASE + 0x100:
+        att = code - CAM_FAIL_ATT_BASE
+        return "the camera refused it: %s (ATT 0x%02X)" % (
+            _ATT_ERRORS.get(att, "application error" if att >= 0x80 else "error"), att)
+    return "Bluetooth would not send it (NimBLE %d)" % code
 
 
 @dataclass
@@ -2078,14 +2121,24 @@ MOUNT_WEV_WIFI_OFF              = 7
 # and what the last camera scan held and gave back (to 24, since the ladder),
 # then the heartbeats and probes sent since the last report and how many went
 # on a stale clock (to 32, since 2026-09-27).
-HEALTH_BRIDGE_TAIL_LEN        = 36
+HEALTH_BRIDGE_TAIL_LEN        = 46
 _HEALTH_BRIDGE_TAIL_V1        = 16
 _HEALTH_BRIDGE_TAIL_V2        = 24
 _HEALTH_BRIDGE_TAIL_V3        = 32
+_HEALTH_BRIDGE_TAIL_V4        = 36
 # ...then, since 2026-10-11, what the send pacing held this window (to 36):
 # sends that waited, and the most waiting at once — HEALTH_PACE_OFF from a build
 # that does not pace.
 HEALTH_PACE_OFF               = 0xFFFF
+# ...then, since 2026-12-11, the camera's commands this window (to 46): written,
+# replaced by a newer value while they waited, failed, the last failure's code,
+# and the camera's slowest answer.  The codes are NimBLE's, as the mount was told
+# them, plus two of the mount's own (protocol.h names each).
+CAM_FAIL_NOT_CONNECTED        = 7
+CAM_FAIL_TIMEOUT              = 13
+CAM_FAIL_ATT_BASE             = 0x100
+CAM_FAIL_QUEUE_FULL           = 0xFF01
+CAM_FAIL_NO_ANSWER            = 0xFF02
 # Not an esp_err_t: the mount's own pacing held a send behind one that never
 # finished (shared/tx_pacer.h).  ESP-NOW's own codes are 0x3065-0x306D.
 MOUNT_TX_HELD                 = 0xF0F0

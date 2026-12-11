@@ -48,6 +48,7 @@
 #include <new>                      // placement new: the pacer lives in PSRAM
 #include "../shared/pos_run.h"      // cycling stored positions — the mount's own run
 #include "../shared/crash_report.h"
+#include "../shared/cam_cmd_queue.h" // camera commands: one write out, newest value wins
 #include "ble_camera.h"   // Blackmagic camera control over BLE
 #include "ui_types.h"   // ArcStrip struct — must be included before Arduino auto-prototypes
 
@@ -2066,6 +2067,12 @@ static void send_health(bool anomaly) {
         xSemaphoreGive(_tx_lock);
     }
 #endif
+    // The camera's commands this window (ble_camera.h): written, replaced by a
+    // newer value while they waited, failed and the last reason why, and the
+    // camera's slowest answer.  Taken here and only here, after the flags above
+    // read the same window.
+    ble_cam_take_cmd_window(&t.cam_sent, &t.cam_replaced, &t.cam_failed,
+                            &t.cam_fail_code, &t.cam_slowest_ms);
     encode_health_bridge_tail(p + 24, &t);
     send_to_hub(CMD_HEALTH, p, sizeof(p));   // no-op while unpaired (send_to_hub guards)
     _health_last_ms     = millis();
@@ -2403,10 +2410,10 @@ static void handle_hub_packet(const ParsedPacket &pkt) {
     // which has no idea what a Blackmagic command is and would log it as a bad
     // packet.  ACKed above either way: the ACK says the mount received the
     // command, and whether the camera link is up is reported separately in
-    // CMD_HEALTH, so a missing camera does not look like a dead mount.
+    // CMD_HEALTH, so a missing camera does not look like a dead mount.  The
+    // camera's own answer comes later and lands in the health report too.
     if (pkt.cmd == CMD_CAM_CONTROL) {
-        if (!ble_cam_send(pkt.payload, pkt.payload_len))
-            Serial.println("[BLECAM] camera command dropped — no link");
+        ble_cam_send(pkt.payload, pkt.payload_len);   // says on serial why, if it cannot
         return;
     }
 

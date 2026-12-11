@@ -170,6 +170,12 @@ SCALAR_MAP = {
     "MOUNT_WEV_WIFI_OFF":            ("MOUNT_WEV_WIFI_OFF", True),
     "HEALTH_BRIDGE_TAIL_LEN":        ("HEALTH_BRIDGE_TAIL_LEN", True),
     "HEALTH_PACE_OFF":               ("HEALTH_PACE_OFF", True),
+    # The camera part of the tail: the PC names each failure code the mount sends.
+    "CAM_FAIL_NOT_CONNECTED":        ("CAM_FAIL_NOT_CONNECTED", True),
+    "CAM_FAIL_TIMEOUT":              ("CAM_FAIL_TIMEOUT", True),
+    "CAM_FAIL_ATT_BASE":             ("CAM_FAIL_ATT_BASE", True),
+    "CAM_FAIL_QUEUE_FULL":           ("CAM_FAIL_QUEUE_FULL", True),
+    "CAM_FAIL_NO_ANSWER":            ("CAM_FAIL_NO_ANSWER", True),
     "MOUNT_TX_HELD":                 ("MOUNT_TX_HELD", True),
     # Names, held by the hub: the limits size a wire record at both ends, and
     # the sentinel addresses every name packet.
@@ -348,7 +354,9 @@ def golden_cases(pyproto) -> dict[str, tuple[int, int, int, bytes]]:
                                            8390000, 10, 3, -33, 0x02, 0x07010010)
                                + struct.pack(">IIIHHHHHHHHHHHH", 142000, 118000, 0xF00D,
                                              2, 0x04D2, 12288, 3, 87, 0x0102,
-                                             0x0B0C, 41, 0xFFFF, 0x0D0E, 0x0E0F, 5)),
+                                             0x0B0C, 41, 0xFFFF, 0x0D0E, 0x0E0F, 5)
+                               + struct.pack(">HHHHH", 0x1112, 9, 0xFFFF,
+                                             pyproto.CAM_FAIL_ATT_BASE + 0x0E, 0x0313)),
         "mount_event_nomem": (1, 0x0A0B, Cmd.MOUNT_EVENT,
                               bytes([pyproto.MOUNT_EVENT_NOMEM_REBOOT, 0x00, 0x03,
                                      0x00, 0x01, 0x00, 0x02, 0x00, 0x03, 0x00,
@@ -537,6 +545,14 @@ def check_golden(pyproto):
             fail("decode_health() misread the heartbeat counts in the C-built tail")
         if (ht.pace_waited, ht.pace_deepest) != (0x0E0F, 5):
             fail("decode_health() misread the pacing counts in the C-built tail")
+        if ((ht.cam_sent, ht.cam_replaced, ht.cam_failed, ht.cam_fail_code,
+             ht.cam_slowest_ms) != (0x1112, 9, 0xFFFF, 0x10E, 0x0313)):
+            fail("decode_health() misread the camera-command counts in the C-built tail")
+        # The pacing firmware (36 bytes), every mount until the camera queue
+        # ships, keeps its pacing and gains no camera counts.
+        h36 = pyproto.decode_health(c_pkts["health_bridge_tail"][7:-2][:24 + 36])
+        if h36.pace_deepest != 5 or h36.cam_sent is not None:
+            fail("decode_health() mishandles the 36-byte tail of the pacing firmware")
         # The heartbeats' firmware (32 bytes), every mount until pacing ships,
         # keeps its fields and gains no pacing.
         h32 = pyproto.decode_health(c_pkts["health_bridge_tail"][7:-2][:24 + 32])

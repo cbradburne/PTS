@@ -1198,8 +1198,28 @@ typedef struct __attribute__((packed)) {
 //   [56..57] sends that waited for the one in flight         u16 sat
 //   [58..59] the most waiting at once; 0xFFFF from a build    u16
 //            that does not pace (ESPNOW_TX_PACED 0)
-#define HEALTH_BRIDGE_TAIL_LEN  36
+// ...added 2026-12-11 with the camera's command queue (shared/cam_cmd_queue.h),
+// since the previous report like the six above.  Before it a write went to the
+// camera with no callback, so a camera that refused one was invisible:
+//   [60..61] camera commands written to the camera            u16 sat
+//   [62..63] ...replaced by a newer value while they waited    u16 sat
+//   [64..65] camera commands that failed — refused, never       u16 sat
+//            answered, not taken by Bluetooth, the link gone
+//            first, or too many waiting
+//   [66..67] the last failure's code, CAM_FAIL_* below          u16
+//   [68..69] the camera's slowest answer to a write, ms         u16 sat
+#define HEALTH_BRIDGE_TAIL_LEN  46
 #define HEALTH_PACE_OFF         0xFFFF
+// What [66..67] holds.  NimBLE's own status, so the mount reports what it was
+// told: CAM_FAIL_ATT_BASE + n is the camera's own ATT error n, and the two small
+// ones are NimBLE's ENOTCONN and ETIMEOUT (ble_camera.h checks that they still
+// are).  Any other code under 0x100 is NimBLE refusing the write on the spot.
+// The last two are the mount's own.
+#define CAM_FAIL_NOT_CONNECTED  7        // the camera link dropped before it answered
+#define CAM_FAIL_TIMEOUT        13       // NimBLE had no answer in 30 s
+#define CAM_FAIL_ATT_BASE       0x100    // + the ATT error the camera answered with
+#define CAM_FAIL_QUEUE_FULL     0xFF01   // too many different settings already waiting
+#define CAM_FAIL_NO_ANSWER      0xFF02   // not even NimBLE's timeout came back
 typedef struct {
     uint32_t iram_free;
     uint32_t iram_min;
@@ -1216,6 +1236,11 @@ typedef struct {
     uint16_t probe_stale;
     uint16_t pace_waited;
     uint16_t pace_deepest;
+    uint16_t cam_sent;
+    uint16_t cam_replaced;
+    uint16_t cam_failed;
+    uint16_t cam_fail_code;
+    uint16_t cam_slowest_ms;
 } HealthBridgeTail;
 
 // Not an esp_err_t: the mount's own pacing held a send because the one before it
@@ -1586,6 +1611,11 @@ static inline void encode_health_bridge_tail(uint8_t p[HEALTH_BRIDGE_TAIL_LEN],
     write_be16(p + 30, t->probe_stale);
     write_be16(p + 32, t->pace_waited);
     write_be16(p + 34, t->pace_deepest);
+    write_be16(p + 36, t->cam_sent);
+    write_be16(p + 38, t->cam_replaced);
+    write_be16(p + 40, t->cam_failed);
+    write_be16(p + 42, t->cam_fail_code);
+    write_be16(p + 44, t->cam_slowest_ms);
 }
 
 // The ladder, written straight after the snapshot.
