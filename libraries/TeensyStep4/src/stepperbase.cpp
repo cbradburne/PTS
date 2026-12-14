@@ -126,6 +126,13 @@ namespace TS4
                 stpTimer->stop();
                 TimerFactory::returnTimer(stpTimer);
             }
+            // If that was the timer a finished move left for cleanupTimer(),
+            // it has been returned now, and its mark goes with it.  Left set,
+            // the next cleanupTimer() takes the NEW move's timer and stops the
+            // move just started: a leg started in the same update() pass as the
+            // one before it finished, after that pass's cleanupTimer() — a zoom
+            // limit find's far leg on 2026-11-28, which "ran" 0.00 turns.
+            timerPendingReturn = false;
 
             stpTimer = TimerFactory::makeTimer();
             if (stpTimer != nullptr) {
@@ -169,6 +176,11 @@ namespace TS4
         }
         isMoving = false;
         v_sqr    = 0;
+        // The timer is returned, so a mark a finished move left on it goes
+        // too (see startMoveTo()).  Left set, the next start makes a new timer
+        // with the mark still on — startRotate() clears it only while it still
+        // holds the old timer — and the next cleanupTimer() stops that move.
+        timerPendingReturn = false;
         interrupts(); // <--- UNLOCK
     }
 
