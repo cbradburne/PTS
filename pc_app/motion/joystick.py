@@ -1,5 +1,5 @@
 """
-Xbox-compatible joystick input handler.
+Controller input: the sticks, as four axes for the dispatcher.
 
 Axis mapping:
   Left stick  X  →  Slider  (left/right)
@@ -7,37 +7,47 @@ Axis mapping:
   Right stick X  →  Pan     (left/right)
   Right stick Y  →  Tilt    (up/down)
 
-Pygame axis indices for a standard Xbox controller:
-  0 = Left stick X,  1 = Left stick Y
-  2 = Right stick X, 3 = Right stick Y
-
 Outputs normalised float values in [-1.0, 1.0] per axis.
 A deadzone is applied to prevent drift.
 
-Runs on the Qt main thread via a QTimer — pygame event pump is called
-from poll() which the main window drives at ~60Hz.
+The controller itself is read in a process of its own, motion/pad_reader.py.
+Reading it here, on the Qt main thread, froze the whole app for five seconds
+when a controller connected, and a thread would not have helped: pad_reader.py
+says why.  A thread here listens to that process, and poll(), which the
+dispatcher's QTimer calls at 20 Hz, takes the latest reading and applies the
+deadzone and smoothing exactly as before.
+
+A reading older than STALE_S counts as a centred stick.  If the reader stalls
+with the stick held over, the mount stops rather than carrying on at the last
+speed.
 """
 from __future__ import annotations
 
+import dataclasses
 import logging
 import math
+import os
+import subprocess
+import sys
+import threading
+import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional
 
-import pygame
-
 log = logging.getLogger(__name__)
-
-# Pygame axis indices
-_AXIS_LEFT_X  = 0   # Slider
-_AXIS_LEFT_Y  = 1   # Zoom
-_AXIS_RIGHT_X = 2   # Pan
-_AXIS_RIGHT_Y = 3   # Tilt
 
 DEFAULT_DEADZONE  = 0.08
 # EMA coefficient for axis smoothing.  Higher = more responsive, less filtering.
 # 0.6 at 20 Hz → ~83 ms time constant — removes ADC noise without dulling feel.
 _SMOOTH_ALPHA     = 0.6
+
+STALE_S      = 0.5    # no reading for this long: the sticks count as centred
+RETRY_S      = 5.0    # the reader stopped: start another after this long,
+RETRY_SLOW_S = 60.0   # or after this long if it stopped within _STARTUP_S
+_STARTUP_S   = 10.0   # (a reader that cannot start would otherwise loop)
+
+READER = Path(__file__).resolve().with_name("pad_reader.py")
 
 
 @dataclass
@@ -81,25 +91,140 @@ def circ_to_sq(x: int, y: int) -> tuple[int, int]:
     return round(x / max_c * mag), round(y / max_c * mag)
 
 
+@dataclass(frozen=True)
+class _Reading:
+    """What the reader process last said.  The listening thread replaces it
+    whole and never changes one in place, so the main thread always sees a
+    consistent reading without taking a lock."""
+    open: bool = False
+    gen:  int = 0                        # +1 for every controller opened
+    raw:  tuple = (0.0, 0.0, 0.0, 0.0)   # left X, left Y, right X, right Y
+    t:    float = 0.0                    # time.monotonic() last heard from
+
+
+class _Reader:
+    """The reader process, and the thread that listens to it."""
+
+    def __init__(self, argv: list[str]):
+        self.argv = argv
+        self.reading = _Reading()
+        self.proc: Optional[subprocess.Popen] = None
+        self._thread: Optional[threading.Thread] = None
+        self._retry_at = 0.0
+        self._closed = False
+
+    def ensure_running(self) -> None:
+        """Start a reader unless one is running or a retry is not yet due.
+        Cheap and never waits: the process is started from the new thread."""
+        if self._closed or (self._thread is not None and self._thread.is_alive()):
+            return
+        if time.monotonic() < self._retry_at:
+            return
+        self._thread = threading.Thread(target=self._run, name="pad-reader",
+                                        daemon=True)
+        self._thread.start()
+
+    def close(self) -> None:
+        self._closed = True
+        proc = self.proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+    def _run(self) -> None:
+        started = time.monotonic()
+        try:
+            proc = subprocess.Popen(
+                self.argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                env={**os.environ, "PYTHONIOENCODING": "utf-8",
+                     "PYTHONUNBUFFERED": "1"},
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except OSError as e:
+            self._retry_at = time.monotonic() + RETRY_SLOW_S
+            log.warning("Controller reader would not start (%s) — trying again "
+                        "in %.0f s", e, RETRY_SLOW_S)
+            return
+        self.proc = proc
+        try:
+            for raw in proc.stdout:
+                self._line(raw.decode("utf-8", "replace").rstrip())
+        except Exception:
+            log.exception("Controller reader: reading its output failed")
+        finally:
+            self.reading = dataclasses.replace(self.reading, open=False)
+            if proc.poll() is None:
+                proc.kill()
+            code = proc.wait()
+            for pipe in (proc.stdin, proc.stdout):
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+            quick = time.monotonic() - started < _STARTUP_S
+            delay = RETRY_SLOW_S if quick else RETRY_S
+            self._retry_at = time.monotonic() + delay
+            if not self._closed:
+                log.warning("Controller reader stopped (exit code %s) — starting "
+                            "it again in %.0f s", code, delay)
+
+    def _line(self, line: str) -> None:
+        kind, _, rest = line.partition(" ")
+        r = self.reading
+        if kind == "AXES":
+            try:
+                raw = tuple(float(v) for v in rest.split())
+            except ValueError:
+                raw = ()
+            if r.open and len(raw) == 4:
+                self.reading = dataclasses.replace(r, raw=raw, t=time.monotonic())
+                return
+        elif kind == "OPEN":
+            took, _, name = rest.partition(" ")
+            self.reading = _Reading(open=True, gen=r.gen + 1, t=time.monotonic())
+            log.info("Joystick: %s (opened in %s s)", name, took)
+            return
+        elif kind == "GONE":
+            self.reading = dataclasses.replace(r, open=False)
+            log.warning("Joystick disconnected")
+            return
+        elif kind == "NONE":
+            log.warning("No joystick detected — will keep checking quietly")
+            return
+        elif kind == "NOTREADY":
+            log.warning("Joystick present but not ready (%s) — retrying", rest)
+            return
+        elif kind == "SLOW":
+            secs, _, what = rest.partition(" ")
+            log.info("Controller reader busy for %s s (SDL %s) — the app "
+                     "carried on", secs, what)
+            return
+        if line:
+            log.warning("Controller reader: %s", line)
+
+
 class JoystickHandler:
     """
-    Manages pygame joystick initialisation and axis reading.
+    The sticks, for the dispatcher.
 
-    Call poll() regularly to pump the pygame event queue.
-    Read .axes for the latest values.
+    init() starts the reader process if it is not running (it never waits for
+    it), and poll() takes its latest reading.  Read .axes for the values.
     """
 
-    def __init__(self, deadzone: float = DEFAULT_DEADZONE):
-        self._deadzone    = deadzone
-        self._joystick: Optional[pygame.joystick.Joystick] = None
-        self.axes         = JoystickAxes()
-        self._smoothed    = JoystickAxes()   # EMA state
-        self._initialised = False
-        self._warned_no_joystick = False
-        self._warned_open_failed = False
+    def __init__(self, deadzone: float = DEFAULT_DEADZONE,
+                 reader: Optional[list[str]] = None):
+        self._deadzone = deadzone
+        self.axes      = JoystickAxes()
+        self._smoothed = JoystickAxes()   # EMA state
+        self._reader   = _Reader(reader or [sys.executable, str(READER)])
+        self._gen      = 0                # the controller being read; 0 = none
+        self._stale_t: Optional[float] = None   # last reading before a stall
+        self._warned_start = False
 
     def init(self) -> bool:
-        """Initialise pygame and connect to the first available joystick.
+        """Start the reader if need be.  True once a controller is open.
 
         MUST NOT RAISE. This is the retry path while nothing is plugged in, and
         it runs every tick from CommandDispatcher._tick — a QTimer slot. PyQt6
@@ -110,78 +235,62 @@ class JoystickHandler:
         do: the app died the moment the DualSense was connected, and started
         fine once it was already there.
         """
-        if not self._initialised:
-            pygame.init()
-            pygame.joystick.init()
-            self._initialised = True
-
         try:
-            # SDL only notices a device being plugged in while its event queue
-            # is being pumped, and nothing pumped it while we were unplugged:
-            # poll() returns before its own pump when there is no joystick, and
-            # the dispatcher returns before poll(). So the pump belongs here,
-            # in the one path that runs when nothing is connected. Without it
-            # SDL's device list and get_count() can disagree about what is
-            # actually openable.
-            pygame.event.pump()
-
-            if pygame.joystick.get_count() == 0:
-                # Retried at the tick rate while unplugged — warn once per
-                # absence, not twenty times a second.
-                if not self._warned_no_joystick:
-                    self._warned_no_joystick = True
-                    log.warning("No joystick detected — will keep checking quietly")
-                return False
-
-            self._warned_no_joystick = False
-            if self._joystick is None:
-                # A device that has just appeared is not necessarily openable
-                # yet. A DualSense over Bluetooth enumerates in stages, so
-                # get_count() can report it a moment before SDL will hand it
-                # over and Joystick(0) raises "Invalid joystick device number".
-                # Failing here costs one tick; it used to cost the app.
-                joy = pygame.joystick.Joystick(0)
-                joy.init()
-                name = joy.get_name()
-        except pygame.error as e:
-            # Assigned below only on a clean open, so a half-opened device never
-            # becomes the live handle.
-            if not self._warned_open_failed:
-                self._warned_open_failed = True
-                log.warning("Joystick present but not ready (%s) — retrying", e)
-            return False
-
-        if self._joystick is None:
-            self._warned_open_failed = False
-            self._joystick = joy
-            log.info(f"Joystick: {name}")
-        return True
+            self._reader.ensure_running()
+        except Exception as e:   # a thread that would not start
+            if not self._warned_start:
+                self._warned_start = True
+                log.warning("Controller reader not started: %s", e)
+        r = self._reader.reading
+        if self._gen == 0 and r.open:
+            self._gen = r.gen
+            self._smoothed = JoystickAxes()
+            self.axes = JoystickAxes()
+            self._stale_t = None
+        return self.connected
 
     def poll(self) -> bool:
         """
-        Pump pygame events and update self.axes.
+        Take the latest reading and update self.axes.
         Returns True if axes changed since last poll.
         """
-        if self._joystick is None:
+        if not self.connected:
             self.init()
             return False
 
-        try:
-            # Inside the guard, not before it: poll() runs from the same QTimer
-            # slot as init(), so a pygame error escaping from here aborts the
-            # app just as surely as one from the open. Unplugging mid-session is
-            # where that would land.
-            pygame.event.pump()
-            raw_lx = self._joystick.get_axis(_AXIS_LEFT_X)
-            raw_ly = self._joystick.get_axis(_AXIS_LEFT_Y)
-            raw_rx = self._joystick.get_axis(_AXIS_RIGHT_X)
-            raw_ry = self._joystick.get_axis(_AXIS_RIGHT_Y)
-        except pygame.error:
-            log.warning("Joystick disconnected")
-            self._joystick = None
+        r = self._reader.reading
+        if not r.open or r.gen != self._gen:
+            # Gone, or the reader stopped, or another controller arrived between
+            # two ticks.  One zeroed reading, returned as a change, so the
+            # dispatcher sends its stop on this tick; then init() looks again.
+            # `connected` only ever changes here and in init(), on this thread:
+            # had the listening thread cleared it, the dispatcher would have
+            # skipped this tick and never sent the stop.
+            self._gen = 0
+            self._stale_t = None
+            self._smoothed = JoystickAxes()
             self.axes = JoystickAxes()
             return True
 
+        if time.monotonic() - r.t > STALE_S:
+            # The reader is alive but has gone quiet: SDL busy, most likely
+            # with a controller arriving.  Where the stick is now is unknown,
+            # so it counts as centred and the mount stops rather than carrying
+            # on at the last speed.  Straight to zero, not through the
+            # smoothing, which would take another 0.4 s to get there.
+            if self._stale_t is None:
+                self._stale_t = r.t
+                log.warning("Controller readings stopped — the sticks count as "
+                            "centred until they come back")
+            changed = self.axes.to_int(1000) != (0, 0, 0, 0)
+            self._smoothed = JoystickAxes()
+            self.axes = JoystickAxes()
+            return changed
+        if self._stale_t is not None:
+            log.info("Controller readings back after %.1f s", r.t - self._stale_t)
+            self._stale_t = None
+
+        raw_lx, raw_ly, raw_rx, raw_ry = r.raw
         raw = JoystickAxes(
             pan    =  self._apply_deadzone(raw_rx),
             tilt   = -self._apply_deadzone(raw_ry),  # invert Y: up = positive
@@ -211,7 +320,11 @@ class JoystickHandler:
 
     @property
     def connected(self) -> bool:
-        return self._joystick is not None
+        return self._gen != 0
+
+    def close(self) -> None:
+        """Stop the reader now.  (It also stops by itself when the app exits.)"""
+        self._reader.close()
 
     def _apply_deadzone(self, value: float) -> float:
         if abs(value) < self._deadzone:

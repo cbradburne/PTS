@@ -31,25 +31,12 @@ if __name__ == "__main__":
 
 os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")   # no stdout banner
 
-# cv2 and pygame each bundle their own libSDL2.  On macOS, the moment the
-# second copy loads, the Objective-C runtime prints ~17 "Class SDLxxx is
-# implemented in both…" warnings — written straight to file descriptor 2,
-# bypassing Python, so import order and logging config can't stop them.
-# Harmless for this app (nothing uses cv2's SDL-backed GUI; frames render via
-# Qt), so load both libraries inside a brief OS-level stderr quiet window.
-if sys.platform == "darwin":
-    _stderr_fd = os.dup(2)
-    _devnull   = os.open(os.devnull, os.O_WRONLY)
-    os.dup2(_devnull, 2)
-    try:
-        import cv2     # noqa: F401
-        import pygame  # noqa: F401  (cached — motion.joystick reuses it)
-    finally:
-        os.dup2(_stderr_fd, 2)
-        os.close(_devnull)
-        os.close(_stderr_fd)
-else:
-    import cv2  # noqa: F401
+# pygame is not loaded in this process: the controller is read in a process of
+# its own (motion/pad_reader.py).  cv2 used to be imported here together with
+# pygame inside an OS-level stderr quiet window, because each bundles its own
+# libSDL2 and on macOS loading both printed ~17 "Class SDLxxx is implemented in
+# both…" lines.  cv2 alone prints nothing.
+import cv2  # noqa: F401
 
 from PyQt6.QtWidgets import QApplication
 from PyQt6.QtCore import Qt
