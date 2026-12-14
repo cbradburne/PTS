@@ -204,6 +204,16 @@ constexpr uint8_t DEFAULT_STALL_THRESHOLD[4] = { 100, 100, 80, 80 };
 #define LOOK_AT_AIM_ARRIVE_DEG      0.05f
 #define LOOK_AT_AIM_FINISH_MAX_MS  12000UL
 
+// How long after a subject switch's blend ends its timing is forgotten
+// (_la_blend_ms = 0).  Every reader is done with it by then: the phase is 1,
+// the speed cap handed back (LOOK_AT_SLEW_SETTLE_MS) and the aim-finish clock
+// past its limit (LOOK_AT_AIM_FINISH_MAX_MS).  So forgetting it changes
+// nothing, except that its stamps can no longer age into the clock wrap; see
+// _laRetireOldBlend().
+#define LOOK_AT_BLEND_RETIRE_MS \
+    (LOOK_AT_AIM_FINISH_MAX_MS > LOOK_AT_SLEW_SETTLE_MS ? LOOK_AT_AIM_FINISH_MAX_MS \
+                                                        : LOOK_AT_SLEW_SETTLE_MS)
+
 // How much of that ceiling the blend's own peak is allowed to use.  A
 // smoothstep peaks at 1.5x its average, and if that peak is at the ceiling the
 // controller has nothing left to catch up with — it saturates and the curve is
@@ -735,6 +745,7 @@ private:
                            float h, float *sx, float *sy, float *sz) const;
     // True while a subject-switch blend is still moving the aim.
     bool     _laBlendActive() const;
+    void     _laRetireOldBlend(uint32_t now);
     // When the slider arrived, so the aim gets a bounded chance to catch up.
     // 0 = the slider is still travelling.
     uint32_t        _la_sl_arrived_ms = 0;

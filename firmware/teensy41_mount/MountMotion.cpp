@@ -511,6 +511,7 @@ void MountMotion::update() {
         _position[i] = _stepper[i]->getPosition();
         _stepper[i]->cleanupTimer();
     }
+    _laRetireOldBlend(millis());   // before its stamps can age into the clock wrap
 
     // Periodically re-send the critical TMC2209 UART registers.
     // A motor-load brownout can reset the driver, losing pdn_disable /
@@ -2281,6 +2282,28 @@ float MountMotion::_laBlendPhase() const {
     if (elapsed >= _la_blend_ms) return 1.0f;
     float t = (float)elapsed / (float)_la_blend_ms;
     return t * t * (3.0f - 2.0f * t);            // smoothstep
+}
+
+// A switch's timing outlives the switch: _la_blend_start_ms and _la_blend_ms
+// stay set for as long as that subject stays selected, which on a mount left
+// on can be weeks.  Their readers take an unsigned age or a signed difference
+// from the blend's end, and both go wrong in time.  24.8 days after the end the
+// signed ones flip: the speed cap goes back to the switch's, and a look-at
+// move's aim-finish clock never runs out.  49.7 days after the start the age
+// wraps to zero and the phase begins again, so the aim swings back towards the
+// subject before and blends over once more.
+//
+// Long before that nothing reads them for anything: the phase is 1, the cap
+// handed back, the aim-finish clock past its limit.  So the blend is forgotten
+// LOOK_AT_BLEND_RETIRE_MS after its end, which changes nothing that happens
+// and leaves no stamp to be read wrong (tools/test_look_at_blend_retire.py).
+// _la_blend_brake is read only while _la_blend_ms is set, and _la_blend_accel
+// is not timed at all, so both are left as they are.
+void MountMotion::_laRetireOldBlend(uint32_t now) {
+    if (_la_blend_ms != 0 &&
+        clock_age_ms(now, _la_blend_start_ms) >= _la_blend_ms + LOOK_AT_BLEND_RETIRE_MS) {
+        _la_blend_ms = 0;
+    }
 }
 
 void MountMotion::_aimFrom(float sx, float sy, float sz, float wx, float wy,
