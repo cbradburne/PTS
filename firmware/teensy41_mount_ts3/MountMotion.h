@@ -32,6 +32,13 @@
 #else
   #include "shared/sg_readout.h"
 #endif
+// The look-at slew grace is a window of time, kept so that it survives the
+// 32-bit millisecond clock wrapping after 49.7 days.
+#if __has_include("../shared/clock_window.h")
+  #include "../shared/clock_window.h"
+#else
+  #include "shared/clock_window.h"
+#endif
 
 // ---------------------------------------------------------------------------
 // Default StallGuard thresholds — also used in EepromConfig initialisation
@@ -731,7 +738,11 @@ private:
     // When the slider arrived, so the aim gets a bounded chance to catch up.
     // 0 = the slider is still travelling.
     uint32_t        _la_sl_arrived_ms = 0;
-    uint32_t        _la_slew_until_ms;     // apply slew-accel until this timestamp (mid-move switch)
+    // Slew accel applies while this is open (mid-move switch).  It was a
+    // deadline, `millis() < _la_slew_until_ms`: armed before the clock's
+    // 49.7-day wrap and tested after it, that read as open for weeks, holding
+    // every look-at to the gentle slew caps.  See shared/clock_window.h.
+    ClockWindow     _la_slew_grace;
 
     // Pre-aim phase: pan/tilt settle to start position before slider moves
     int32_t         _la_pre_aim_pan_tgt;   // target step for pre-aim

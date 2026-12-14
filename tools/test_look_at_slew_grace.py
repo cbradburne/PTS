@@ -16,6 +16,8 @@ at 2.0 s: 378 ms into the catch-up, on the rig's own two subjects.
 
 A fixed grace cannot stay clear of a variable blend. It now runs for the blend
 plus a settling allowance, so the step lands on a camera that has stopped.
+(Since 2026-12-14 the grace is a ClockWindow, so it also survives the 49.7-day
+clock wrap: tools/test_clock_window.py.)
 
 Run directly, or via tools/run_tests.sh with the rest.
 """
@@ -54,20 +56,20 @@ print("   so WHEN it happens is what decides if it shows      OK")
 print("\n2. how long the cap is held:")
 setter = CPP[CPP.index("void MountMotion::setLookAtSubject("):]
 setter = setter[:setter.index("\n}\n")]
-assert "_la_slew_until_ms = millis() + _la_blend_ms + LOOK_AT_SLEW_SETTLE_MS;" in setter, \
+assert "_la_slew_grace.open(millis(), _la_blend_ms + LOOK_AT_SLEW_SETTLE_MS);" in setter, \
     "the grace is no longer tied to the blend duration"
 print("   blend + settle, not a fixed 2 s                     OK")
 
 # It must be armed AFTER the blend length is known, or it uses a stale value.
 blend_set = setter.index("_la_blend_ms       = (uint32_t)ms;")
-grace_set = setter.index("_la_slew_until_ms = millis() + _la_blend_ms")
+grace_set = setter.index("_la_slew_grace.open(millis(), _la_blend_ms")
 assert blend_set < grace_set, \
     "the grace is armed before _la_blend_ms is computed — it would use the\n" \
     "    PREVIOUS switch's duration"
 print("   armed after the blend length is computed            OK")
 
 # A first selection has no blend to cover and keeps the original fixed grace.
-assert "_la_slew_until_ms = millis() + LOOK_AT_SLEW_DURATION_MS;" in setter, \
+assert "_la_slew_grace.open(millis(), LOOK_AT_SLEW_DURATION_MS);" in setter, \
     "a first selection lost its grace entirely"
 print("   a first selection keeps the fixed grace             OK")
 

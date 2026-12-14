@@ -87,6 +87,7 @@
 #include "../shared/sat_link.h"
 #include "../shared/web_app.h"   // the page itself — shared, never copied
 #include "../shared/ws_status_gate.h"  // STATUS to the phones: rate-limited, never lost
+#include "../shared/link_retry.h"      // the wait between connects, safe across the clock wrap
 
 // ---------------------------------------------------------------------------
 // Identity
@@ -207,9 +208,10 @@ static_assert(sizeof(SAT_NAME) - 1 <= HUB_NAME_MAX,
 #define HUB_HOST_MAX    40
 static char     _hub_host[HUB_HOST_MAX] = SAT_HUB_MDNS_NAME;
 static WiFiClient _uplink;
-static uint32_t _uplink_next_try_ms = 0;
-static uint32_t _uplink_backoff_ms  = 1000;
-#define UPLINK_BACKOFF_MAX_MS  15000
+// When the uplink may be tried again.  It was a deadline that a connect never
+// cleared, and after the clock's 49.7-day wrap it cut the Foyer satellite off
+// for good: see shared/link_retry.h.
+static LinkRetry  _uplink_retry;
 
 // ---------------------------------------------------------------------------
 // Web app bridge  —  phones on this satellite's AP reach the hub through here
@@ -293,8 +295,7 @@ static bool hub_connect(WiFiClient &c, uint16_t port) {
     }
     return ok;
 }
-static uint32_t   _cl_next_try_ms = 0;
-static uint32_t   _cl_backoff_ms  = 1000;
+static LinkRetry  _cl_retry;          // when the client link may be tried again
 static uint8_t    _cl_buf[PACKET_MAX_PAYLOAD + 16];
 static uint16_t   _cl_len = 0;
 
@@ -347,18 +348,17 @@ static void client_link_service(uint32_t now) {
     // visible.
     uint32_t _cl_t0 = millis();
     if (_cl_len) _cl_len = 0;                  // stale half-frame from the drop
-    if (!eth_is_up() || now < _cl_next_try_ms) return;
+    if (!eth_is_up() || !_cl_retry.may_try(now)) return;
 
     bool _cl_ok = hub_connect(_client_link, SAT_HUB_CLIENT_PORT);
     if (millis() - _cl_t0 > 20) _skip_pass_max = true;
     if (_cl_ok) {
         _client_link.setNoDelay(true);
-        _cl_backoff_ms = 1000;
+        _cl_retry.connected();
         Serial.printf("[WEB] hub client link up (%s:%d)\n",
                       _hub_host, SAT_HUB_CLIENT_PORT);
     } else {
-        _cl_next_try_ms = now + _cl_backoff_ms;
-        if (_cl_backoff_ms < UPLINK_BACKOFF_MAX_MS) _cl_backoff_ms *= 2;
+        _cl_retry.failed(now);
     }
 }
 
@@ -1576,7 +1576,7 @@ static void sat_send_downlink(uint32_t now) {
 static void uplink_service(uint32_t now) {
     if (_uplink.connected()) return;
     if (_tcp_len) _tcp_len = 0;                 // stale half-frame from the drop
-    if (!eth_is_up() || now < _uplink_next_try_ms) return;
+    if (!eth_is_up() || !_uplink_retry.may_try(now)) return;
 
     // hub_connect() BLOCKS — up to the 2 s connect timeout, and far longer the
     // first time, when the mDNS name still has to be resolved.  It is measured
@@ -1605,7 +1605,7 @@ static void uplink_service(uint32_t now) {
         // satellite's own records.  It said only the former for a while, and
         // was accurate about the path that had already bitten us while three
         // report writes went on blocking; Foyer stalled 895 ms in one.
-        _uplink_backoff_ms = 1000;
+        _uplink_retry.connected();
         _up_agg_len = _up_agg_frames = 0;   // no half-batch from the dead socket
         Serial.printf("[UPLINK] connected to %s:%d (connect blocked %lu ms)\n",
                       _hub_host, HUB_PORT, (unsigned long)took);
@@ -1624,11 +1624,12 @@ static void uplink_service(uint32_t now) {
         // client link: one connect on the LAN.
         if (_client_link.connected()) _client_link.stop();
     } else {
-        _uplink_next_try_ms = now + _uplink_backoff_ms;
-        if (_uplink_backoff_ms < UPLINK_BACKOFF_MAX_MS) _uplink_backoff_ms *= 2;
+        // The wait actually imposed.  This used to print the backoff after
+        // doubling, which is the wait AFTER next.
+        uint32_t wait_ms = _uplink_retry.failed(now);
         Serial.printf("[UPLINK] %s:%d unreachable after %lu ms — retry in %lu ms\n",
                       _hub_host, HUB_PORT, (unsigned long)took,
-                      (unsigned long)_uplink_backoff_ms);
+                      (unsigned long)wait_ms);
     }
     // Either way the blocking call is accounted for above, so it must not also
     // be reported as a stall.  Failed attempts block too — the 9.1 s pass was

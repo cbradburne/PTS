@@ -403,7 +403,6 @@ MountMotion::MountMotion()
     , _la_max_steps_s{0.0f, 0.0f}
     , _la_last_update_ms(0)
     , _la_subject_id(0xFF)
-    , _la_slew_until_ms(0)
     // v2 calibration
     , _pan_deg_per_step(NOMINAL_PAN_DEG_PER_STEP)
     , _tilt_deg_per_step(NOMINAL_TILT_DEG_PER_STEP)
@@ -2476,7 +2475,7 @@ void MountMotion::setLookAtSubject(float sx, float sy, float sz, uint8_t subject
         _la_blend_accel = 0.0f;
         // No blend to cover, so the grace keeps its original fixed length.
         if (_state == STATE_LOOK_AT_MOVE || _state == STATE_LOOK_AT_PRE_AIM) {
-            _la_slew_until_ms = millis() + LOOK_AT_SLEW_DURATION_MS;
+            _la_slew_grace.open(millis(), LOOK_AT_SLEW_DURATION_MS);
         }
         return;
     }
@@ -2564,7 +2563,7 @@ void MountMotion::setLookAtSubject(float sx, float sy, float sz, uint8_t subject
     // The cap comes off in a step, so it has to come off when the camera is
     // already still — not while it is closing the last of its following error,
     // which is where a fixed grace put it and why the ease OUT kicked.
-    _la_slew_until_ms = millis() + _la_blend_ms + LOOK_AT_SLEW_SETTLE_MS;
+    _la_slew_grace.open(millis(), _la_blend_ms + LOOK_AT_SLEW_SETTLE_MS);
 
     Serial.printf("[LA] subject switch at dial %u (%lu deg/s, %lu deg/s^2): "
                   "%.1f deg over %lums, peak %.1f deg/s, cap %.2f, held %lums\n",
@@ -3004,7 +3003,7 @@ void MountMotion::_updateLookAt(bool check_slider_arrival) {
     float pan_speed_limit  = _la_max_steps_s[0];
     float tilt_speed_limit = _la_max_steps_s[1];
 
-    if (millis() < _la_slew_until_ms) {
+    if (_la_slew_grace.is_open(millis())) {
         int32_t cur_pan_pos  = _stepper[AXIS_PAN ]->getPosition();
         int32_t cur_tilt_pos = _stepper[AXIS_TILT]->getPosition();
         float pe = fabsf((float)(pan_target  - cur_pan_pos));
@@ -3177,7 +3176,7 @@ void MountMotion::_driveTowardTarget(int axis, int32_t target, float max_steps_s
     //   1. abs_err > KP_STEPS × BRAKE_FACTOR (1250 steps) — catches the full
     //      sqrt-braking phase; the old KP_STEPS threshold left 1250–5000 steps
     //      at full speed, causing jerk during mid-move subject switches.
-    //   2. millis() < _la_slew_until_ms — 2 s grace period armed when a new
+    //   2. _la_slew_grace is open — 2 s grace period armed when a new
     //      subject is selected mid-move, keeps motion gentle as error shrinks
     //      into the P-control region.
     // These are FRACTIONS of max_pt_deg_s, and max_pt_deg_s just halved: the
@@ -3212,7 +3211,7 @@ void MountMotion::_driveTowardTarget(int axis, int32_t target, float max_steps_s
     constexpr float LOOK_AT_SLEW_ACCEL_BOOST   = 3.0f;
 
     bool in_slew = (abs_err > LOOK_AT_SLEW_ERR_THRESHOLD)
-                || (millis() < _la_slew_until_ms);
+                || _la_slew_grace.is_open(millis());
 
     // While a blend is running the BLEND governs.  Its cap is derived from the
     // curve's own peak rate, so the camera can follow the shape instead of

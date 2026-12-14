@@ -23,8 +23,14 @@ in the same pass.  Lifted from the .ino and run here against a fake hub:
                          then both back in one pass when it returns
   3. relay link alone    if only the relay link dropped, the client link is
                          reopened too — closed first, so the hub never holds two
+  4. the clock wraps     the Foyer satellite, 2026-12-11: connects that failed in
+                         a hub outage late in the clock's 49.7-day lap, the links
+                         up through the wrap, then a hub restart.  Both links
+                         are back at once.  They used to wait on a deadline that
+                         a connect never cleared, so after the wrap they never
+                         tried again (shared/link_retry.h)
 
-And the code before, run the same way, must fail 1.
+And the code before, run the same way, must fail 1, and the old wait must fail 4.
 
 Run directly, or via tools/run_tests.sh with the rest.
 """
@@ -149,8 +155,23 @@ static void uplink_send_hello() {}
 bool _skip_pass_max = false;
 
 static WiFiClient _uplink, _client_link;
-static uint32_t   _uplink_next_try_ms = 0, _uplink_backoff_ms = 1000;
-static uint32_t   _cl_next_try_ms = 0, _cl_backoff_ms = 1000;
+#ifdef OLD_DEADLINE
+// How both links waited before 2026-12-14: a deadline, `now < next_try`, set by
+// a failed connect and never cleared by one that worked.
+struct LinkRetry {
+    uint32_t next_try = 0, backoff = 1000;
+    bool may_try(uint32_t now) { return !(now < next_try); }
+    uint32_t failed(uint32_t now) {
+        next_try = now + backoff;
+        if (backoff < 15000) backoff *= 2;
+        return backoff;
+    }
+    void connected() { backoff = 1000; }
+};
+#else
+#include "link_retry.h"
+#endif
+static LinkRetry  _uplink_retry, _cl_retry;
 static uint16_t   _tcp_len = 0, _cl_len = 0, _up_agg_len = 0, _up_agg_frames = 0;
 static char       _hub_host[HUB_HOST_MAX] = "pts-hub.local";
 static IPAddress  _hub_ip;
@@ -209,23 +230,54 @@ int main() {
     same = same_pass();
     run_ms(10000);
     printf("relay %d %d %d %d\n", same, _client_link.on_hub(), hub.open[0], hub.most[0]);
+
+    // 4. The Foyer satellite, 2026-12-04 to 12-11.  The hub is off late in the
+    //    clock's first lap (3.80 billion ms); TCP gives up on the relay link and
+    //    its connects fail, the waits growing to 16 s, until the hub is back.
+    //    Both links then stay up through the 49.7-day wrap, and the hub's
+    //    weekly restart comes 31.1 h into the second lap.
+    _millis = 3802600000u;
+    hub.restart(); hub.up = false;
+    run_ms(660000);
+    _uplink.gave_up();
+    int tries_before = hub.tries[1];
+    run_ms(120000);
+    int failed = hub.tries[1] - tries_before;
+    hub.up = true;
+    run_ms(30000);
+    int up_before = _uplink.on_hub() && _client_link.on_hub();
+    _millis = 0xFFFFFFFFu - 5000u;        // through the wrap with both links up
+    run_ms(10000);
+    _millis = 111960000u;                 // 12-11 14:55:51, 31.1 h into the second lap
+    hub.restart(); hub.up = false;
+    run_ms(12000);
+    hub.up = true;
+    uint32_t t0 = _millis;
+    int back = 0;
+    for (int i = 0; i < 60000 && !back; i++) {        // up to 10 minutes
+        _millis += 10; one_pass(_millis); back = _uplink.on_hub();
+    }
+    unsigned took = back ? (unsigned)(_millis - t0) : 0u;
+    run_ms(10000);
+    printf("wrap %d %d %d %u %d\n", failed, up_before, back, took, _client_link.on_hub());
     return 0;
 }
 """
 
 
-def run(uplink: str) -> dict:
+def run(uplink: str, old_wait: bool = False) -> dict:
     src = (RIG.replace("@DEFS@", "\n".join([define(LINK, "SAT_LINK_PORT"),
                                             define(LINK, "SAT_HUB_CLIENT_PORT"),
-                                            define(SAT, "HUB_IP_STRIKES"),
-                                            define(SAT, "UPLINK_BACKOFF_MAX_MS")]))
+                                            define(SAT, "HUB_IP_STRIKES")]))
               .replace("@HUB_CONNECT@", block(SAT, "static bool hub_connect(WiFiClient &c, uint16_t port)"))
               .replace("@CLIENT_LINK@", block(SAT, "static void client_link_service(uint32_t now)"))
               .replace("@UPLINK@", uplink)
               .replace("@PASS@", one_pass))
     d = pathlib.Path(tempfile.mkdtemp())
     (d / "r.cpp").write_text(src)
-    r = subprocess.run(["c++", "-std=c++17", "-Wall", "-o", str(d / "r"), str(d / "r.cpp")],
+    r = subprocess.run(["c++", "-std=c++17", "-Wall", "-I", str(REPO / "firmware/shared")]
+                       + (["-DOLD_DEADLINE"] if old_wait else [])
+                       + ["-o", str(d / "r"), str(d / "r.cpp")],
                        capture_output=True, text=True)
     assert r.returncode == 0, f"the lifted satellite code did not compile:\n{r.stderr[:1500]}"
     out = subprocess.run([str(d / "r")], capture_output=True, text=True, timeout=60).stdout
@@ -268,5 +320,27 @@ print("\n3. the same run with the relay link not closing the client link:")
 assert old["restart"].split()[1:] == ["0", "0"], \
     f"the code before passes the restart run — it tells nothing apart: {old['restart']}"
 print("   the client link stays on the old hub for good                     OK (fails, as it must)")
+
+# ---- 4. the clock wraps ---------------------------------------------------------
+print("\n4. the clock wraps (the Foyer satellite, 2026-12-11):")
+failed, up_before, back, took, cl = map(int, out["wrap"].split())
+assert failed > 0 and up_before == 1, \
+    f"the outage before the wrap left no failed connects, or the links were not back\n" \
+    f"    after it ({failed} failed, up {up_before}) — scenario 4 tests nothing"
+assert back == 1, \
+    "after the clock's 49.7-day wrap the relay link never came back from a hub\n" \
+    "    restart: the satellite is cut off, still beaconing, and its mounts with it"
+assert took <= 1000, \
+    f"after the wrap the relay link took {took} ms to come back from a hub restart —\n" \
+    "    a wait left over from a failure a week before is still being served"
+assert cl == 1, "after the wrap the client link did not follow the relay link back"
+print(f"   {failed} failed connects in an outage at 3.80 billion ms, the links up")
+print(f"   through the wrap, a hub restart 31.1 h on: both back in {took} ms       OK")
+old4 = run(up, old_wait=True)
+print("   the same run with the old deadline wait:")
+f_old, up_old, back_old, _, _ = map(int, old4["wrap"].split())
+assert f_old > 0 and up_old == 1 and back_old == 0, \
+    f"the old deadline wait passes the wrap run — it tells nothing apart: {old4['wrap']}"
+print("   no reconnect in 10 minutes                                        OK (fails, as it must)")
 
 print("\nALL CHECKS PASSED")
