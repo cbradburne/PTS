@@ -1,9 +1,68 @@
 #!/bin/sh
-# build.sh — compile-test every firmware target with arduino-cli.
+# build.sh — compile and flash the firmware with arduino-cli.
 #
-#   tools/build.sh                # compile every target
-#   tools/build.sh hub display    # compile a subset
-#   tools/build.sh flash hub [port]   # compile + upload one target
+# USAGE
+#   tools/build.sh                    compile the default targets (* below)
+#   tools/build.sh hub display        compile only the targets named
+#   tools/build.sh flash hub [port]   compile and upload one target.  The port
+#                                     is found by itself when one board is
+#                                     plugged in; with several, name it.
+#   OPTION=value tools/build.sh ...   an option goes in front (OPTIONS below)
+#
+# TARGETS (* = in the default set)
+#   hub        *  the hub, WiFi only (the simple kit): XIAO ESP32S3
+#   hubeth     *  the hub, wired: Waveshare ESP32-S3-ETH.  Same source as hub
+#   hubdemo       the XIAO hub with five made-up mounts and stored positions,
+#                 for screenshots without a rig.  Flash hub to go back
+#   display    *  the 7" hub display: Waveshare ESP32-S3-Touch-LCD-7
+#   p4display  *  the P4 hub display: Waveshare ESP32-P4-WIFI6-Touch-LCD-7B
+#   amoled     *  a mount's AMOLED bridge board (radio, camera Bluetooth)
+#   sat        *  a satellite: Waveshare ESP32-S3-ETH
+#   teensy     *  a mount's Teensy 4.1, on our patched TeensyStep4
+#   teensyts3  *  the same mount on TeensyStep 3, for bench tests only
+#                 (firmware/teensy41_mount_ts3/README.md)
+#   usbprobe      the USB controller test on its own, on the 7" display
+#   bench         ESP-NOW bench test, sending end: an amoled board
+#   benchrx       ESP-NOW bench test, receiving end: a hubeth-type board.
+#                 One sketch; set each board's role over serial (role tx/rx)
+#
+# OPTIONS (each is explained in full where it is used, further down)
+#   hub, hubeth, hubdemo, sat (the boards that raise a WiFi access point):
+#     AP_PASSWORD=...        the AP password.  Better in firmware/shared/
+#                            ap_secret.h (copy the .example).  With neither,
+#                            the AP gets the published placeholder
+#     DIAG=1                 extra telemetry: [BCAST] on a hub, [RATE] on a sat
+#   hubeth:
+#     HUB_NET_COUNT=0        no frame counter in front of the network stack
+#   sat:
+#     SAT_NAME=Foyer         the satellite's name; _ for a space
+#     SAT_CH=1               its access point's WiFi channel (default 11)
+#   amoled:
+#     CAM_NAME=BMPCC         the camera's Bluetooth name: one word, matched
+#                            anywhere in the name (default BMPCC)
+#     BLE_VERBOSE=1          Bluetooth debug logging, into .build/amoled-dbg
+#     ESPNOW_TX_PACED=0      send without waiting for the send in flight
+#     TEENSY_FWD_FILTER=0    forward every Teensy packet over the air, as before
+#     CAM_REPLAY_MS=0        no replay of the camera's status
+#     CAM_PAIR_KEEP_WIFI=1   keep WiFi on while pairing a camera (a diagnostic)
+#     UI_PROFILE=1 or 2      screen timings in the health report (temporary)
+#   display:
+#     USB_PAD_PROBE=1        the USB controller test beside the screen.  A test
+#                            build, into .build/display-usbprobe
+#   p4display:
+#     CHIP=prev3             a P4 older than silicon v3.00 (default: v3.x).
+#                            The wrong one flashes, then restarts endlessly
+#     DISPLAY_FLIP=0         the picture not turned 180° (it is by default)
+#     TOUCH_MIRROR_XY=0      if taps land in the diagonally opposite corner
+#     PAD_USB=0              no USB controller
+#   teensy, teensyts3: none.  The Teensy toolchain ignores the compiler flags
+#   this script passes, so their switches are #defines in the source:
+#     TS3_SOFT_STOP          teensyts3, at the top of ts4_on_ts3.h.  0 (the
+#                            default) stops a rotating motor at once, as
+#                            teensy does; 1 decelerates it
+#
+# On Windows, tools\build.bat builds the same targets except hubdemo, bench
+# and benchrx, and takes one option only: set CHIP=prev3.
 #
 # Board settings from libraries/README.md are pinned in the FQBNs below, so
 # there is no Tools-menu state to get wrong.  Libraries come from the repo's

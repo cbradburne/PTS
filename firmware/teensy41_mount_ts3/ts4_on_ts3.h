@@ -60,7 +60,9 @@
 //   1: decelerate at the acceleration set before it, as MountMotion's comments
 //     intend ("Soft stop — ... decelerate gently").  A soft-limit stop then runs
 //     past the limit by v²/2a: try it with the limits in mind.
-//     TS3_SOFT_STOP=1 tools/build.sh flash teensyts3
+// Change the 0 below.  The Teensy toolchain takes no compiler flags from
+// tools/build.sh, so "TS3_SOFT_STOP=1 tools/build.sh flash teensyts3" builds 0
+// without a word.
 #ifndef TS3_SOFT_STOP
 #define TS3_SOFT_STOP 0
 #endif
