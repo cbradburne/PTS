@@ -1,0 +1,676 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Multicam tracker</title>
+<style>
+/* The hub web app's colours (firmware/shared/web_app.h), so the two read as one rig. */
+:root {
+  color-scheme: dark;
+  --bg: #121212; --surf: #1e1e1e; --surf2: #2a2a2a; --border: #333;
+  --text: #e0e0e0; --text2: #b4b4b4; --dim: #808080;
+  --green: #388e3c; --green-lit: #66bb6a; --red: #b71c1c; --red-lit: #ef5350;
+  --amber: #ffa726; --yellow: #ffc107; --blue: #1565c0; --blue-lit: #2196f3;
+  --cam-bg: #1B3A1D; --cam-color: #A5D6A7;
+  --mono: ui-monospace, Menlo, Consolas, monospace;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }      /* over the display: grid/flex below */
+html, body { margin: 0; background: var(--bg); color: var(--text);
+  font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+button { font: inherit; color: var(--text); background: var(--surf2);
+  border: 1px solid var(--border); border-radius: 6px; padding: 6px 12px; cursor: pointer; }
+button:hover:not(:disabled) { border-color: #5a5a5a; }
+button:disabled { color: var(--dim); cursor: default; }
+button[aria-pressed="true"] { background: var(--blue); border-color: var(--blue-lit); color: #fff; }
+button:focus-visible, input:focus-visible, canvas:focus-visible {
+  outline: 2px solid var(--blue-lit); outline-offset: 2px; }
+
+/* ---- top bar ---- */
+.bar { position: sticky; top: 0; z-index: 5; display: flex; align-items: center;
+  gap: 10px; flex-wrap: wrap; padding: 8px 12px; background: var(--surf);
+  border-bottom: 1px solid var(--border); }
+.title { font-weight: 650; font-size: 15px; }
+.title span { color: var(--dim); font-weight: 500; margin-right: 4px; }
+.watch { border: 1px solid var(--yellow); color: var(--yellow); border-radius: 999px;
+  padding: 2px 10px; font-size: 11px; font-weight: 700; letter-spacing: .08em;
+  text-transform: uppercase; white-space: nowrap; }
+.chips { display: flex; gap: 6px; flex-wrap: wrap; }
+.chip { font: 12px var(--mono); color: var(--text2); background: var(--surf2);
+  border: 1px solid var(--border); border-radius: 4px; padding: 2px 8px;
+  font-variant-numeric: tabular-nums; white-space: nowrap; }
+.spacer { flex: 1; }
+.alert { margin: 0; padding: 8px 12px; background: #3a1512; color: #ffcdd2;
+  border-bottom: 1px solid var(--red); }
+
+/* ---- camera tiles ---- */
+.grid { display: grid; gap: 12px; padding: 12px;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 440px), 1fr)); }
+.empty { color: var(--text2); padding: 24px 12px; margin: 0; }
+.tile { background: var(--surf); border: 1px solid var(--border); border-radius: 8px;
+  overflow: hidden; display: flex; flex-direction: column; }
+.tile-head, .tile-foot { display: flex; align-items: center; gap: 8px; padding: 6px 8px; }
+.tile-head { border-bottom: 1px solid var(--border); min-height: 37px; }
+.tile-foot { border-top: 1px solid var(--border); }
+.cam { background: var(--cam-bg); color: var(--cam-color); font-weight: 700;
+  border-radius: 4px; padding: 1px 8px; font-size: 13px; letter-spacing: .04em; }
+.state { font-weight: 650; font-size: 13px; font-variant-numeric: tabular-nums; }
+.tile[data-state="idle"] .state { color: var(--dim); }
+.tile[data-state="following"] .state { color: var(--green-lit); }
+.tile[data-state="searching"] .state { color: var(--yellow); }
+.tile[data-state="lost"] .state { color: var(--red-lit); }
+.move { font-size: 13px; color: var(--text2); }
+.move.go { color: var(--amber); }
+.count, .where { margin-left: auto; font-size: 12px; color: var(--dim);
+  font-variant-numeric: tabular-nums; }
+.view { position: relative; background: #000; }
+.view canvas { display: block; width: 100%; aspect-ratio: 16 / 9; cursor: crosshair; }
+.note { position: absolute; inset: 0; display: grid; place-items: center;
+  color: var(--dim); font-size: 13px; pointer-events: none; }
+
+/* ---- layout panel ---- */
+.setup { display: grid; grid-template-columns: minmax(0, 2fr) minmax(260px, 1fr);
+  gap: 20px; padding: 12px; background: var(--surf); border-bottom: 1px solid var(--border); }
+@media (max-width: 820px) { .setup { grid-template-columns: 1fr; } }
+.setup h2 { font-size: 11px; font-weight: 700; text-transform: uppercase;
+  letter-spacing: .1em; color: var(--text2); margin: 0 0 8px; }
+.setup section + section { margin-top: 18px; }
+#mv { display: block; width: 100%; aspect-ratio: 16 / 9; background: #000;
+  border: 1px solid var(--border); cursor: pointer; }
+.assign { display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
+  margin-top: 8px; min-height: 36px; }
+.assign strong { margin-right: 4px; font-weight: 600; }
+.quad-row { display: flex; align-items: center; gap: 12px; }
+.quad { display: grid; grid-template-columns: repeat(2, 76px); gap: 4px; }
+.quad button { height: 40px; padding: 0; font-size: 12px; }
+.views { color: var(--text2); font-variant-numeric: tabular-nums; }
+.fields { display: grid; grid-template-columns: auto 76px auto; gap: 6px 8px;
+  align-items: center; }
+.fields label { color: var(--text2); }
+.fields input { width: 76px; background: var(--bg); color: var(--text);
+  border: 1px solid var(--border); border-radius: 4px; padding: 4px 6px;
+  font: 13px var(--mono); text-align: right; }
+.fields .unit { color: var(--dim); font-size: 12px; }
+.hint { color: var(--dim); font-size: 12px; margin: 6px 0 0; max-width: 60ch; }
+.check { display: flex; gap: 8px; align-items: center; color: var(--text2); }
+.cam-map { display: grid; grid-template-columns: auto minmax(0, 220px); gap: 6px 10px;
+  align-items: center; }
+.cam-map select { font: inherit; font-size: 13px; color: var(--text); background: var(--bg);
+  border: 1px solid var(--border); border-radius: 4px; padding: 4px 6px; }
+.cam-map select:focus-visible { outline: 2px solid var(--blue-lit); outline-offset: 2px; }
+
+.toast { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%);
+  background: var(--surf2); border: 1px solid #555; border-radius: 6px;
+  padding: 8px 14px; opacity: 0; pointer-events: none; transition: opacity .15s; }
+.toast.show { opacity: 1; }
+@media (prefers-reduced-motion: reduce) { .toast { transition: none; } }
+</style>
+</head>
+<body>
+<header class="bar">
+  <div class="title"><span>PTS</span>Multicam tracker</div>
+  <div class="watch" title="This tracker finds people and shows what each camera would do. It sends nothing to the hub.">Watch only · no mount moves</div>
+  <div class="chips">
+    <span class="chip" id="c-source">…</span>
+    <span class="chip" id="c-detect">…</span>
+    <span class="chip" id="c-device">…</span>
+  </div>
+  <div class="spacer"></div>
+  <button id="release-all" type="button">Release all</button>
+  <button id="layout-btn" type="button" aria-pressed="false" aria-controls="setup">Layout</button>
+</header>
+<p class="alert" id="alert" role="status" hidden></p>
+
+<div class="setup" id="setup" hidden>
+  <div>
+    <h2>Multiview</h2>
+    <canvas id="mv" tabindex="0" aria-label="The multiview. Click a window to choose which PTS camera it shows."></canvas>
+    <div class="assign" id="assign"></div>
+    <p class="hint">Dimmed windows are not tracked. The dashed line in each PTS camera's window is what the detector looks at: the border trimmed off, and the label strip if there is one.</p>
+  </div>
+  <div>
+    <section>
+      <h2>PTS cameras</h2>
+      <div class="cam-map" id="cam-map"></div>
+      <p class="hint">Which multiview window shows each PTS camera. Leave Preview and Program untracked: they repeat a camera that has its own window.</p>
+    </section>
+    <section>
+      <h2>Quadrants</h2>
+      <div class="quad-row">
+        <div class="quad" id="quad">
+          <button type="button" data-q="0">1 large</button>
+          <button type="button" data-q="1">1 large</button>
+          <button type="button" data-q="2">1 large</button>
+          <button type="button" data-q="3">1 large</button>
+        </div>
+        <span class="views" id="views"></span>
+      </div>
+      <p class="hint">Set these to match the ATEM's multiview layout. A large window is 960×540 at 1080p, a small one 480×270.</p>
+    </section>
+    <section>
+      <h2>Detection</h2>
+      <div class="fields">
+        <label for="f-inset">Border trim</label><input id="f-inset" type="number" min="0" max="40" step="1"><span class="unit">px at 1080</span>
+        <label for="f-label">Label strip</label><input id="f-label" type="number" min="0" max="40" step="1"><span class="unit">% of the window</span>
+        <label for="f-head">Head height</label><input id="f-head" type="number" min="10" max="90" step="1"><span class="unit">% from the top</span>
+        <label for="f-hold">Hold box</label><input id="f-hold" type="number" min="0" max="20" step="0.5"><span class="unit">% each side</span>
+        <label for="f-rate">Rounds</label><input id="f-rate" type="number" min="1" max="30" step="1"><span class="unit">a second, at most</span>
+      </div>
+    </section>
+    <section>
+      <h2>This browser</h2>
+      <label class="check"><input type="checkbox" id="lite"> Half-size picture (for Wi-Fi)</label>
+    </section>
+  </div>
+</div>
+
+<p class="empty" id="empty" hidden>No PTS camera has a window yet. Open Layout and choose a window for each.</p>
+<main class="grid" id="grid"></main>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<template id="tile-t">
+  <article class="tile" data-state="idle">
+    <div class="tile-head">
+      <span class="cam"></span>
+      <span class="state"></span>
+      <span class="move"></span>
+      <span class="count"></span>
+    </div>
+    <div class="view">
+      <canvas tabindex="0"></canvas>
+      <div class="note">Waiting for a picture…</div>
+    </div>
+    <div class="tile-foot">
+      <button type="button" data-act="follow">Follow centre</button>
+      <button type="button" data-act="release">Release</button>
+      <span class="where"></span>
+    </div>
+  </article>
+</template>
+
+<script>
+'use strict';
+const $ = (s, el = document) => el.querySelector(s);
+const grid = $('#grid'), setupEl = $('#setup'), mv = $('#mv');
+const GREEN = '#66bb6a', AMBER = '#ffa726', YELLOW = '#ffc107', RED = '#ef5350';
+const CAM_COLOR = '#A5D6A7', CAM_BG = '#1B3A1D', BLUE = '#2196f3';
+const FIELDS = [
+  { id: 'f-inset', key: 'inset_px',    scale: 1,   dp: 0 },
+  { id: 'f-label', key: 'label_strip', scale: 100, dp: 0 },
+  { id: 'f-head',  key: 'head_height', scale: 100, dp: 0 },
+  { id: 'f-hold',  key: 'hold',        scale: 100, dp: 1 },
+  { id: 'f-rate',  key: 'detect_hz',   scale: 1,   dp: 0 },
+];
+
+let S = null;          // the latest state from the tracker
+let round = 0;         // …and its round
+let pic = null;        // the latest multiview picture
+let picScale = 1;      // its width over the frame's
+let online = true;
+let selWin = null;     // the window chosen in Layout
+let lite = localStorage.getItem('pts.multicam.lite') === '1';
+const tiles = new Map();
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+function toast(msg) {
+  const t = $('#toast');
+  t.textContent = msg;
+  t.classList.add('show');
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => t.classList.remove('show'), 2500);
+}
+
+async function post(path, body) {
+  try {
+    const r = await fetch(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-PTS': '1' },
+      body: JSON.stringify(body || {}),
+    });
+    const j = await r.json();
+    if (!j.ok && j.message) toast(j.message);
+    return j;
+  } catch (e) {
+    toast('No answer from the tracker');
+    return { ok: false };
+  }
+}
+
+async function loadFrame(url) {
+  const r = await fetch(url, { cache: 'no-store' });
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  const blob = await r.blob();
+  if (window.createImageBitmap) return createImageBitmap(blob);
+  return new Promise((res, rej) => {
+    const img = new Image();
+    img.onload = () => { URL.revokeObjectURL(img.src); res(img); };
+    img.onerror = rej;
+    img.src = URL.createObjectURL(blob);
+  });
+}
+
+// One state, then its picture, then draw — so boxes and picture always match.
+async function loop() {
+  for (;;) {
+    let s;
+    try {
+      const r = await fetch('/api/state?after=' + round, { cache: 'no-store' });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      s = await r.json();
+      online = true;
+    } catch (e) {
+      online = false;
+      if (S) renderStatus(S.status || {});
+      await sleep(1000);
+      continue;
+    }
+    if (s.round < round) round = 0;              // the tracker was restarted
+    if (s.round > round) {
+      try {
+        const w = lite && s.frame ? Math.round(s.frame[0] / 2) : 0;
+        const p = await loadFrame('/api/frame?round=' + s.round + '&w=' + w);
+        if (pic && pic.close) pic.close();
+        pic = p;
+        picScale = s.frame ? (p.naturalWidth || p.width) / s.frame[0] : 1;
+      } catch (e) { /* keep the last picture */ }
+      round = s.round;
+    }
+    S = s;
+    render();
+  }
+}
+
+function render() {
+  if (!S) return;
+  renderStatus(S.status || {});
+  renderTiles(S);
+  if (!setupEl.hidden) renderSetup(S);
+}
+
+// ---- status ------------------------------------------------------------------
+function computeName(d) {
+  if (d === 'mps') return 'Mac GPU';
+  if (d === 'cpu') return 'CPU';
+  if (d && d.startsWith('cuda')) return 'NVIDIA GPU';
+  return d || 'default device';
+}
+
+function renderStatus(st) {
+  $('#c-source').textContent = (st.source || 'source') + ' · ' +
+    (st.source_fps ? st.source_fps.toFixed(1) + ' fps' : 'no picture');
+  $('#c-detect').textContent = st.rounds_per_s
+    ? st.rounds_per_s.toFixed(1) + ' rounds/s · ' + Math.round(st.detect_ms) + ' ms'
+    : 'not detecting';
+  $('#c-device').textContent = computeName(st.device) + ' · ' +
+    (st.model ? st.model.replace(/\.pt$/, '') : 'no model');
+  let msg = '';
+  if (!online) msg = 'No answer from the tracker. Is it still running?';
+  else if (st.error) msg = st.error;
+  else if (st.detector_ready === false) msg = 'The person detector did not load, so nobody can be found. The tracker\'s window says why.';
+  const a = $('#alert');
+  a.textContent = msg;
+  a.hidden = !msg;
+}
+
+// ---- camera tiles ------------------------------------------------------------
+function makeTile(cam) {
+  const el = $('#tile-t').content.firstElementChild.cloneNode(true);
+  const t = {
+    cam, el,
+    canvas: $('canvas', el), note: $('.note', el),
+    state: $('.state', el), move: $('.move', el), count: $('.count', el),
+    where: $('.where', el), release: $('[data-act="release"]', el),
+  };
+  t.ctx = t.canvas.getContext('2d');
+  $('.cam', el).textContent = 'PTS ' + cam;
+  t.canvas.setAttribute('aria-label', 'PTS ' + cam + '. Click a person to follow them.');
+  t.canvas.addEventListener('click', ev => {
+    const c = camState(cam);
+    if (!c) return;
+    const r = t.canvas.getBoundingClientRect();
+    post('/api/pick', {
+      cam,
+      x: (ev.clientX - r.left) / r.width * c.rect[2],
+      y: (ev.clientY - r.top) / r.height * c.rect[3],
+    });
+  });
+  $('[data-act="follow"]', el).addEventListener('click', () => post('/api/follow', { cam }));
+  t.release.addEventListener('click', () => post('/api/release', { cam }));
+  return t;
+}
+
+const camState = cam => (S && S.cams || []).find(c => c.cam === cam);
+
+function renderTiles(s) {
+  const cams = (s.cams || []).slice().sort((a, b) => a.cam - b.cam);
+  const seen = new Set(cams.map(c => c.cam));
+  for (const [cam, t] of tiles) if (!seen.has(cam)) { t.el.remove(); tiles.delete(cam); }
+  for (const c of cams) if (!tiles.has(c.cam)) tiles.set(c.cam, makeTile(c.cam));
+  const order = cams.map(c => tiles.get(c.cam).el);
+  if (order.some((el, i) => grid.children[i] !== el)) order.forEach(el => grid.appendChild(el));
+  for (const c of cams) updateTile(tiles.get(c.cam), c);
+  $('#empty').hidden = cams.length > 0 || !s.windows;
+}
+
+function stateText(c) {
+  if (c.state === 'following') return 'Following';
+  if (c.state === 'searching') return 'Searching ' + c.lost_for.toFixed(1) + ' s';
+  if (c.state === 'lost') return 'Lost · given up';
+  return 'Not following';
+}
+
+function moveText(c) {
+  if (c.state !== 'following') return '';
+  const [mp, mt] = c.moving, [ex, ey] = c.err;
+  if (!mp && !mt) return 'Holding';
+  const parts = [];
+  if (mp) parts.push(ex > 0 ? 'pan right' : 'pan left');
+  if (mt) parts.push(ey > 0 ? 'tilt down' : 'tilt up');
+  return 'Would ' + parts.join(', ');
+}
+
+function updateTile(t, c) {
+  t.el.dataset.state = c.state;
+  t.state.textContent = stateText(c);
+  const mv = moveText(c);
+  t.move.textContent = mv;
+  t.move.classList.toggle('go', mv.startsWith('Would'));
+  t.count.textContent = c.people.length === 1 ? '1 person' : c.people.length + ' people';
+  t.where.textContent = 'Window ' + (c.window + 1) + (c.large ? ' · large' : ' · small');
+  t.release.disabled = c.state === 'idle';
+  t.note.hidden = !!pic;
+  drawTile(t, c);
+}
+
+function fitCanvas(cv, ratio) {
+  if (cv.style.aspectRatio !== ratio) cv.style.aspectRatio = ratio;
+  const dpr = window.devicePixelRatio || 1;
+  const W = Math.max(1, Math.round(cv.clientWidth * dpr));
+  const H = Math.max(1, Math.round(cv.clientHeight * dpr));
+  if (cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; }
+  return [W, H, dpr];
+}
+
+function strokeBox(g, b, k, color, width) {
+  const [x, y, w, h] = b;
+  g.lineWidth = width + 2;
+  g.strokeStyle = 'rgba(0,0,0,.55)';
+  g.strokeRect(x * k, y * k, w * k, h * k);
+  g.lineWidth = width;
+  g.strokeStyle = color;
+  g.strokeRect(x * k, y * k, w * k, h * k);
+}
+
+function drawHead(g, p, k, color, dpr, big) {
+  const r = (big ? 5 : 3.5) * dpr;
+  g.lineWidth = 2 * dpr;
+  if (p.head) {
+    const [hx, hy] = p.head;
+    g.beginPath();
+    g.arc(hx * k, hy * k, r, 0, Math.PI * 2);
+    g.strokeStyle = 'rgba(0,0,0,.6)';
+    g.stroke();
+    if (p.from === 'face') { g.fillStyle = color; g.fill(); }
+    else { g.strokeStyle = color; g.lineWidth = 1.5 * dpr; g.stroke(); }  // from the shoulders
+  } else {                                                          // no pose: top of the box
+    const [x, y, w] = p.box;
+    g.fillStyle = color;
+    g.fillRect((x + w / 2) * k - r, y * k - r / 2, 2 * r, r);
+  }
+}
+
+function drawTile(t, c) {
+  const [rx, ry, rw, rh] = c.rect;
+  const [W, H, dpr] = fitCanvas(t.canvas, rw + ' / ' + rh);
+  const g = t.ctx;
+  g.fillStyle = '#000';
+  g.fillRect(0, 0, W, H);
+  if (pic) g.drawImage(pic, rx * picScale, ry * picScale, rw * picScale, rh * picScale, 0, 0, W, H);
+  const k = W / rw;
+  const [tx, ty] = c.target || [rw / 2, rh / 3];
+  const following = c.state === 'following';
+  const going = following && (c.moving[0] || c.moving[1]);
+
+  if (c.state !== 'idle' && c.hold > 0) {                 // the hold box
+    g.setLineDash([6 * dpr, 5 * dpr]);
+    g.lineWidth = 1.5 * dpr;
+    g.strokeStyle = 'rgba(255,255,255,.5)';
+    g.strokeRect((tx - c.hold * rw) * k, (ty - c.hold * rh) * k, 2 * c.hold * rw * k, 2 * c.hold * rh * k);
+    g.setLineDash([]);
+  }
+  const a = 9 * dpr;                                       // the target
+  g.lineWidth = 1.5 * dpr;
+  g.strokeStyle = 'rgba(255,255,255,.85)';
+  g.beginPath();
+  g.moveTo(tx * k - a, ty * k); g.lineTo(tx * k + a, ty * k);
+  g.moveTo(tx * k, ty * k - a); g.lineTo(tx * k, ty * k + a);
+  g.stroke();
+
+  c.people.forEach((p, i) => {                              // everyone found
+    const mine = i === c.picked;
+    const color = mine ? (going ? AMBER : GREEN) : 'rgba(255,255,255,.8)';
+    strokeBox(g, p.box, k, color, (mine ? 3 : 1.5) * dpr);
+    drawHead(g, p, k, color, dpr, mine);
+  });
+  if ((c.state === 'searching' || c.state === 'lost') && c.box) {   // where they were last
+    g.setLineDash([8 * dpr, 6 * dpr]);
+    strokeBox(g, c.box, k, c.state === 'lost' ? RED : YELLOW, 2.5 * dpr);
+    g.setLineDash([]);
+  }
+  if (going && c.aim) {                                     // the way the mount would go
+    g.strokeStyle = AMBER;
+    g.lineWidth = 2 * dpr;
+    g.beginPath();
+    g.moveTo(c.aim[0] * k, c.aim[1] * k);
+    g.lineTo(tx * k, ty * k);
+    g.stroke();
+  }
+}
+
+// ---- layout panel --------------------------------------------------------------
+function renderSetup(s) {
+  const cfg = s.config || {};
+  const split = cfg.split || [false, false, true, true];
+  document.querySelectorAll('#quad button').forEach(b => {
+    const on = !!split[+b.dataset.q];
+    b.setAttribute('aria-pressed', on ? 'true' : 'false');
+    b.textContent = on ? '4 small' : '1 large';
+  });
+  $('#views').textContent = (4 + 3 * split.filter(Boolean).length) + ' views';
+  for (const f of FIELDS) {
+    const el = $('#' + f.id);
+    if (document.activeElement !== el && cfg[f.key] !== undefined)
+      el.value = (cfg[f.key] * f.scale).toFixed(f.dp);
+  }
+  $('#lite').checked = lite;
+  drawMultiview(s);
+  renderAssign(s);
+  renderCamMap(s);
+}
+
+function drawMultiview(s) {
+  const [FW, FH] = s.frame || [1920, 1080];
+  const [W, H, dpr] = fitCanvas(mv, FW + ' / ' + FH);
+  const g = mv.getContext('2d');
+  const k = W / FW;
+  g.fillStyle = '#000';
+  g.fillRect(0, 0, W, H);
+  if (pic) g.drawImage(pic, 0, 0, W, H);
+  g.fillStyle = 'rgba(0,0,0,.25)';
+  g.fillRect(0, 0, W, H);
+  g.font = `600 ${12 * dpr}px system-ui, sans-serif`;
+  g.textBaseline = 'middle';
+  for (const w of s.windows || []) {
+    const [x, y, ww, hh] = w.rect;
+    const sel = w.index === selWin;
+    if (!w.cam) {                                            // not tracked: dimmed
+      g.fillStyle = 'rgba(0,0,0,.55)';
+      g.fillRect(x * k, y * k, ww * k, hh * k);
+    }
+    g.lineWidth = (sel ? 3 : 1) * dpr;
+    g.strokeStyle = sel ? BLUE : 'rgba(255,255,255,.6)';
+    g.strokeRect(x * k + g.lineWidth / 2, y * k + g.lineWidth / 2, ww * k - g.lineWidth, hh * k - g.lineWidth);
+    const n = String(w.index + 1);
+    const pad = 5 * dpr, bw = g.measureText(n).width + 2 * pad, bh = 18 * dpr;
+    g.fillStyle = 'rgba(0,0,0,.7)';
+    g.fillRect(x * k + 4 * dpr, y * k + 4 * dpr, bw, bh);
+    g.fillStyle = '#fff';
+    g.fillText(n, x * k + 4 * dpr + pad, y * k + 4 * dpr + bh / 2);
+    if (w.cam) {                       // centred, but never over the window's number
+      const label = 'PTS ' + w.cam;
+      const lw = g.measureText(label).width + 2 * pad;
+      const lx = Math.max(x * k + ww * k / 2 - lw / 2, x * k + 8 * dpr + bw);
+      const ly = y * k + 4 * dpr;
+      g.fillStyle = CAM_BG;
+      g.fillRect(lx, ly, lw, bh);
+      g.fillStyle = CAM_COLOR;
+      g.fillText(label, lx + pad, ly + bh / 2);
+    } else {                           // in the middle, clear of the number
+      const label = 'not tracked';
+      g.fillStyle = 'rgba(255,255,255,.6)';
+      g.fillText(label, x * k + ww * k / 2 - g.measureText(label).width / 2, y * k + hh * k / 2);
+    }
+  }
+  g.setLineDash([5 * dpr, 4 * dpr]);                         // what the detector sees
+  g.lineWidth = 1.5 * dpr;
+  g.strokeStyle = CAM_COLOR;
+  for (const c of s.cams || []) {
+    const [x, y, w, h] = c.rect;
+    g.strokeRect(x * k, y * k, w * k, h * k);
+  }
+  g.setLineDash([]);
+}
+
+let assignKey = '';
+function renderAssign(s) {
+  const box = $('#assign');
+  const wins = s.windows || [];
+  const cams = (s.config && s.config.cameras) || {};
+  const key = selWin + '|' + JSON.stringify(cams) + '|' + wins.length;
+  if (key === assignKey) return;
+  assignKey = key;
+  box.textContent = '';
+  if (selWin === null || selWin >= wins.length) {
+    const p = document.createElement('span');
+    p.className = 'hint';
+    p.textContent = 'Click a window above to choose which PTS camera it shows.';
+    box.appendChild(p);
+    return;
+  }
+  const w = wins[selWin];
+  const head = document.createElement('strong');
+  head.textContent = 'Window ' + (selWin + 1) + (w.large ? ' (large):' : ' (small):');
+  box.appendChild(head);
+  const where = windowOf(cams);
+  for (const cam of [null, 1, 2, 3, 4, 5]) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.textContent = cam ? 'PTS ' + cam : 'Not tracked';
+    b.setAttribute('aria-pressed', (cam ? w.cam === cam : !w.cam) ? 'true' : 'false');
+    if (cam && where[cam] !== undefined && where[cam] !== selWin)
+      b.title = 'PTS ' + cam + ' is on window ' + (where[cam] + 1) + ' now; this moves it here';
+    b.addEventListener('click', () => setWindow(selWin, cam));
+    box.appendChild(b);
+  }
+}
+
+// PTS camera -> window index, from the settings' window -> PTS camera.
+function windowOf(cams) {
+  const where = {};
+  for (const [k, v] of Object.entries(cams)) where[v] = +k;
+  return where;
+}
+
+let mapKey = '';
+function renderCamMap(s) {
+  const box = $('#cam-map');
+  const wins = s.windows || [];
+  const cams = (s.config && s.config.cameras) || {};
+  const key = JSON.stringify(cams) + '|' + wins.map(w => (w.large ? 'L' : 's')).join('');
+  if (key === mapKey || box.contains(document.activeElement)) return;
+  mapKey = key;
+  const where = windowOf(cams);
+  box.textContent = '';
+  for (let cam = 1; cam <= 5; cam++) {
+    const lab = document.createElement('label');
+    lab.htmlFor = 'map-' + cam;
+    const chip = document.createElement('span');
+    chip.className = 'cam';
+    chip.textContent = 'PTS ' + cam;
+    lab.appendChild(chip);
+    const sel = document.createElement('select');
+    sel.id = 'map-' + cam;
+    sel.add(new Option('Not tracked', ''));
+    for (const w of wins) {
+      const other = cams[w.index];
+      sel.add(new Option('Window ' + (w.index + 1) + (w.large ? ' (large)' : '') +
+                         (other && other !== cam ? ' · now PTS ' + other : ''), String(w.index)));
+    }
+    sel.value = where[cam] !== undefined && where[cam] < wins.length ? String(where[cam]) : '';
+    sel.addEventListener('change', () => {
+      sel.blur();                         // so the list redraws with the change
+      setWindow(sel.value === '' ? null : +sel.value, cam, sel.value === '');
+    });
+    box.append(lab, sel);
+  }
+}
+
+// Show PTS camera `cam` in window `win` (win null: `cam` not tracked), or with
+// cam null, leave window `win` untracked.  One camera, one window: the camera
+// leaves its old window, and whatever the window showed is no longer tracked.
+async function setWindow(win, cam, untrack) {
+  const cams = Object.assign({}, (S && S.config && S.config.cameras) || {});
+  const bumped = win !== null && cam && cams[win] && cams[win] !== cam ? cams[win] : null;
+  for (const k of Object.keys(cams))
+    if ((cam && cams[k] === cam) || (win !== null && +k === win)) delete cams[k];
+  if (cam && win !== null && !untrack) cams[win] = cam;
+  const j = await post('/api/config', { cameras: cams });
+  if (!j.ok) return;
+  if (!cam) toast('Window ' + (win + 1) + ' is not tracked');
+  else if (win === null || untrack) toast('PTS ' + cam + ' is not tracked');
+  else toast('PTS ' + cam + ' is window ' + (win + 1) + (bumped ? '; PTS ' + bumped + ' is not tracked now' : ''));
+}
+
+mv.addEventListener('click', ev => {
+  if (!S || !S.windows) return;
+  const r = mv.getBoundingClientRect();
+  const [FW, FH] = S.frame;
+  const x = (ev.clientX - r.left) / r.width * FW, y = (ev.clientY - r.top) / r.height * FH;
+  const w = S.windows.find(w => x >= w.rect[0] && x < w.rect[0] + w.rect[2] &&
+                                y >= w.rect[1] && y < w.rect[1] + w.rect[3]);
+  selWin = w ? w.index : null;
+  renderSetup(S);
+});
+
+document.querySelectorAll('#quad button').forEach(b => b.addEventListener('click', () => {
+  const split = ((S && S.config && S.config.split) || [false, false, true, true]).slice();
+  split[+b.dataset.q] = !split[+b.dataset.q];
+  selWin = null;
+  post('/api/config', { split }).then(j => { if (j.ok && j.message) toast(j.message); });
+}));
+
+for (const f of FIELDS) {
+  $('#' + f.id).addEventListener('change', ev => {
+    const v = parseFloat(ev.target.value);
+    if (Number.isFinite(v)) post('/api/config', { [f.key]: v / f.scale });
+  });
+}
+
+$('#lite').addEventListener('change', ev => {
+  lite = ev.target.checked;
+  localStorage.setItem('pts.multicam.lite', lite ? '1' : '0');
+});
+
+$('#layout-btn').addEventListener('click', ev => {
+  setupEl.hidden = !setupEl.hidden;
+  ev.currentTarget.setAttribute('aria-pressed', setupEl.hidden ? 'false' : 'true');
+  render();
+});
+$('#release-all').addEventListener('click', () => post('/api/release', {}));
+window.addEventListener('resize', render);
+
+loop();
+</script>
+</body>
+</html>

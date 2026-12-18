@@ -122,11 +122,18 @@ class PersonDetector:
     MODEL_NAME     = "yolov8n.pt"
     DEFAULT_IMGSZ  = 416
 
-    def __init__(self, imgsz: int = DEFAULT_IMGSZ):
+    def __init__(self, imgsz: int = DEFAULT_IMGSZ, device: str | None = None):
         # Inference size.  Left unset, ultralytics uses 640 — which costs
         # 313 ms/frame on a 4-core Kaby Lake vs 88 ms at 416.  Below 320 the
         # curve flattens, so there is little to gain and detail to lose.
         self._imgsz     = int(imgsz)
+        # Where the network runs.  None leaves it to ultralytics — an NVIDIA
+        # card if there is one, else the processor — which is all the PC app
+        # has ever had, and its calls carry no device at all.  The multicam
+        # tracker passes "mps" for a Mac's graphics chip, which ultralytics
+        # never picks by itself: five windows take 12 ms there, 49 ms on the
+        # processor (an M4 Pro, 2026-12-18).
+        self._device    = device
         self._model     = None
         self._available = False
         self.model_name = ""        # which one loaded, for the CV TIMING line
@@ -176,7 +183,7 @@ class PersonDetector:
             # Warmup pass so the first real detection is not slow
             dummy = np.zeros((self._imgsz, self._imgsz, 3), dtype=np.uint8)
             self._model(dummy, verbose=False, imgsz=self._imgsz,
-                        classes=[self.PERSON_CLASS])
+                        classes=[self.PERSON_CLASS], **self._run_kw())
             self._available = True
             log.info("YOLOv8-nano person detector ready: %s (imgsz=%d)%s",
                      self.model_name, self._imgsz,
@@ -192,6 +199,16 @@ class PersonDetector:
     @property
     def available(self) -> bool:
         return self._available
+
+    @property
+    def device(self) -> str:
+        """Where the network runs, as given — "" when left to ultralytics."""
+        return self._device or ""
+
+    def _run_kw(self) -> dict:
+        """The device for every call — nothing at all when none was given, so
+        the PC app's calls are exactly what they always were."""
+        return {"device": self._device} if self._device else {}
 
     def detect(self, frame: np.ndarray) -> list[tuple[int, int, int, int]]:
         """
@@ -211,24 +228,59 @@ class PersonDetector:
                 imgsz=self._imgsz,
                 classes=[self.PERSON_CLASS],
                 conf=self.CONF_THRESHOLD,
+                **self._run_kw(),
             )
             people = []
             for r in results:
-                kps = getattr(r, "keypoints", None) if self.has_pose else None
-                xy = kps.xy.cpu().numpy() if kps is not None else None
-                cf = (kps.conf.cpu().numpy()
-                      if kps is not None and kps.conf is not None else None)
-                for i, box in enumerate(r.boxes):
-                    x1, y1, x2, y2 = [int(v) for v in box.xyxy[0].tolist()]
-                    head, src = (None, "")
-                    if xy is not None and i < len(xy):
-                        head, src = head_from_keypoints(
-                            xy[i], cf[i] if cf is not None else None)
-                    people.append(Person((x1, y1, x2 - x1, y2 - y1), head, src))
+                people.extend(self._people_from(r))
             return people
         except Exception as exc:
             log.warning(f"Detection error: {exc}")
             return []
+
+    def detect_people_many(self, frames: list[np.ndarray],
+                           imgsz: int | None = None) -> list[list[Person]]:
+        """Every person in each of several pictures, in ONE call to the
+        network — the multicam tracker's windows of one size go through
+        together, for far less than a call each.  One list per picture, in
+        order; every list empty when the model is missing or the call fails,
+        never one picture's people handed to another."""
+        if not frames:
+            return []
+        if not self._available or self._model is None:
+            return [[] for _ in frames]
+        try:
+            results = self._model(
+                list(frames), verbose=False,
+                imgsz=int(imgsz or self._imgsz),
+                classes=[self.PERSON_CLASS],
+                conf=self.CONF_THRESHOLD,
+                **self._run_kw(),
+            )
+            out = [self._people_from(r) for r in results]
+            if len(out) != len(frames):
+                raise RuntimeError(f"{len(out)} results for {len(frames)} pictures")
+            return out
+        except Exception as exc:
+            log.warning(f"Detection error: {exc}")
+            return [[] for _ in frames]
+
+    def _people_from(self, r) -> list[Person]:
+        """One picture's result as Persons: each box, and its head where the
+        pose model could place it."""
+        kps = getattr(r, "keypoints", None) if self.has_pose else None
+        xy = kps.xy.cpu().numpy() if kps is not None else None
+        cf = (kps.conf.cpu().numpy()
+              if kps is not None and kps.conf is not None else None)
+        people = []
+        for i, box in enumerate(r.boxes):
+            x1, y1, x2, y2 = [int(v) for v in box.xyxy[0].tolist()]
+            head, src = (None, "")
+            if xy is not None and i < len(xy):
+                head, src = head_from_keypoints(
+                    xy[i], cf[i] if cf is not None else None)
+            people.append(Person((x1, y1, x2 - x1, y2 - y1), head, src))
+        return people
 
 
 # ---------------------------------------------------------------------------
