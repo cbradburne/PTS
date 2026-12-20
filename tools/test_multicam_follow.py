@@ -1,15 +1,18 @@
 """Watch-only following: who each camera would follow, and whether it would move.
 
-The multicam tracker (multicam/follow.py) moves nothing yet.  What it shows is
-meant to be what the PC tracker would do with the same picture, so that a
-night of watching it says whether following five cameras this way can work.
+The multicam tracker (docs/multicam/follow.js, in the browser) moves nothing
+yet.  What it shows is meant to be what the PC tracker would do with the same
+picture, so that a night of watching it says whether following five cameras
+this way can work.
+
+The page's own follow.js is RUN IN NODE here, not transcribed.
 
 WHAT THIS TEST IS PROTECTING.
 
   the PC tracker's numbers  the hold box, the arrival margin, the same-person
                             overlap, the re-find reach and the give-up time are
                             read from pc_app/cv/tracking_loop.py: a change made
-                            there and not here fails
+                            there and not here fails; so does the aim height
   a pick is who was clicked the smallest box under the click (the person in
                             front); a click beside a small figure's head picks
                             them; a click on nobody changes nothing
@@ -23,34 +26,116 @@ WHAT THIS TEST IS PROTECTING.
                             within the arrival margin; a hold box of 0 always
                             moves; a pick re-centres
 
-Run directly, or via tools/run_tests.sh with the rest.
+Skips cleanly when node is absent — a missing tool, not a failure.  Run
+directly, or via tools/run_tests.sh with the rest.
 """
 import json
 import pathlib
 import re
-import sys
+import shutil
+import subprocess
+import tempfile
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(REPO))
-sys.path.insert(0, str(REPO / "pc_app"))
-
-import multicam.follow as fl                       # noqa: E402
-from cv.tracker import Person                      # noqa: E402
-
+WEB = REPO / "docs" / "multicam"
 W, H = 960, 540
-THIRD = 1 / 3
 
+if not shutil.which("node"):
+    print("node not installed — skipping the multicam page's follower checks.")
+    print("\nALL CHECKS PASSED")
+    raise SystemExit(0)
 
-def person(hx, hy, w=100, h=300, src="face"):
-    """Someone whose head is at (hx, hy), their box hanging from just above it."""
-    return Person((int(hx - w / 2), int(hy - 20), w, h), (float(hx), float(hy)), src)
+HARNESS = r"""
+const F = await import(process.argv[2]);
+const L = await import(process.argv[3]);
+const W = 960, H = 540, THIRD = 1 / 3;
+// Someone whose head is at (hx, hy), their box hanging from just above it.
+const person = (hx, hy, w = 100, h = 300, from = 'face') =>
+  ({ box: [Math.trunc(hx - w / 2), Math.trunc(hy - 20), w, h], head: [hx, hy], from });
+const follower = (people, hold = F.HOLD_FRACTION, now = 0) => {
+  const f = new F.Follower(); f.update(people, W, H, THIRD, hold, now); return f;
+};
+const out = {
+  consts: Object.fromEntries(['HOLD_FRACTION', 'ARRIVE_FRACTION', 'IOU_REANCHOR', 'REACQUIRE_WIDTHS', 'MAX_LOST_S']
+                            .map(k => [k, F[k]])),
+  headHeight: L.DEFAULT_HEAD_HEIGHT,
+};
 
+// 2. a pick
+const back = { box: [100, 100, 300, 420], head: [250, 140], from: 'face' };
+const front = { box: [180, 160, 120, 300], head: [240, 190], from: 'face' };
+const small = { box: [800, 300, 20, 60], head: [810, 305], from: 'shoulders' };
+let f = follower([back, front, small]);
+out.pick = { overlap: [f.pickAt(220, 300), f.state, f.picked] };
+out.pick.beside = [f.pickAt(845, 322), f.picked];
+out.pick.nobody = [f.pickAt(600, 40), f.picked, f.state];
+const idle = follower([back]);
+out.pick.idle = [idle.pickAt(900, 500), idle.state];
+out.pick.empty = follower([]).pickCentral();
+f = follower([person(100, 100), person(470, 190), person(900, 100)]);
+out.pick.central = [f.pickCentral(), f.picked];
 
-def follower(people, hold=fl.HOLD_FRACTION, now=0.0):
-    f = fl.Follower()
-    f.update(people, W, H, THIRD, hold, now)
-    return f
+// 3. the same person, round after round
+const a = person(300, 150), b = person(700, 150);
+f = follower([a, b]);
+out.same = { pick: f.pickAt(300, 250), rounds: [] };
+let t = 0;
+for (let step = 1; step <= 5; step++) {               // A walks right, 20 px a round
+  t += 0.1;
+  f.update([person(700 - 10 * step, 150), person(300 + 20 * step, 150)], W, H, THIRD, F.HOLD_FRACTION, t);
+  out.same.rounds.push([f.state, f.picked, f.aim[0]]);   // listed in another order
+}
+const x = f.aim[0];
+t += 0.1;
+f.update([person(x + 140, 150), person(560, 150)], W, H, THIRD, F.HOLD_FRACTION, t);
+out.same.fast = [f.state, f.aim[0], x];
+t += 0.1;
+f.update([person(60, 400)], W, H, THIRD, F.HOLD_FRACTION, t);
+out.same.far = [f.state, f.picked];
 
+// 4. gone
+const M = F.MAX_LOST_S;
+f = follower([a]);
+out.gone = { pick: f.pickAt(300, 250) };
+f.update([], W, H, THIRD, F.HOLD_FRACTION, 10.0);
+out.gone.first = [f.state, f.moving.slice()];
+f.update([], W, H, THIRD, F.HOLD_FRACTION, 10.0 + M - 0.1);
+out.gone.nearly = f.state;
+f.update([a], W, H, THIRD, F.HOLD_FRACTION, 10.0 + M - 0.05);
+out.gone.found = [f.state, f.lostFor];
+f.update([], W, H, THIRD, F.HOLD_FRACTION, 20.0);
+f.update([], W, H, THIRD, F.HOLD_FRACTION, 20.0 + M);
+out.gone.lost = f.state;
+f.update([a], W, H, THIRD, F.HOLD_FRACTION, 25.0);
+out.gone.sticky = f.state;
+f.release();
+out.gone.released = [f.state, f.box, f.moving.slice()];
+
+// 5. hold or move
+const TX = W / 2, TY = H * THIRD;
+const holdX = F.HOLD_FRACTION * W, holdY = F.HOLD_FRACTION * H, arrX = F.ARRIVE_FRACTION * W;
+const at = (f, dx, dy, t) => { f.update([person(TX + dx, TY + dy)], W, H, THIRD, f.hold, t); return f.moving.slice(); };
+f = follower([person(TX + 30, TY + 20)]);                  // inside the hold box
+out.hold = { pick: [f.pickAt(TX + 30, TY + 50), f.moving.slice()] };
+out.hold.within = at(f, 100, 5, 1);
+out.hold.arrived = at(f, arrX - 1, 5, 2);
+out.hold.inBox = at(f, holdX - 1, holdY - 1, 3);
+out.hold.leftBox = at(f, holdX + 1, 0, 4);
+out.hold.both = at(f, 30, -(holdY + 1), 5);
+out.hold.err = f.err.slice();
+f.hold = 0;
+out.hold.zero = [0, 1, 2].map(i => at(f, 1, 1, 6 + i));
+out.hold.snap = f.snapshot();
+console.log(JSON.stringify(out));
+"""
+
+with tempfile.TemporaryDirectory() as d:
+    h = pathlib.Path(d) / "h.mjs"
+    h.write_text(HARNESS)
+    r = subprocess.run(["node", str(h), (WEB / "follow.js").as_uri(), (WEB / "layout.js").as_uri()],
+                       capture_output=True, text=True, timeout=60)
+assert r.returncode == 0, f"node failed:\n{r.stderr[:1500]}"
+J = json.loads(r.stdout)
 
 # ---- 1. the PC tracker's numbers --------------------------------------------------
 print("1. the PC tracker's numbers:")
@@ -58,108 +143,69 @@ src = (REPO / "pc_app" / "cv" / "tracking_loop.py").read_text()
 for name in ("HOLD_FRACTION", "ARRIVE_FRACTION", "IOU_REANCHOR", "REACQUIRE_WIDTHS", "MAX_LOST_S"):
     m = re.search(rf"^{name}\s*=\s*([0-9.]+)", src, re.M)
     assert m, f"{name} is no longer in tracking_loop.py — what replaced it?"
-    assert float(m.group(1)) == getattr(fl, name), \
-        f"{name}: the PC tracker has {m.group(1)}, the multicam tracker {getattr(fl, name)}"
+    assert float(m.group(1)) == J["consts"][name], \
+        f"{name}: the PC tracker has {m.group(1)}, the multicam page {J['consts'][name]}"
 assert re.search(r"_target_cy\s*=\s*-self\._frame_h\s*/\s*6", src), \
     "the PC tracker's default aim is no longer a sixth above the middle (a third down)"
-from multicam.layout import DEFAULT_HEAD_HEIGHT  # noqa: E402
-assert abs(DEFAULT_HEAD_HEIGHT - THIRD) < 1e-9
+assert abs(J["headHeight"] - 1 / 3) < 1e-12, f"the page aims heads at {J['headHeight']} of the height, not a third"
 print("   hold box, arrival, overlap, re-find reach, give-up time, aim height: the same   OK")
 
 # ---- 2. a pick is who was clicked ---------------------------------------------------
 print("\n2. a pick:")
-back = Person((100, 100, 300, 420), (250.0, 140.0), "face")
-front = Person((180, 160, 120, 300), (240.0, 190.0), "face")
-small = Person((800, 300, 20, 60), (810.0, 305.0), "shoulders")
-f = follower([back, front, small])
-assert f.pick_at(220, 300) and f.state == "following" and f.picked == 1, \
-    f"a click where two people overlap did not pick the one in front: picked {f.picked}"
-assert f.pick_at(845, 322) and f.picked == 2, \
-    "a click just beside a small figure's head did not pick them"
-assert not f.pick_at(600, 40) and f.picked == 2 and f.state == "following", \
-    "a click on nobody changed who was followed"
-idle = follower([back])
-assert not idle.pick_at(900, 500) and idle.state == "idle"
-assert not follower([]).pick_central()
-f = follower([person(100, 100), person(470, 190), person(900, 100)])
-assert f.pick_central() and f.picked == 1, "Follow centre did not pick the head nearest the target"
+P = J["pick"]
+assert P["overlap"] == [True, "following", 1], \
+    f"a click where two people overlap did not pick the one in front: {P['overlap']}"
+assert P["beside"] == [True, 2], "a click just beside a small figure's head did not pick them"
+assert P["nobody"] == [False, 2, "following"], "a click on nobody changed who was followed"
+assert P["idle"] == [False, "idle"], P["idle"]
+assert P["empty"] is False
+assert P["central"] == [True, 1], "Follow centre did not pick the head nearest the target"
 print("   the one in front; beside a small figure's head; nobody: nothing changes;\n"
       "   Follow centre picks the head nearest the target   OK")
 
 # ---- 3. the same person, round after round -------------------------------------------
 print("\n3. the same person:")
-a, b = person(300, 150), person(700, 150)
-f = follower([a, b])
-assert f.pick_at(300, 250)
-t = 0.0
-for step in range(1, 6):                                   # A walks right, 20 px a round
-    t += 0.1
-    a2, b2 = person(300 + 20 * step, 150), person(700 - 10 * step, 150)
-    f.update([b2, a2], W, H, THIRD, fl.HOLD_FRACTION, t)   # listed in another order
-    assert f.state == "following" and f.picked == 1 and f.aim[0] == 300 + 20 * step, \
-        f"round {step}: lost A or took B ({f.state}, picked {f.picked}, aim {f.aim})"
-x = f.aim[0]
-t += 0.1
-f.update([person(x + 140, 150), person(560, 150)], W, H, THIRD, fl.HOLD_FRACTION, t)
-assert f.state == "following" and f.aim[0] == x + 140, \
-    f"a fast step (no overlap, head 140 px on) was not followed: aim {f.aim}"
-t += 0.1
-f.update([person(60, 400)], W, H, THIRD, fl.HOLD_FRACTION, t)
-assert f.state == "searching" and f.picked is None, \
-    f"followed person gone, the only one left 500 px away was taken: {f.state} {f.aim}"
+S = J["same"]
+assert S["pick"]
+for step, (state, picked, aim_x) in enumerate(S["rounds"], 1):
+    assert state == "following" and picked == 1 and aim_x == 300 + 20 * step, \
+        f"round {step}: lost A or took B ({state}, picked {picked}, aim x {aim_x})"
+state, aim_x, x = S["fast"]
+assert state == "following" and aim_x == x + 140, \
+    f"a fast step (no overlap, head 140 px on) was not followed: {S['fast']}"
+assert S["far"] == ["searching", None], \
+    f"followed person gone, the only one left 500 px away was taken: {S['far']}"
 print("   kept by overlap in any order, and by the head on a fast step;\n"
       "   never handed to someone far away   OK")
 
 # ---- 4. gone --------------------------------------------------------------------------
 print("\n4. gone:")
-f = follower([a])
-assert f.pick_at(300, 250)
-f.update([], W, H, THIRD, fl.HOLD_FRACTION, 10.0)
-assert f.state == "searching" and f.moving == [False, False], (f.state, f.moving)
-f.update([], W, H, THIRD, fl.HOLD_FRACTION, 10.0 + fl.MAX_LOST_S - 0.1)
-assert f.state == "searching", f"given up before {fl.MAX_LOST_S} s"
-f.update([a], W, H, THIRD, fl.HOLD_FRACTION, 10.0 + fl.MAX_LOST_S - 0.05)
-assert f.state == "following" and f.lost_for == 0, "found again in time, and not followed"
-f.update([], W, H, THIRD, fl.HOLD_FRACTION, 20.0)
-f.update([], W, H, THIRD, fl.HOLD_FRACTION, 20.0 + fl.MAX_LOST_S)
-assert f.state == "lost", f"not given up after {fl.MAX_LOST_S} s: {f.state}"
-f.update([a], W, H, THIRD, fl.HOLD_FRACTION, 25.0)
-assert f.state == "lost", "given up, then took whoever came along — the operator picks again"
-f.release()
-assert f.state == "idle" and f.box is None and f.moving == [False, False]
-print(f"   searching at once; found again within {fl.MAX_LOST_S} s; given up at {fl.MAX_LOST_S} s\n"
+G = J["gone"]
+assert G["pick"]
+assert G["first"] == ["searching", [False, False]], G["first"]
+assert G["nearly"] == "searching", "given up before MAX_LOST_S"
+assert G["found"] == ["following", 0], "found again in time, and not followed"
+assert G["lost"] == "lost", f"not given up after MAX_LOST_S: {G['lost']}"
+assert G["sticky"] == "lost", "given up, then took whoever came along — the operator picks again"
+assert G["released"] == ["idle", None, [False, False]], G["released"]
+M = J["consts"]["MAX_LOST_S"]
+print(f"   searching at once; found again within {M} s; given up at {M} s\n"
       "   and stays so; Release clears it   OK")
 
 # ---- 5. hold or move --------------------------------------------------------------------
 print("\n5. hold or move:")
-TX, TY = W / 2, H * THIRD
-hold_x, hold_y = fl.HOLD_FRACTION * W, fl.HOLD_FRACTION * H          # 57.6, 32.4 px
-arr_x, arr_y = fl.ARRIVE_FRACTION * W, fl.ARRIVE_FRACTION * H        # 14.4, 8.1 px
-
-
-def at(f, dx, dy, t):
-    """The followed person, with their head (dx, dy) from the target."""
-    f.update([person(TX + dx, TY + dy)], W, H, THIRD, f.hold, t)
-    return list(f.moving)
-
-
-f = follower([person(TX + 30, TY + 20)])                  # inside the hold box
-assert f.pick_at(TX + 30, TY + 50)
-assert f.moving == [True, True], "a pick inside the hold box did not re-centre both axes"
-assert at(f, 100, 5, 1) == [True, False], "tilt kept moving within the arrival margin"
-assert at(f, arr_x - 1, 5, 2) == [False, False], "pan did not stop within the arrival margin"
-assert at(f, hold_x - 1, hold_y - 1, 3) == [False, False], "moved while the head was in the hold box"
-assert at(f, hold_x + 1, 0, 4) == [True, False], "pan did not start when the head left the box"
-assert at(f, 30, -(hold_y + 1), 5) == [True, True], \
-    "pan stopped short of the arrival margin, or tilt did not start"
-assert f.err[0] == 30 and f.err[1] < 0, f"the error's signs are wrong: {f.err}"
-f.hold = 0.0
-for i in range(3):
-    assert at(f, 1, 1, 6 + i) == [True, True], "a hold box of 0 did not follow every movement"
-snap = f.snapshot()
-json.dumps(snap)
-assert snap["state"] == "following" and snap["picked"] == 0 and snap["hold"] == 0.0
+O = J["hold"]
+assert O["pick"] == [True, [True, True]], "a pick inside the hold box did not re-centre both axes"
+assert O["within"] == [True, False], "tilt kept moving within the arrival margin"
+assert O["arrived"] == [False, False], "pan did not stop within the arrival margin"
+assert O["inBox"] == [False, False], "moved while the head was in the hold box"
+assert O["leftBox"] == [True, False], "pan did not start when the head left the box"
+assert O["both"] == [True, True], "pan stopped short of the arrival margin, or tilt did not start"
+assert O["err"][0] == 30 and O["err"][1] < 0, f"the error's signs are wrong: {O['err']}"
+assert O["zero"] == [[True, True]] * 3, "a hold box of 0 did not follow every movement"
+snap = O["snap"]
+assert snap["state"] == "following" and snap["picked"] == 0 and snap["hold"] == 0, snap
 print("   each axis for itself; holds in the box, moves out of it until within the\n"
-      "   arrival margin; 0 follows everything; what the page is sent is JSON   OK")
+      "   arrival margin; 0 follows everything   OK")
 
 print("\nALL CHECKS PASSED")

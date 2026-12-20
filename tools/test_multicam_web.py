@@ -1,0 +1,833 @@
+"""The multicam tracker page (docs/multicam/): detection, the engine, and that
+it can never move a mount.
+
+The tracker is a web page that runs in the browser of the machine that has
+the multiview (the Mac Studio, where nothing can be installed).  Its own
+JavaScript is RUN IN NODE here, not transcribed.
+
+WHAT THIS TEST IS PROTECTING.
+
+  watch only              the page's code opens no connection but the
+                          detector's download: no WebSocket, no hub address,
+                          nothing sent anywhere; the only addresses in it are
+                          the model's and the runtime's, pinned
+  pinned                  the model is fetched by commit and the runtime by
+                          exact version, so neither can change under the page
+  the head                the page finds the head by the PC tracker's own rule
+                          (pc_app/cv/tracker.py head_from_keypoints), checked
+                          against that Python function on the same keypoints,
+                          with its numbers read from its source
+  packing                 windows of one size go two to a picture and come
+                          back to their own window in their own pixels: a
+                          person centred in the gap or the grey is dropped, a
+                          weak one too, and boxes are cut at the window's edge;
+                          one box per person, by the PC tracker's YOLO overlap
+                          rule
+  the engine              Preview and Program are never handed to the
+                          detector; picks, Follow centre, Release and the
+                          layout messages say what happened; a bad setting
+                          changes nothing; a layout change mid-round throws
+                          that round's people away instead of giving them to
+                          the wrong windows; each frame is let go once the
+                          next one is shown
+  the page's wiring       every element the script looks up is on the page,
+                          every module it imports exists (nothing constructs
+                          the page in a test otherwise)
+  a copy of your own      the README lists every file a copy of the tracker
+                          needs, and nothing in the page names a particular
+                          site, so a copy depends on nobody else's
+  the offline copy        sw.js keeps every file of the page (checked against
+                          the folder) and nothing else: whenever the site
+                          answers, the page is what it serves now, kept whole;
+                          when it does not (no internet, an error, too slow),
+                          the newest whole copy opens, never part of one, and
+                          a copy cut short is never opened; recordings, other
+                          pages and other sites are left alone; the runtime
+                          comes from the copy detect.js keeps; the page says
+                          when it opened from a copy.  sw.js RUNS IN NODE too.
+
+Skips the node half cleanly when node is absent — a missing tool, not a
+failure.  Run directly, or via tools/run_tests.sh with the rest.
+"""
+import importlib.util
+import json
+import pathlib
+import random
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+REPO = pathlib.Path(__file__).resolve().parent.parent
+WEB = REPO / "docs" / "multicam"
+sys.path.insert(0, str(REPO / "pc_app"))
+
+JS = {p.name: p.read_text() for p in sorted(WEB.glob("*.js"))}
+HTML = (WEB / "index.html").read_text()
+assert {"app.js", "detect.js", "engine.js", "follow.js", "layout.js", "offline.js", "sw.js"} <= set(JS), sorted(JS)
+
+# ---- 1. watch only ------------------------------------------------------------------
+print("1. watch only:")
+FORBIDDEN = (r"\bWebSocket\b", r"\bEventSource\b", r"sendBeacon", r"XMLHttpRequest",
+             r"RTCPeerConnection", r"navigator\.(serial|usb|hid|bluetooth)", r"\bwss?://",
+             r"192\.168\.", r"\bpostMessage\b", r"\bwindow\.open\b", r"\bimportScripts\b")
+for name, src in list(JS.items()) + [("index.html", HTML)]:
+    for pat in FORBIDDEN:
+        m = re.search(pat, src)
+        assert not m, f"{name} has {m.group(0)!r}: the watch-only page must not talk to anything"
+# What fetches: the detector (its model, and keeping its runtime) and the
+# offline copy (the page's own files, from its own folder; section 7).
+fetchers = [n for n, s in JS.items() if re.search(r"\bfetch\s*\(", s)]
+assert fetchers == ["detect.js", "sw.js"], f"fetch() outside the detector and the offline copy: {fetchers}"
+cachers = [n for n, s in JS.items() if re.search(r"\bcaches\b", s)]
+assert set(cachers) <= {"detect.js", "offline.js", "sw.js"}, \
+    f"the browser's cache (which can fetch) used outside the detector and the offline copy: {cachers}"
+PINNED = ("https://huggingface.co/${m.repo}/resolve/${m.rev}/",
+          "https://cdn.jsdelivr.net/npm/onnxruntime-web@${ORT_VERSION}/")
+RUNTIME_ANY_VERSION = "https://cdn.jsdelivr.net/npm/onnxruntime-web@"   # sw.js: exact versions only (7)
+for name, src in JS.items():
+    for url in re.findall(r"https?://[^\s'\"`)]+", src):
+        assert url.startswith(PINNED) or (name == "sw.js" and url == RUNTIME_ANY_VERSION), \
+            f"{name} reaches {url}: only the pinned model and runtime may be fetched"
+regs = [(n, a) for n, s in JS.items() for a in re.findall(r"serviceWorker\.register\(([^)]*)\)", s)]
+assert regs == [("offline.js", "'./sw.js'")], f"the only service worker is the page's own sw.js: {regs}"
+scripts = re.findall(r"<script\b[^>]*>", HTML)
+assert scripts == ['<script type="module" src="app.js">'], \
+    f"the page should run app.js and nothing else: {scripts}"
+print("   no connection but the pinned detector download and the page's own files;\n"
+      "   one script and one service worker, the page's own   OK")
+
+# ---- 2. pinned ------------------------------------------------------------------------
+print("\n2. pinned:")
+revs = re.findall(r"rev: '([^']*)'", JS["detect.js"])
+assert len(revs) == 2 and all(re.fullmatch(r"[0-9a-f]{40}", r) for r in revs), \
+    f"each model must be fetched by its 40-character commit, not a branch: {revs}"
+assert "resolve/main" not in JS["detect.js"]
+ver = re.search(r"ORT_VERSION = '([^']*)'", JS["detect.js"])
+assert ver and re.fullmatch(r"\d+\.\d+\.\d+", ver.group(1)), \
+    f"the runtime must be an exact version: {ver and ver.group(1)}"
+print(f"   both models by commit; the runtime at {ver.group(1)}   OK")
+
+# ---- 3. the page's wiring ---------------------------------------------------------------
+print("\n3. the page's wiring:")
+ids = set(re.findall(r'\bid="([^"]+)"', HTML))
+used = set(re.findall(r"\$\('#([\w-]+)'\)", JS["app.js"])) | \
+    set(re.findall(r"getElementById\('([\w-]+)'\)", JS["app.js"]))
+missing = sorted(used - ids)
+assert not missing, f"app.js looks up elements the page does not have: {missing}"
+tpl = re.search(r'<template id="tile-t">(.*?)</template>', HTML, re.S).group(1)
+for cls in re.findall(r"\$\('\.([\w-]+)', el\)", JS["app.js"]):
+    assert re.search(rf'class="[^"]*\b{cls}\b', tpl), f"the tile has no .{cls}"
+for act in re.findall(r"data-act=\"(\w+)\"\]", JS["app.js"]):
+    assert f'data-act="{act}"' in tpl, f"the tile has no {act} button"
+for name, src in JS.items():
+    for mod in re.findall(r"from '\./([\w.-]+)'", src):
+        assert (WEB / mod).exists(), f"{name} imports ./{mod}, which is not there"
+for q in range(4):
+    assert f'data-q="{q}"' in HTML, f"no button for quadrant {q}"
+print(f"   {len(used)} elements, the tile's parts and every import are there   OK")
+
+# A copy of your own: the README's list of files is the folder's, and the page
+# names no particular site, so a copy needs nobody else's.
+README = (WEB / "README.md").read_text()
+own = re.search(r"^## Putting it on your own site\n(.*?)(?=^## |\Z)", README, re.S | re.M)
+assert own, "the README has no '## Putting it on your own site' section"
+listed = set(re.findall(r"`([\w.-]+\.(?:html|js))`", own.group(1)))
+page_files = {"index.html"} | set(JS)
+assert listed == page_files, \
+    f"the README's files for a copy differ from the folder's: missing {sorted(page_files - listed)}, " \
+    f"not there {sorted(listed - page_files)}"
+for name, src in list(JS.items()) + [("index.html", HTML)]:
+    m = re.search(r"github|cbradburne", src, re.I)
+    assert not m, f"{name} names {m.group(0)!r}: a copy of the page must not depend on one site"
+print(f"   the README lists the {len(page_files)} files a copy needs; the page names no site   OK")
+
+if not shutil.which("node"):
+    print("\nnode not installed — skipping the checks that run the page's JavaScript.")
+    print("\nALL CHECKS PASSED")
+    raise SystemExit(0)
+
+# ---- 4..6 run in node ------------------------------------------------------------------
+from cv import tracker as T                                     # noqa: E402
+
+rng = random.Random(20261218)
+HEADS = []                         # (xy, conf) sets, in the Python function's shape
+for _ in range(400):
+    xy = [[round(rng.uniform(0, 470), 2), round(rng.uniform(0, 260), 2)] for _ in range(17)]
+    conf = [rng.choice((0.0, 0.2, 0.49, 0.5, 0.51, 0.9, 1.0)) for _ in range(17)]
+    if rng.random() < 0.2:
+        k = rng.choice(T.KP_FACE)
+        xy[k] = [0.0, 0.0]          # a point at the corner is not seen, whatever its score
+    if rng.random() < 0.3:
+        for k in T.KP_FACE:
+            conf[k] = 0.1           # face turned away: shoulders, or nothing
+    HEADS.append((xy, conf))
+
+HARNESS = r"""
+const [detectUrl, engineUrl, layoutUrl, headsPath] = process.argv.slice(2);
+const D = await import(detectUrl), E = await import(engineUrl), L = await import(layoutUrl);
+const fs = await import('node:fs');
+const out = { consts: { KP_FACE: D.KP_FACE, KP_SHOULDERS: D.KP_SHOULDERS, KP_MIN_CONF: D.KP_MIN_CONF,
+                        EYES_ABOVE_SHOULDERS: D.EYES_ABOVE_SHOULDERS } };
+
+// the head rule, on the Python side's keypoints
+out.heads = JSON.parse(fs.readFileSync(headsPath, 'utf8')).map(([xy, conf]) =>
+  D.headFromKeypoints(xy.map((p, k) => [p[0], p[1], conf[k]])));
+
+// packing
+const small = [472, 262], large = [952, 532];
+out.rig = D.packPlan([small, small, small, small, small], 640, 640);
+out.mixed = D.packPlan([large, small, large, small, small], 640, 640);
+out.t416 = D.packPlan([small, small, small, small, small], 416, 416);
+
+// unpacking: people placed in the packed picture, read back
+const pair = D.packPlan([small, small], 640, 640)[0];
+const [m0, m1] = pair.members;
+const place = (m, [x1, y1, x2, y2], score, face) => {        // window px -> picture px
+  const det = [x1 * m.s, y1 * m.s + m.dy, x2 * m.s, y2 * m.s + m.dy, score];
+  const kp = [];
+  for (let k = 0; k < 17; k++) {
+    const [fx, fy] = face ? [face[0] + k, face[1]] : [0, 0];
+    const c = face && k < 5 ? 0.9 : 0.1;
+    kp.push(fx * m.s, fy * m.s + m.dy, c);
+  }
+  return [det, kp];
+};
+const people = [
+  place(m0, [100, 50, 200, 250], 0.9, [140, 70]),     // in the top window
+  place(m1, [300, 20, 400, 200], 0.8, [340, 40]),     // in the bottom one
+  place(m1, [-30, 100, 60, 400], 0.7, null),          // past the bottom window's edges
+  place(m0, [10, 10, 50, 50], 0.29, null),            // too weak
+  place(m0, [10, 10, 50, 50], 0.3, null),             // just strong enough
+  place(m0, [10, 10, 50, 50], NaN, null),             // no score at all
+];
+const gapY = m0.dy + m0.dh + 4;                       // centred in the grey gap
+people.push([[100, gapY - 10, 200, gapY + 10, 0.95], new Array(51).fill(0)]);
+const dets = people.flatMap(p => p[0]), kps = people.flatMap(p => p[1]);
+out.unpacked = D.unpack(pair, dets, kps, people.length);
+const single = D.packPlan([small], 640, 640)[0], s0 = single.members[0];
+const below = [100, s0.dh + 20, 200, s0.dh + 60, 0.95];          // in the grey below the window
+out.below = D.unpack(single, below, new Array(51).fill(0), 1);
+
+// one box per person: corners in window pixels
+const dupes = [
+  place(s0, [102, 15, 200, 201], 0.4, null),    // a weaker second box on A (overlap 0.95), listed first
+  place(s0, [100, 20, 200, 200], 0.8, null),    // A
+  place(s0, [119, 20, 219, 200], 0.5, null),    // overlaps A by 0.68: someone else
+  place(s0, [84, 20, 184, 200], 0.45, null),    // overlaps A by 0.72: A again
+  place(s0, [300, 30, 360, 180], 0.35, null),   // nobody near
+];
+out.nms = D.unpack(single, dupes.flatMap(p => p[0]), dupes.flatMap(p => p[1]), dupes.length)[0].map(p => p.score);
+out.NMS_IOU = D.NMS_IOU;
+out.pairMembers = [m0, m1];
+
+// ---- the engine, with a fake detector and fake frames --------------------------
+let clock = 100;
+const logs = [], saves = [];
+const img = name => ({ name, width: 1920, height: 1080, closed: false, close() { this.closed = true; } });
+const someone = (x = 200) => [{ box: [x, 40, 80, 200], head: [x + 40, 60], from: 'face' }];
+const det = {
+  name: 'fake', backend: 'webgpu', calls: [], next: null,
+  async detect(image, rects) {
+    this.calls.push(rects.map(r => r.slice()));
+    if (this.next) { const p = this.next; this.next = null; await p; }
+    return rects.map(() => someone());
+  },
+};
+const eng = new E.Engine({ now: () => clock, log: m => logs.push(m), save: c => saves.push(c.toText()) });
+out.e = {};
+out.e.beforePicture = [eng.followCentral(1), eng.pick(1, 10, 10)];
+let frame = img('A');
+eng.setGrab(async () => ({ image: frame, width: 1920, height: 1080 }));
+out.e.noDetector = await eng.runRound();
+out.e.noDetectorPeople = eng.state().cams.map(c => c.people.length);
+eng.setDetector(det);
+const frameA = frame;
+clock += 0.1; frame = img('B');
+await eng.runRound();
+out.e.rects = det.calls[0];
+out.e.expected = new L.Config().cameraWindows(1920, 1080).map(c => c[2]);
+out.e.frames = [eng.frame.name, frame.closed, frameA.closed];
+out.e.pick = eng.pick(1, 240, 100);
+out.e.nobody = eng.pick(2, 5, 250);
+out.e.central = eng.followCentral(3);
+out.e.state = eng.state();
+out.e.statusAfter2 = eng.state().status;
+out.e.bad = eng.setConfig({ hold: null });
+out.e.savesAfterBad = saves.length;
+out.e.release = (eng.release(3), eng.state().cams.find(c => c.cam === 3).state);
+
+// a layout change while a round is out: that round's people are thrown away
+const prev = eng.frame;
+let open; det.next = new Promise(r => { open = r; });
+clock += 0.1; frame = img('C');
+const pending = eng.runRound();
+await new Promise(r => setTimeout(r, 0));
+out.e.moved = eng.setConfig({ cameras: { 7: 1, 3: 2, 4: 3, 5: 4, 6: 5 } });
+open();
+await pending;
+out.e.midRound = { followers: eng.followers.size, frame: eng.frame === prev, closedC: frame.closed };
+clock += 0.1; frame = img('D');
+await eng.runRound();
+out.e.afterMove = { rects: det.calls.at(-1), cams: eng.state().cams.map(c => [c.cam, c.window]) };
+out.e.join = eng.setConfig({ split: [false, false, true, false] });
+out.e.unplaced = eng.pick(4, 10, 10);
+out.e.saves = saves.length;
+out.e.lastSaved = JSON.parse(saves.at(-1));
+out.e.logs = logs;
+console.log(JSON.stringify(out));
+"""
+
+with tempfile.TemporaryDirectory() as d:
+    d = pathlib.Path(d)
+    (d / "h.mjs").write_text(HARNESS)
+    (d / "heads.json").write_text(json.dumps(HEADS))
+    r = subprocess.run(["node", str(d / "h.mjs"), (WEB / "detect.js").as_uri(),
+                        (WEB / "engine.js").as_uri(), (WEB / "layout.js").as_uri(),
+                        str(d / "heads.json")], capture_output=True, text=True, timeout=120)
+assert r.returncode == 0, f"node failed:\n{r.stderr[:2000]}"
+J = json.loads(r.stdout)
+
+# ---- 4. the head ---------------------------------------------------------------------
+print("\n4. the head:")
+C = J["consts"]
+assert C["KP_FACE"] == list(T.KP_FACE) and C["KP_SHOULDERS"] == list(T.KP_SHOULDERS), C
+assert C["KP_MIN_CONF"] == T.KP_MIN_CONF and C["EYES_ABOVE_SHOULDERS"] == T.EYES_ABOVE_SHOULDERS, \
+    f"the page's head numbers differ from the PC tracker's: {C}"
+kinds = {"face": 0, "shoulders": 0, "": 0}
+for (xy, conf), got in zip(HEADS, J["heads"]):
+    head, src = T.head_from_keypoints(xy, conf)
+    kinds[src] += 1
+    assert got["from"] == src, f"PC tracker: {src!r}, page: {got['from']!r} for {xy}, {conf}"
+    if head is None:
+        assert got["head"] is None, f"PC tracker: no head, page: {got['head']} for {xy}, {conf}"
+    else:
+        assert all(abs(a - b) < 1e-9 for a, b in zip(head, got["head"])), \
+            f"PC tracker: head at {head}, page: at {got['head']}, for {xy}, {conf}"
+assert all(kinds.values()), f"the cases did not reach every rule: {kinds}"
+print(f"   the PC tracker's rule and numbers, on {len(HEADS)} sets of keypoints "
+      f"({kinds['face']} face, {kinds['shoulders']} shoulders, {kinds['']} none)   OK")
+
+# ---- 5. packing -------------------------------------------------------------------------
+print("\n5. packing:")
+
+
+def check_plan(plan, sizes, S, label):
+    seen = []
+    for pic in plan:
+        ms = pic["members"]
+        assert len({(sizes[m["i"]][0], sizes[m["i"]][1]) for m in ms}) == 1, \
+            f"{label}: windows of different sizes share a picture: {ms}"
+        assert len(ms) <= 2, f"{label}: {len(ms)} windows in one picture, each shrunk to fit: {ms}"
+        for a, b in zip(ms, ms[1:]):
+            assert b["dy"] >= a["dy"] + a["dh"] + 8, f"{label}: windows touch or overlap: {ms}"
+        for m in ms:
+            assert m["dw"] <= S and m["dy"] + m["dh"] <= S, f"{label}: a window is drawn off the picture: {m}"
+            seen.append(m["i"])
+    assert sorted(seen) == list(range(len(sizes))), f"{label}: windows missed or doubled: {seen}"
+
+
+small, large = [472, 262], [952, 532]
+assert [len(p["members"]) for p in J["rig"]] == [2, 2, 1], \
+    f"five small windows should take three pictures (2, 2, 1): {[len(p['members']) for p in J['rig']]}"
+check_plan(J["rig"], [small] * 5, 640, "the rig")
+pair_s = J["rig"][0]["members"][0]["s"]
+assert pair_s >= 1.0, f"a pair of small windows is shrunk ({pair_s:.2f}): RTMO-s would see less than the multiview"
+check_plan(J["mixed"], [large, small, large, small, small], 640, "mixed sizes")
+check_plan(J["t416"], [small] * 5, 416, "RTMO-t")
+
+U = J["unpacked"]
+assert len(U) == 2, U
+top, bottom = U
+assert len(top) == 2 and len(bottom) == 2, \
+    f"people went to the wrong window, or the gap/weak ones were kept: top {len(top)}, bottom {len(bottom)}"
+a = top[0]
+assert all(abs(p - q) < 1e-6 for p, q in zip(a["box"], [100, 50, 100, 200])), a["box"]
+assert a["from"] == "face" and abs(a["head"][0] - 142) < 1e-6 and abs(a["head"][1] - 70) < 1e-6, a
+assert abs(top[1]["score"] - 0.3) < 1e-9, "the person just at the cut-off was dropped, or a weaker one kept"
+b, edge = bottom
+assert all(abs(p - q) < 1e-6 for p, q in zip(b["box"], [300, 20, 100, 180])), b["box"]
+m1 = J["pairMembers"][1]
+assert edge["box"][0] == 0 and abs(edge["box"][1] + edge["box"][3] - m1["h"]) < 1e-6, \
+    f"a box past the window's edges was not cut at them: {edge['box']}"
+assert J["below"] == [[]], f"a person in the grey below the window was kept: {J['below']}"
+
+# One box per person, as the PC tracker's YOLO gives: its overlap threshold is
+# the iou its model call passes, else Ultralytics' own default.
+pc_iou, why = 0.7, "Ultralytics' default (not installed here to check)"
+tracker_src = (REPO / "pc_app" / "cv" / "tracker.py").read_text()
+m = re.search(r"\biou\s*=\s*([0-9.]+)", tracker_src)
+if m:
+    pc_iou, why = float(m.group(1)), "the iou tracker.py passes"
+else:
+    spec = importlib.util.find_spec("ultralytics")
+    y = spec and spec.submodule_search_locations and \
+        pathlib.Path(list(spec.submodule_search_locations)[0]) / "cfg" / "default.yaml"
+    mm = y and y.exists() and re.search(r"^iou:\s*([0-9.]+)", y.read_text(), re.M)
+    if mm:
+        pc_iou, why = float(mm.group(1)), "Ultralytics' default, as tracker.py passes no iou"
+assert J["NMS_IOU"] == pc_iou, \
+    f"the page drops a box overlapping another by more than {J['NMS_IOU']}; the PC tracker's YOLO by {pc_iou} ({why})"
+assert J["nms"] == [0.8, 0.5, 0.35], \
+    f"one box per person: wanted A, the neighbour overlapping it by 0.68 and the one apart " \
+    f"(scores 0.8, 0.5, 0.35), got {J['nms']}"
+print("   2 + 2 + 1 for the rig, never shrunk; sizes never mixed; people back in their own\n"
+      "   window and pixels; the gap, the grey, the weak and no-score dropped; boxes cut at the edge   OK")
+print(f"   one box per person: a weaker box overlapping a stronger one by more than {pc_iou}\n"
+      f"   is dropped, as the PC tracker's YOLO does ({why})   OK")
+
+# ---- 6. the engine ------------------------------------------------------------------------
+print("\n6. the engine:")
+E = J["e"]
+assert [m["message"] for m in E["beforePicture"]] == ["No picture yet"] * 2, E["beforePicture"]
+assert E["noDetector"] is True and E["noDetectorPeople"] == [0] * 5, \
+    "with no detector yet, the rounds should still show the picture, with nobody in it"
+assert E["rects"] == E["expected"], f"the detector was handed {E['rects']}, not the cameras' windows"
+assert all(y >= 540 for _, y, _, _ in E["rects"]), \
+    f"Preview or Program (the top half) was handed to the detector: {E['rects']}"
+assert len(E["rects"]) == 5
+assert E["frames"] == ["B", False, True], \
+    f"the new frame is not the one shown, or it was let go, or the old one was kept: {E['frames']}"
+assert E["pick"]["ok"], E["pick"]
+assert E["nobody"] == {"ok": False, "message": "Nobody there"}, E["nobody"]
+assert E["central"]["ok"]
+cams = {c["cam"]: c for c in E["state"]["cams"]}
+assert cams[1]["state"] == "following" and cams[3]["state"] == "following", \
+    {c: v["state"] for c, v in cams.items()}
+wins = E["state"]["windows"]
+assert [w["cam"] for w in wins] == [None, None, 1, 2, 3, 4, 5, None, None, None], [w["cam"] for w in wins]
+assert E["statusAfter2"]["detector"] == "fake" and E["statusAfter2"]["rounds_per_s"] > 0, E["statusAfter2"]
+assert E["bad"]["ok"] is False and "hold" in E["bad"]["message"] and E["savesAfterBad"] == 0, \
+    f"a bad setting was taken, or kept: {E['bad']}, saves {E['savesAfterBad']}"
+assert E["release"] == "idle"
+assert E["moved"]["ok"] and E["moved"]["message"] == "", E["moved"]
+mid = E["midRound"]
+assert mid == {"followers": 0, "frame": True, "closedC": True}, \
+    f"a round still out when the layout changed handed its people on (or kept its frame): {mid}"
+assert [c for c in E["afterMove"]["cams"] if c[0] == 1] == [[1, 7]], E["afterMove"]["cams"]
+assert E["join"]["ok"] and E["join"]["message"] == "PTS 4 has no window in this layout", E["join"]
+assert E["unplaced"]["message"] == "PTS 4 has no window in this layout", E["unplaced"]
+assert E["saves"] == 2 and E["lastSaved"]["split"] == [False, False, True, False], (E["saves"], E["lastSaved"])
+logs = "\n".join(E["logs"])
+for want in ("PTS 1: following the person clicked at", "PTS 3: following the person nearest the target",
+             "PTS 3: released from the page", "PTS 1: released — the multiview layout changed",
+             "Layout changed: PTS 4 has no window in this layout"):
+    assert want in logs, f"no log line for {want!r}:\n{logs}"
+print("   only the PTS cameras' windows are looked at; picks, Follow centre, Release and the\n"
+      "   layout messages; a bad setting changes and keeps nothing; a round out during a\n"
+      "   layout change is thrown away; each frame let go once the next is shown   OK")
+
+# ---- 7. the offline copy ------------------------------------------------------------------
+# sw.js runs in node, in a context of its own, against a fake site, CDN, network
+# and browser cache. Its waits run 100 times faster.
+SW_HARNESS = r"""
+import vm from 'node:vm';
+import fs from 'node:fs';
+const [swPath, detectUrl, offlineUrl, namesJson] = process.argv.slice(2);
+const D = await import(detectUrl), O = await import(offlineUrl);
+const SW = fs.readFileSync(swPath, 'utf8');
+const NAMES = JSON.parse(namesJson);                  // the folder's .js files
+const ORIGIN = 'https://example.test';
+const SCOPE = ORIGIN + '/rig/multicam/';              // the tracker
+const OTHER = ORIGIN + '/demo/multicam/';             // another copy of it, on the same site (sorting first)
+const RT = D.ORT_BASE;
+
+// ---- the site, the CDN, and a network that can fail ----
+const site = new Map();
+function publish(scope, v, { drop = [], status = {}, redirected = [] } = {}) {
+  for (const [n, body] of [['', 'page ' + v], ['index.html', 'page ' + v], ...NAMES.map(n => [n, n + ' ' + v])]) {
+    if (drop.includes(n)) { site.delete(scope + n); continue; }
+    site.set(scope + n, { body, status: status[n] || 200, redirected: redirected.includes(n),
+                          type: n.endsWith('.js') ? 'text/javascript' : 'text/html; charset=utf-8' });
+  }
+}
+for (const n of ['ort.webgpu.min.mjs', 'ort-wasm-simd-threaded.asyncify.mjs', 'ort-wasm-simd-threaded.asyncify.wasm'])
+  site.set(RT + n, { body: 'runtime ' + n, status: 200, type: n.endsWith('.wasm') ? 'application/wasm' : 'text/javascript' });
+let net = 'up';
+const reached = [];                                   // [address, cache mode] of each request that went out
+async function network(input, init = {}) {
+  const url = typeof input === 'string' ? input : input.url;
+  reached.push([url, init.cache || null]);
+  if (net === 'down') throw new TypeError('Failed to fetch');
+  if (net === 'hang') return new Promise((_, no) => {      // until aborted, or 1.5 s
+    const t = setTimeout(() => no(new TypeError('still waiting')), 1500);
+    if (init.signal) init.signal.addEventListener('abort', () => { clearTimeout(t); no(new DOMException('aborted', 'AbortError')); });
+  });
+  const f = site.get(url.startsWith(RT) ? url.split('?')[0] : url);   // the CDN ignores a query
+  if (!f) return new Response('Not Found', { status: 404 });
+  const r = new Response(f.body, { status: f.status, headers: {
+    'Content-Type': f.type, 'Content-Encoding': 'gzip', 'Content-Length': '17', Vary: 'Accept-Encoding', 'X-Site': 'yes' } });
+  if (f.redirected) Object.defineProperty(r, 'redirected', { value: true });
+  return r;
+}
+
+// ---- the browser's cache: one for the site, shared by both copies of the tracker ----
+let putsLeft = Infinity;                              // the disk filling up
+class Cache {
+  constructor() { this.m = new Map(); }
+  static at(r) { return typeof r === 'string' ? r : r.url; }
+  async match(r) {
+    const e = this.m.get(Cache.at(r));
+    if (!e) return undefined;
+    const res = new Response(new Uint8Array(e.body), { status: e.status, headers: e.headers });
+    if (e.redirected) Object.defineProperty(res, 'redirected', { value: true });
+    return res;
+  }
+  async put(r, res) {
+    if (putsLeft-- <= 0) throw new DOMException('the disk is full', 'QuotaExceededError');
+    this.m.set(Cache.at(r), { body: Buffer.from(await res.arrayBuffer()), status: res.status,
+                              headers: [...res.headers], redirected: res.redirected });
+  }
+  async add(url) {
+    const res = await network(url);
+    if (!res.ok) throw new TypeError('Cache.add: ' + res.status);
+    await this.put(url, res);
+  }
+  async keys() { return [...this.m.keys()].map(url => ({ url })); }
+  async delete(r) { return this.m.delete(Cache.at(r)); }
+}
+const store = new Map();
+const caches = {
+  async open(n) { if (!store.has(n)) store.set(n, new Cache()); return store.get(n); },
+  async keys() { return [...store.keys()]; },
+  async has(n) { return store.has(n); },
+  async delete(n) { return store.delete(n); },
+  async match(r, o = {}) {
+    for (const [n, c] of store) {
+      if (o.cacheName !== undefined && o.cacheName !== n) continue;
+      const hit = await c.match(r);
+      if (hit) return hit;
+    }
+  },
+};
+globalThis.caches = caches;                           // for detect.js's keepRuntime
+globalThis.fetch = network;
+
+// ---- a service worker running sw.js ----
+function worker(scope) {
+  const on = {}, said = [];
+  const w = { said, skipped: false, claimed: false };
+  const self = {
+    registration: { scope },
+    addEventListener: (type, f) => { on[type] = f; },
+    skipWaiting: async () => { w.skipped = true; },
+    clients: { claim: async () => { w.claimed = true; } },
+  };
+  vm.runInContext(SW, vm.createContext({
+    self, caches, fetch: network, Response, Request, Headers, URL, AbortController, DOMException,
+    setTimeout: (f, ms) => setTimeout(f, ms / 100), clearTimeout,
+    console: { warn: m => said.push(String(m)), log: m => said.push(String(m)), error: m => said.push(String(m)) },
+  }), { filename: 'sw.js' });
+  // [the promise given to respondWith, or null when there was none]
+  w.fire = async (type, fields = {}) => {
+    let answer = null;
+    const waits = [];
+    on[type](Object.assign({ waitUntil: p => waits.push(p), respondWith: p => { answer = p; } }, fields));
+    await Promise.all(waits);
+    return [answer];
+  };
+  // A request from the page: null if the worker leaves it to the browser, else its answer.
+  w.get = async (url, { mode = 'cors', method = 'GET', headers = {} } = {}) => {
+    const [answer] = await w.fire('fetch', { request: { url, mode, method, headers: new Headers(headers) } });
+    if (answer === null) return null;
+    try {
+      const r = await answer;
+      return { status: r.status, body: await r.text(), redirected: !!r.redirected, type: r.headers.get('content-type') };
+    } catch (e) { return { failed: String((e && e.message) || e) }; }
+  };
+  return w;
+}
+
+const pause = () => new Promise(r => setTimeout(r, 3));      // copies are named by the millisecond
+const copyNames = scope => [...store.keys()].filter(n => n.includes(scope)).sort();
+const files = n => Object.fromEntries([...store.get(n).m].map(([k, e]) => [k, e.body.toString()]));
+const newest = scope => { const n = copyNames(scope).at(-1); return n ? files(n) : null; };
+const nav = { mode: 'navigate' };
+const out = { RT, SCOPE };
+
+// 1. installed: the page is kept before it is opened again
+publish(SCOPE, 'v1');
+const A = worker(SCOPE);
+await A.fire('install');
+const first = copyNames(SCOPE).at(-1);
+out.install = { skipped: A.skipped, reached: reached.splice(0), copies: copyNames(SCOPE).length,
+                kept: newest(SCOPE),
+                appHeaders: first && Object.fromEntries(store.get(first).m.get(SCOPE + 'app.js').headers),
+                pageHeaders: first && Object.fromEntries(store.get(first).m.get(SCOPE).headers) };
+await A.fire('activate');
+out.install.claimed = A.claimed;
+
+// 2. the site answers: the page is what it serves now, and the page's files
+// come from the copy just made, not the network again
+await pause(); publish(SCOPE, 'v2');
+out.online = { page: await A.get(SCOPE, nav) };
+out.online.reachedForPage = reached.splice(0).map(r => r[0]);
+out.online.app = await A.get(SCOPE + 'app.js');
+out.online.engine = await A.get(SCOPE + 'engine.js');
+out.online.reachedForFiles = reached.splice(0).map(r => r[0]);
+out.online.copies = copyNames(SCOPE).length;
+await pause(); out.online.video = await A.get(SCOPE + '?video=demo.mp4', nav);
+await pause(); out.online.indexHtml = await A.get(SCOPE + 'index.html', nav);
+reached.splice(0);
+
+// 3. no internet: the kept copy, all of it
+await pause(); net = 'down'; publish(SCOPE, 'v3');
+out.offline = { page: await A.get(SCOPE, nav), app: await A.get(SCOPE + 'app.js'),
+                said: A.said.splice(0), copies: copyNames(SCOPE).length };
+
+// 4. a site that never answers: the kept copy, after WAIT_MS
+net = 'hang';
+let t0 = Date.now();
+out.hang = { page: await A.get(SCOPE, nav) };
+out.hang.ms = Date.now() - t0;
+out.hang.app = await A.get(SCOPE + 'app.js');
+A.said.splice(0);
+
+// 5. a file the site no longer has: left out of the copy
+await pause(); net = 'up'; publish(SCOPE, 'v4', { drop: ['follow.js'] });
+out.gone = { page: await A.get(SCOPE, nav), kept: newest(SCOPE), follow: await A.get(SCOPE + 'follow.js'),
+             copies: copyNames(SCOPE).length };
+
+// 6. the site answers with an error: the old copy, whole
+await pause(); publish(SCOPE, 'v5', { status: { 'engine.js': 500 } });
+out.error = { page: await A.get(SCOPE, nav), app: await A.get(SCOPE + 'app.js'), said: A.said.splice(0),
+              copies: copyNames(SCOPE).length };
+
+// 7. the site has lost the page itself
+await pause(); publish(SCOPE, 'v6', { drop: ['', 'index.html'] });
+out.noPage = { page: await A.get(SCOPE, nav), copies: copyNames(SCOPE).length };
+A.said.splice(0);
+
+// 8. the site sends the page by a redirect: kept as a plain answer, which a
+// page can be opened with (browsers refuse to open one with a redirect)
+await pause(); publish(SCOPE, 'v7', { redirected: [''] });
+out.redirect = { page: await A.get(SCOPE, nav) };
+
+// 9. left to the browser
+const LEFT = [
+  ['a form sent', SCOPE + 'app.js', { method: 'POST' }],
+  ['a recording', SCOPE + 'demo.mp4', {}],
+  ['part of a file (a recording, seeking)', SCOPE + 'app.js', { headers: { Range: 'bytes=0-' } }],
+  ['the README, opened', SCOPE + 'README.md', nav],
+  ['this worker itself', SCOPE + 'sw.js', {}],
+  ['a file with a query', SCOPE + 'app.js?v=2', {}],
+  ['a page elsewhere on the site', ORIGIN + '/rig/index.html', nav],
+  ['a file elsewhere on the site', ORIGIN + '/rig/app.js', {}],
+  ['the detector model', 'https://huggingface.co/Xenova/RTMO-s/resolve/abc/onnx/model_fp16.onnx', {}],
+  ['the runtime, no version', 'https://cdn.jsdelivr.net/npm/onnxruntime-web/dist/ort.webgpu.min.mjs', {}],
+  ['the runtime, latest', 'https://cdn.jsdelivr.net/npm/onnxruntime-web@latest/dist/ort.webgpu.min.mjs', {}],
+  ['the runtime, with a query', RT + 'ort.webgpu.min.mjs?import', {}],
+  ['the runtime, a sub-folder', RT + 'esm/ort.min.mjs', {}],
+  ['a host named like the CDN', 'https://cdn.jsdelivr.net.example.test/npm/onnxruntime-web@1.31.1/dist/ort.webgpu.min.mjs', {}],
+];
+out.left = [];
+for (const [what, url, o] of LEFT) out.left.push([what, url, await A.get(url, o)]);
+
+// 10. the runtime: from the copy detect.js keeps; the worker never keeps it
+await pause(); net = 'up'; reached.splice(0);
+out.rt = { first: await A.get(RT + 'ort.webgpu.min.mjs') };
+out.rt.keptByWorker = !!(await caches.match(RT + 'ort.webgpu.min.mjs'));
+const OLD = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.30.0/dist/ort.webgpu.min.mjs';
+(await caches.open(D.RUNTIME_CACHE)).m.set(OLD, { body: Buffer.from('old'), status: 200, headers: [], redirected: false });
+reached.splice(0);
+await D.keepRuntime([RT + 'ort.webgpu.min.mjs', RT + 'ort-wasm-simd-threaded.asyncify.wasm',
+                     RT + 'ort-wasm-simd-threaded.asyncify.wasm', RT + 'ort.webgpu.min.mjs?import',
+                     'https://huggingface.co/Xenova/RTMO-s/resolve/abc/onnx/model_fp16.onnx', SCOPE + 'app.js']);
+out.rt.keptByPage = (await (await caches.open(D.RUNTIME_CACHE)).keys()).map(r => r.url).sort();
+out.rt.fetchedToKeep = reached.splice(0).map(r => r[0]).sort();
+await D.keepRuntime([RT + 'ort.webgpu.min.mjs']);
+out.rt.fetchedAgain = reached.splice(0).map(r => r[0]);
+net = 'down';
+out.rt.offline = await A.get(RT + 'ort.webgpu.min.mjs');
+out.rt.offlineWasm = await A.get(RT + 'ort-wasm-simd-threaded.asyncify.wasm');
+out.rt.offlineNotKept = await A.get(RT + 'ort-wasm-simd-threaded.asyncify.mjs');
+
+// 11. another copy of the tracker on the same site keeps its own copy
+await pause(); net = 'up'; publish(OTHER, 'b1');
+const B = worker(OTHER);
+const aBefore = copyNames(SCOPE).length;
+const tB0 = Date.now(); await B.fire('install'); const tB1 = Date.now();
+await pause();
+const tA0 = Date.now(); await A.get(SCOPE, nav); const tA1 = Date.now();
+net = 'down';
+out.two = { aBefore, a: copyNames(SCOPE).length, b: copyNames(OTHER).length,
+            bPage: await B.get(OTHER, nav), aPage: await A.get(SCOPE, nav) };
+
+// 12. a copy cut short (the disk full) is never opened, and goes at the next whole one
+await pause(); net = 'up'; publish(SCOPE, 'v8');
+putsLeft = 3;
+out.cut = { page: await A.get(SCOPE, nav) };
+putsLeft = Infinity;
+out.cut.copies = copyNames(SCOPE).length;
+net = 'down';
+out.cut.offline = await A.get(SCOPE, nav);
+out.cut.app = await A.get(SCOPE + 'app.js');
+A.said.splice(0);
+
+// 13. the page's side (offline.js): did this visit open from a kept copy?
+const ctl = scope => ({ serviceWorker: { controller: {}, ready: Promise.resolve({ scope }) } });
+const later = Date.now() + 1;
+const when = d => (d instanceof Date ? d.getTime() : d);
+out.from = {
+  tA0, tA1, tB0, tB1,
+  noWorkers: when(await O.openedFromCopy({}, caches, later)),
+  notControlled: when(await O.openedFromCopy({ serviceWorker: { controller: null, ready: Promise.resolve({ scope: SCOPE }) } }, caches, later)),
+  noCache: when(await O.openedFromCopy(ctl(SCOPE), null, later)),
+  kept: when(await O.openedFromCopy(ctl(SCOPE), caches, later)),
+  thisVisit: when(await O.openedFromCopy(ctl(SCOPE), caches, tA0)),
+  other: when(await O.openedFromCopy(ctl(OTHER), caches, later)),
+};
+await pause(); net = 'up';
+await A.get(SCOPE, nav);
+out.cut.after = copyNames(SCOPE).length;
+
+// 14. keepPage
+const regs = [];
+O.keepPage({ serviceWorker: { register: u => { regs.push(u); return Promise.resolve(); } } });
+O.keepPage({});
+O.keepPage({ serviceWorker: { register: () => Promise.reject(new Error('refused')) } });
+await pause();
+out.keepPage = regs;
+
+// 15. nothing kept yet, and no internet: as if there were no worker
+store.clear(); net = 'down';
+const C = worker(SCOPE);
+await C.fire('install');
+out.none = { copies: copyNames(SCOPE).length, said: C.said.splice(0), page: await C.get(SCOPE, nav) };
+console.log(JSON.stringify(out));
+"""
+
+with tempfile.TemporaryDirectory() as d:
+    d = pathlib.Path(d)
+    (d / "sw.mjs").write_text(SW_HARNESS)
+    r = subprocess.run(["node", str(d / "sw.mjs"), str(WEB / "sw.js"), (WEB / "detect.js").as_uri(),
+                        (WEB / "offline.js").as_uri(), json.dumps(sorted(JS))],
+                       capture_output=True, text=True, timeout=120)
+assert r.returncode == 0, f"node failed:\n{r.stderr[:2000]}"
+W = json.loads(r.stdout)
+
+print("\n7. the offline copy:")
+
+
+def got_(answer, field):
+    """A field of sw.js's answer; None when it left the request alone or its answer failed."""
+    return (answer or {}).get(field)
+
+
+assert re.search(r"\n\s*keepRuntime\(\);", JS["detect.js"]), "the detector no longer keeps its runtime when it starts"
+assert re.search(r"\n\s*keepPage\(\);", JS["app.js"]) and "openedFromCopy()" in JS["app.js"], \
+    "the page no longer asks for its offline copy, or no longer says when it opened from one"
+SCOPE, RT = W["SCOPE"], W["RT"]
+want = [""] + sorted(n for n in JS if n != "sw.js")          # the page, and every file but sw.js
+I = W["install"]
+got = sorted(u[len(SCOPE):] for u, _ in I["reached"])
+assert got == want, f"installing kept {got}, not the page's files {want}"
+assert all(c == "no-cache" for _, c in I["reached"]), \
+    f"the page's files were taken from the browser's own cache, unchecked: {I['reached']}"
+assert I["skipped"] and I["claimed"], "a new sw.js should take over at once, this visit included"
+assert I["copies"] == 1, f"installing should make one copy, made {I['copies']}"
+kept = {k[len(SCOPE):]: v for k, v in (I["kept"] or {}).items() if "?" not in k}
+assert sorted(kept) == want and all(v == ("page v1" if k == "" else k + " v1") for k, v in kept.items()), kept
+app_h, page_h = I["appHeaders"] or {}, I["pageHeaders"] or {}
+for h in ("content-encoding", "content-length", "vary"):
+    assert h not in app_h, f"the copy keeps {h!r}, which described the transfer, not the file"
+assert app_h.get("content-type") == "text/javascript" and app_h.get("x-site") == "yes", \
+    f"the copy should keep the site's own headers: {app_h}"
+assert page_h.get("content-type") == "text/html; charset=utf-8", page_h
+print(f"   installing keeps the page and its {len(want) - 1} files (all the folder has but sw.js),\n"
+      "   each checked with the site, with the site's headers   OK")
+
+O_ = W["online"]
+assert got_(O_["page"], "body") == "page v2", f"the site answered, but the page was not its own: {O_['page']}"
+assert sorted(u[len(SCOPE):] for u in O_["reachedForPage"]) == want, \
+    f"opening the page should fetch each file once, and only those: {O_['reachedForPage']}"
+assert got_(O_["app"], "body") == "app.js v2" and got_(O_["engine"], "body") == "engine.js v2", \
+    f"the page's files should be the ones the site serves now: {O_['app']}, {O_['engine']}"
+assert O_["reachedForFiles"] == [], \
+    f"the page's files went to the network again, though just kept: {O_['reachedForFiles']}"
+assert O_["copies"] == 1, f"older copies were not let go: {O_['copies']}"
+assert got_(O_["video"], "body") == "page v2", f"the page with ?video= was not opened: {O_['video']}"
+assert got_(O_["indexHtml"], "body") == "page v2", f"the page opened as index.html was not answered: {O_['indexHtml']}"
+print("   the site answering: the page is what it serves now, its files from the copy just made\n"
+      "   (also opened as index.html, or with ?video=)   OK")
+
+F = W["offline"]
+assert got_(F["page"], "body") == "page v2" and got_(F["app"], "body") == "app.js v2", \
+    f"no internet: the kept copy should open, all of it: {F}"
+assert any("opening the kept copy" in m for m in F["said"]), f"opening the kept copy should be logged: {F['said']}"
+assert F["copies"] == 1, f"no internet should not change the copies: {F['copies']}"
+wait_ms = int(re.search(r"const WAIT_MS = (\d+);", JS["sw.js"]).group(1))
+assert 2000 <= wait_ms <= 8000, f"WAIT_MS {wait_ms}: long enough for a slow day, short enough not to keep an operator waiting"
+H = W["hang"]
+assert got_(H["page"], "body") == "page v2" and got_(H["app"], "body") == "app.js v2", f"a site that never answers: {H}"
+assert 0.8 * wait_ms / 100 <= H["ms"] < wait_ms / 100 + 1000, \
+    f"a site that never answers should be given up on after WAIT_MS ({wait_ms / 100:.0f} ms here), took {H['ms']} ms"
+print(f"   no internet, or no answer within {wait_ms / 1000:g} s: the kept copy, all of it   OK")
+
+G = W["gone"]
+gone_files = {k[len(SCOPE):]: v for k, v in (G["kept"] or {}).items() if "?" not in k}
+assert got_(G["page"], "body") == "page v4" and "follow.js" not in gone_files \
+    and all(v.endswith("v4") for v in gone_files.values()), f"a file the site no longer has: {G}"
+assert (G["follow"] or {}).get("status") == 404, \
+    f"a file left out of the copy should come from the site (404 there): {G['follow']}"
+E_ = W["error"]
+assert got_(E_["page"], "body") == "page v4" and got_(E_["app"], "body") == "app.js v4" and E_["copies"] == 1, \
+    f"the site answering with an error should leave the old copy whole, and open it: {E_}"
+assert any("engine.js: the site answered 500" in m for m in E_["said"]), f"the site's error should be logged: {E_['said']}"
+N_ = W["noPage"]
+assert got_(N_["page"], "body") == "page v4" and N_["copies"] == 1, f"the site lost the page: {N_}"
+R_ = W["redirect"]
+assert got_(R_["page"], "body") == "page v7" and got_(R_["page"], "redirected") is False, \
+    f"a page sent by a redirect was kept as one, which browsers refuse to open a page with: {R_}"
+print("   a file the site no longer has is left out; an error, or the page itself missing,\n"
+      "   opens the old copy; a redirect is kept as a plain answer   OK")
+
+for what, url, ans in W["left"]:
+    assert ans is None, f"{what} ({url}) should be left to the browser, but sw.js answered it: {ans}"
+print(f"   {len(W['left'])} kinds of request left to the browser: recordings, other pages and sites, the model,\n"
+      "   and any runtime address that is not an exact version   OK")
+
+T_ = W["rt"]
+assert got_(T_["first"], "body") == "runtime ort.webgpu.min.mjs", f"sw.js should pass the runtime on: {T_['first']}"
+assert not T_["keptByWorker"], "sw.js kept the runtime itself: only the page keeps it (detect.js), letting old versions go"
+keep = sorted([RT + "ort-wasm-simd-threaded.asyncify.wasm", RT + "ort.webgpu.min.mjs"])
+assert T_["keptByPage"] == keep, f"the page should keep this version's runtime files it loaded, and only them: {T_['keptByPage']}"
+assert T_["fetchedToKeep"] == keep and T_["fetchedAgain"] == [], \
+    f"the page should fetch each runtime file once to keep it, and not again: {T_['fetchedToKeep']}, then {T_['fetchedAgain']}"
+assert got_(T_["offline"], "body") == "runtime ort.webgpu.min.mjs", \
+    f"no internet: the runtime should come from the copy the page keeps: {T_['offline']}"
+assert got_(T_["offlineWasm"], "type") == "application/wasm", \
+    f"the runtime's .wasm must keep its type, or the browser will not start it: {T_['offlineWasm']}"
+assert "failed" in (T_["offlineNotKept"] or {}), \
+    f"a runtime file the page did not keep should go to the network (down here): {T_['offlineNotKept']}"
+print("   the runtime: answered from the copy the page keeps (this version's files, once each),\n"
+      "   never kept by sw.js itself   OK")
+
+TW = W["two"]
+assert TW["aBefore"] == 1 and TW["a"] == 1 and TW["b"] == 1, f"two trackers on one site let go of each other's copies: {TW}"
+assert got_(TW["bPage"], "body") == "page b1" and got_(TW["aPage"], "body") == "page v7", \
+    f"each tracker on the site should open its own copy: {TW}"
+CU = W["cut"]
+assert got_(CU["page"], "body") == "page v7" and CU["copies"] == 2, f"a copy cut short: {CU}"
+assert got_(CU["offline"], "body") == "page v7" and got_(CU["app"], "body") == "app.js v7", \
+    f"a copy cut short (page v8) was opened: {CU}"
+assert CU["after"] == 1, f"a copy cut short was not let go at the next whole one: {CU['after']} copies"
+print("   two trackers on one site keep their own copies; a copy cut short is never opened   OK")
+
+FR = W["from"]
+assert FR["noWorkers"] is None and FR["notControlled"] is None and FR["noCache"] is None, \
+    f"no worker, a page it does not control, or no cache: no note can be right: {FR}"
+assert FR["kept"] is not None and FR["tA0"] <= FR["kept"] <= FR["tA1"], \
+    f"the page should name the newest whole copy (made {FR['tA0']}..{FR['tA1']}), got {FR['kept']}"
+assert FR["thisVisit"] is None, "a copy this visit made means the site answered: no note"
+assert FR["other"] is not None and FR["tB0"] <= FR["other"] <= FR["tB1"], \
+    f"the other tracker on the site should name its own copy: {FR}"
+assert W["keepPage"] == ["./sw.js"], f"keepPage should ask for ./sw.js, once: {W['keepPage']}"
+NO = W["none"]
+assert NO["copies"] == 0 and any("no offline copy yet" in m for m in NO["said"]) and "failed" in (NO["page"] or {}), \
+    f"nothing kept and no internet should be as if there were no sw.js: {NO}"
+print("   the page notes when it opened from a kept copy, and when it was made; nothing kept and\n"
+      "   no internet is as if there were no sw.js   OK")
+
+print("\nALL CHECKS PASSED")

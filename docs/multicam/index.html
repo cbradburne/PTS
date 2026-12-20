@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Multicam tracker</title>
+<meta name="description" content="Finds the people in each PTS camera's window of the ATEM multiview and shows what each camera would do. Runs in the browser; watch only.">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎥</text></svg>">
+<style>
+/* The hub web app's colours (firmware/shared/web_app.h), so the two read as one rig. */
+:root {
+  color-scheme: dark;
+  --bg: #121212; --surf: #1e1e1e; --surf2: #2a2a2a; --border: #333;
+  --text: #e0e0e0; --text2: #b4b4b4; --dim: #808080;
+  --green: #388e3c; --green-lit: #66bb6a; --red: #b71c1c; --red-lit: #ef5350;
+  --amber: #ffa726; --yellow: #ffc107; --blue: #1565c0; --blue-lit: #2196f3;
+  --cam-bg: #1B3A1D; --cam-color: #A5D6A7;
+  --mono: ui-monospace, Menlo, Consolas, monospace;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }      /* over the display: grid/flex below */
+html, body { margin: 0; background: var(--bg); color: var(--text);
+  font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+button, .file-btn { font: inherit; color: var(--text); background: var(--surf2);
+  border: 1px solid var(--border); border-radius: 6px; padding: 6px 12px; cursor: pointer; }
+button:hover:not(:disabled), .file-btn:hover { border-color: #5a5a5a; }
+button:disabled { color: var(--dim); cursor: default; }
+button[aria-pressed="true"] { background: var(--blue); border-color: var(--blue-lit); color: #fff; }
+button.primary { background: var(--blue); border-color: var(--blue-lit); color: #fff; }
+button:focus-visible, input:focus-visible, select:focus-visible, canvas:focus-visible,
+.file-btn:focus-within { outline: 2px solid var(--blue-lit); outline-offset: 2px; }
+select { font: inherit; font-size: 13px; color: var(--text); background: var(--bg);
+  border: 1px solid var(--border); border-radius: 4px; padding: 5px 6px; }
+
+/* ---- top bar ---- */
+.bar { position: sticky; top: 0; z-index: 5; display: flex; align-items: center;
+  gap: 10px; flex-wrap: wrap; padding: 8px 12px; background: var(--surf);
+  border-bottom: 1px solid var(--border); }
+.title { font-weight: 650; font-size: 15px; }
+.title span { color: var(--dim); font-weight: 500; margin-right: 4px; }
+.watch { border: 1px solid var(--yellow); color: var(--yellow); border-radius: 999px;
+  padding: 2px 10px; font-size: 11px; font-weight: 700; letter-spacing: .08em;
+  text-transform: uppercase; white-space: nowrap; }
+.chips { display: flex; gap: 6px; flex-wrap: wrap; }
+.chip { font: 12px var(--mono); color: var(--text2); background: var(--surf2);
+  border: 1px solid var(--border); border-radius: 4px; padding: 2px 8px;
+  font-variant-numeric: tabular-nums; white-space: nowrap; }
+.spacer { flex: 1; }
+.alert { margin: 0; padding: 8px 12px; background: #3a1512; color: #ffcdd2;
+  border-bottom: 1px solid var(--red); }
+.notice { margin: 0; padding: 8px 12px; background: var(--surf2); color: var(--text2);
+  border-bottom: 1px solid var(--border); font-variant-numeric: tabular-nums; }
+
+/* ---- the picture's source ---- */
+.source { padding: 12px; background: var(--surf); border-bottom: 1px solid var(--border); }
+.source h2, .setup h2 { font-size: 11px; font-weight: 700; text-transform: uppercase;
+  letter-spacing: .1em; color: var(--text2); margin: 0 0 8px; }
+.src-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.src-row + .src-row { margin-top: 8px; }
+.src-row select { min-width: min(100%, 320px); }
+.file-btn { display: inline-flex; align-items: center; }
+.file-btn input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+
+/* ---- camera tiles ---- */
+.grid { display: grid; gap: 12px; padding: 12px;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 440px), 1fr)); }
+.empty { color: var(--text2); padding: 24px 12px; margin: 0; }
+.tile { background: var(--surf); border: 1px solid var(--border); border-radius: 8px;
+  overflow: hidden; display: flex; flex-direction: column; }
+.tile-head, .tile-foot { display: flex; align-items: center; gap: 8px; padding: 6px 8px; }
+.tile-head { border-bottom: 1px solid var(--border); min-height: 37px; }
+.tile-foot { border-top: 1px solid var(--border); }
+.cam { background: var(--cam-bg); color: var(--cam-color); font-weight: 700;
+  border-radius: 4px; padding: 1px 8px; font-size: 13px; letter-spacing: .04em; }
+.state { font-weight: 650; font-size: 13px; font-variant-numeric: tabular-nums; }
+.tile[data-state="idle"] .state { color: var(--dim); }
+.tile[data-state="following"] .state { color: var(--green-lit); }
+.tile[data-state="searching"] .state { color: var(--yellow); }
+.tile[data-state="lost"] .state { color: var(--red-lit); }
+.move { font-size: 13px; color: var(--text2); }
+.move.go { color: var(--amber); }
+.count, .where { margin-left: auto; font-size: 12px; color: var(--dim);
+  font-variant-numeric: tabular-nums; }
+.view { position: relative; background: #000; }
+.view canvas { display: block; width: 100%; aspect-ratio: 16 / 9; cursor: crosshair; }
+.note { position: absolute; inset: 0; display: grid; place-items: center;
+  color: var(--dim); font-size: 13px; pointer-events: none; }
+
+/* ---- layout panel ---- */
+.setup { display: grid; grid-template-columns: minmax(0, 2fr) minmax(260px, 1fr);
+  gap: 20px; padding: 12px; background: var(--surf); border-bottom: 1px solid var(--border); }
+@media (max-width: 820px) { .setup { grid-template-columns: 1fr; } }
+.setup section + section { margin-top: 18px; }
+#mv { display: block; width: 100%; aspect-ratio: 16 / 9; background: #000;
+  border: 1px solid var(--border); cursor: pointer; }
+.assign { display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
+  margin-top: 8px; min-height: 36px; }
+.assign strong { margin-right: 4px; font-weight: 600; }
+.quad-row { display: flex; align-items: center; gap: 12px; }
+.quad { display: grid; grid-template-columns: repeat(2, 76px); gap: 4px; }
+.quad button { height: 40px; padding: 0; font-size: 12px; }
+.views { color: var(--text2); font-variant-numeric: tabular-nums; }
+.fields { display: grid; grid-template-columns: auto 76px auto; gap: 6px 8px;
+  align-items: center; }
+.fields label { color: var(--text2); }
+.fields input { width: 76px; background: var(--bg); color: var(--text);
+  border: 1px solid var(--border); border-radius: 4px; padding: 4px 6px;
+  font: 13px var(--mono); text-align: right; }
+.fields .unit { color: var(--dim); font-size: 12px; }
+.hint { color: var(--dim); font-size: 12px; margin: 6px 0 0; max-width: 60ch; }
+.cam-map { display: grid; grid-template-columns: auto minmax(0, 220px); gap: 6px 10px;
+  align-items: center; }
+
+/* The picture's own element: playing, but out of sight (the tiles draw it). */
+#video { position: fixed; left: 0; top: 0; width: 2px; height: 2px; opacity: 0; pointer-events: none; }
+
+.toast { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%);
+  background: var(--surf2); border: 1px solid #555; border-radius: 6px;
+  padding: 8px 14px; opacity: 0; pointer-events: none; transition: opacity .15s; }
+.toast.show { opacity: 1; }
+@media (prefers-reduced-motion: reduce) { .toast { transition: none; } }
+</style>
+</head>
+<body>
+<header class="bar">
+  <div class="title"><span>PTS</span>Multicam tracker</div>
+  <div class="watch" title="This tracker finds people and shows what each camera would do. It sends nothing to the hub.">Watch only · no mount moves</div>
+  <div class="chips">
+    <span class="chip" id="c-source">no picture</span>
+    <span class="chip" id="c-detect">not detecting</span>
+    <span class="chip" id="c-device">detector loading</span>
+  </div>
+  <div class="spacer"></div>
+  <button id="source-btn" type="button" aria-pressed="false" aria-controls="source">Picture</button>
+  <button id="release-all" type="button">Release all</button>
+  <button id="layout-btn" type="button" aria-pressed="false" aria-controls="setup">Layout</button>
+</header>
+<p class="alert" id="alert" role="alert" hidden></p>
+<p class="notice" id="notice" role="status" hidden></p>
+
+<section class="source" id="source" hidden>
+  <h2>Multiview picture</h2>
+  <div class="src-row" id="allow-row">
+    <button id="cam-allow" type="button" class="primary">Allow the camera</button>
+    <span class="hint">The browser asks once whether this page may see your cameras.</span>
+  </div>
+  <div class="src-row" id="pick-row" hidden>
+    <select id="cam-list" aria-label="Camera"></select>
+    <button id="cam-use" type="button" class="primary">Use this camera</button>
+  </div>
+  <div class="src-row">
+    <label class="file-btn"><input type="file" id="file" accept="video/*">Play a recording…</label>
+    <span class="hint">A recording of the multiview, played round and round.</span>
+  </div>
+  <p class="hint">The ATEM's multiview comes in through a capture device the computer sees as a camera (SDI or HDMI to USB). Everything runs in this browser: nothing is installed, and the picture never leaves this computer.</p>
+</section>
+
+<div class="setup" id="setup" hidden>
+  <div>
+    <h2>Multiview</h2>
+    <canvas id="mv" tabindex="0" aria-label="The multiview. Click a window to choose which PTS camera it shows."></canvas>
+    <div class="assign" id="assign"></div>
+    <p class="hint">Dimmed windows are not tracked. The dashed line in each PTS camera's window is what the detector looks at: the border trimmed off, and the label strip if there is one.</p>
+  </div>
+  <div>
+    <section>
+      <h2>PTS cameras</h2>
+      <div class="cam-map" id="cam-map"></div>
+      <p class="hint">Which multiview window shows each PTS camera. Leave Preview and Program untracked: they repeat a camera that has its own window.</p>
+    </section>
+    <section>
+      <h2>Quadrants</h2>
+      <div class="quad-row">
+        <div class="quad" id="quad">
+          <button type="button" data-q="0">1 large</button>
+          <button type="button" data-q="1">1 large</button>
+          <button type="button" data-q="2">1 large</button>
+          <button type="button" data-q="3">1 large</button>
+        </div>
+        <span class="views" id="views"></span>
+      </div>
+      <p class="hint">Set these to match the ATEM's multiview layout. A large window is 960×540 at 1080p, a small one 480×270.</p>
+    </section>
+    <section>
+      <h2>Detection</h2>
+      <div class="fields">
+        <label for="f-inset">Border trim</label><input id="f-inset" type="number" min="0" max="40" step="1"><span class="unit">px at 1080</span>
+        <label for="f-label">Label strip</label><input id="f-label" type="number" min="0" max="40" step="1"><span class="unit">% of the window</span>
+        <label for="f-head">Head height</label><input id="f-head" type="number" min="10" max="90" step="1"><span class="unit">% from the top</span>
+        <label for="f-hold">Hold box</label><input id="f-hold" type="number" min="0" max="20" step="0.5"><span class="unit">% each side</span>
+        <label for="f-rate">Rounds</label><input id="f-rate" type="number" min="1" max="30" step="1"><span class="unit">a second, at most</span>
+      </div>
+    </section>
+    <section>
+      <h2>Detector</h2>
+      <select id="f-model" aria-label="Detector">
+        <option value="rtmo-s">RTMO-s: finds more</option>
+        <option value="rtmo-t">RTMO-t: faster</option>
+      </select>
+      <p class="hint">RTMO-t is for a computer that cannot keep up with RTMO-s.</p>
+    </section>
+  </div>
+</div>
+
+<p class="empty" id="empty" hidden>No PTS camera has a window yet. Open Layout and choose a window for each.</p>
+<main class="grid" id="grid"></main>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+<video id="video" muted playsinline aria-hidden="true"></video>
+
+<template id="tile-t">
+  <article class="tile" data-state="idle">
+    <div class="tile-head">
+      <span class="cam"></span>
+      <span class="state"></span>
+      <span class="move"></span>
+      <span class="count"></span>
+    </div>
+    <div class="view">
+      <canvas tabindex="0"></canvas>
+      <div class="note">Waiting for a picture…</div>
+    </div>
+    <div class="tile-foot">
+      <button type="button" data-act="follow">Follow centre</button>
+      <button type="button" data-act="release">Release</button>
+      <span class="where"></span>
+    </div>
+  </article>
+</template>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>
