@@ -4,10 +4,11 @@
 // person in a picture and places the same 17 points on each as the PC
 // tracker's YOLO pose model, so the head is found by the PC tracker's own rule
 // (headFromKeypoints). It runs on the graphics chip through WebGPU, via
-// Microsoft's ONNX Runtime Web (MIT). Both are fetched by the page, pinned to
-// exact versions, and the browser keeps both (fetchModel, keepRuntime; sw.js
-// answers the runtime from its copy), so later visits need no internet. The
-// picture never leaves this computer.
+// Microsoft's ONNX Runtime Web (MIT). Both are in vendor/ beside this page, at
+// exact versions, so nothing is fetched from anywhere but the page's own site;
+// the browser keeps both (fetchModel, keepRuntime; sw.js answers the runtime
+// from its copy), so later visits need not reach even that. The picture never
+// leaves this computer.
 //
 // Measured 2026-12-18 on the dev Mac (M4 Pro, Chrome's engine), five 472x262
 // windows of the demo multiview, against the PC tracker's YOLO as referee:
@@ -142,37 +143,51 @@ function overlap([ax, ay, aw, ah], [bx, by, bw, bh]) {
 }
 
 // ---- the browser part -----------------------------------------------------------
+// The runtime and the models are files in vendor/, in the page's own folder,
+// each folder named for its exact version (vendor/README.md: where each came
+// from, its hash, its licence). Browsers keep these files by address, so a new
+// version takes a new folder.
+export const HERE = new URL('./', import.meta.url).href;   // the page's folder
 export const ORT_VERSION = '1.31.1';
-export const ORT_BASE = `https://cdn.jsdelivr.net/npm/onnxruntime-web@${ORT_VERSION}/dist/`;
+export const ORT_DIR = `vendor/onnxruntime-web-${ORT_VERSION}/`;
+export const ORT_BASE = HERE + ORT_DIR;
 
-// Pinned to a commit of the model's page on Hugging Face, so it cannot change
-// under the page. fp16 where the graphics chip has half-precision maths.
+// fp16 where the graphics chip has half-precision maths, else full precision.
 export const MODELS = {
-  'rtmo-s': { name: 'RTMO-s', size: 640, repo: 'Xenova/RTMO-s',
-              rev: 'd8c526187f341d287753831c9c8b1ecc4855bba1', mb: { fp16: 19.9, fp32: 39.6 } },
-  'rtmo-t': { name: 'RTMO-t', size: 416, repo: 'Xenova/RTMO-t',
-              rev: 'f29d13ce5ee291fbe505e9d06a049992f05699dc', mb: { fp16: 13.7, fp32: 27.4 } },
+  'rtmo-s': { name: 'RTMO-s', size: 640, dir: 'vendor/rtmo-s-d8c5261/', mb: { fp16: 19.9, fp32: 39.6 } },
+  'rtmo-t': { name: 'RTMO-t', size: 416, dir: 'vendor/rtmo-t-f29d13c/', mb: { fp16: 13.7, fp32: 27.4 } },
 };
 export const DEFAULT_MODEL = 'rtmo-s';
 
-export function modelUrl(m, fp16) {
-  return `https://huggingface.co/${m.repo}/resolve/${m.rev}/onnx/${fp16 ? 'model_fp16' : 'model'}.onnx`;
+export function modelUrl(m, fp16, here = HERE) {
+  return here + m.dir + (fp16 ? 'model_fp16' : 'model') + '.onnx';
 }
 
-const CACHE = 'pts-multicam-models';
+export const MODEL_CACHE = 'pts-multicam-models';
 export const RUNTIME_CACHE = 'pts-multicam-runtime';     // sw.js answers from it
 
+// Let go of the kept copies this version of the page does not use: in its own
+// vendor/ folder, those `keep` turns down, and any from another site (the page
+// once fetched its detector from elsewhere). The browser keeps one cache for a
+// whole site, and another copy of the tracker on it has a vendor/ folder of
+// its own: its copies stay.
+async function letGo(cache, here, keep) {
+  const vendor = here + 'vendor/', site = new URL(here).origin;
+  for (const req of await cache.keys())
+    if (req.url.startsWith(vendor) ? !keep(req.url) : new URL(req.url).origin !== site) await cache.delete(req);
+}
+
 // The model's bytes: from the browser's own copy if it has one, else fetched
-// (with progress) and kept. Copies of other versions are thrown away.
-async function fetchModel(url, onProgress) {
+// (with progress) and kept, and the copies it replaces let go (letGo).
+export async function fetchModel(url, onProgress, here = HERE) {
   let cache = null;
   try {
-    cache = await caches.open(CACHE);
+    cache = await caches.open(MODEL_CACHE);
     const hit = await cache.match(url);
     if (hit) return new Uint8Array(await hit.arrayBuffer());
   } catch (e) { cache = null; }          // no Cache API: just fetch it
   const r = await fetch(url);
-  if (!r.ok) throw new Error(`the model's server answered ${r.status}`);
+  if (!r.ok) throw new Error(`the site answered ${r.status} for ${url.split('/').slice(-2).join('/')}`);
   const total = Number(r.headers.get('content-length')) || 0;
   const reader = r.body.getReader(), parts = [];
   let got = 0;
@@ -189,22 +204,23 @@ async function fetchModel(url, onProgress) {
   if (cache) {
     try {
       await cache.put(url, new Response(bytes, { headers: { 'Content-Type': 'application/octet-stream' } }));
-      const wanted = new Set(Object.values(MODELS).flatMap(m => [modelUrl(m, true), modelUrl(m, false)]));
-      for (const req of await cache.keys()) if (!wanted.has(req.url)) await cache.delete(req);
+      const wanted = new Set(Object.values(MODELS).flatMap(m => [modelUrl(m, true, here), modelUrl(m, false, here)]));
+      await letGo(cache, here, u => wanted.has(u));
     } catch (e) { /* the browser would not keep it: fetched again next time */ }
   }
   return bytes;
 }
 
-// Keep the runtime files this visit loaded, so the page starts without the
-// internet next time (sw.js answers them from this copy); let other versions'
-// go. `names` are the addresses the page has fetched. The files usually come
-// from the browser's own cache of this visit, so keeping them costs no download.
-export async function keepRuntime(names = performance.getEntriesByType('resource').map(e => e.name)) {
+// Keep the runtime files this visit loaded, so the page starts without its
+// site next time (sw.js answers them from this copy), and let go of other
+// versions' (letGo). `names` are the addresses the page has fetched. The files
+// usually come from the browser's own cache of this visit, so keeping them
+// costs no download.
+export async function keepRuntime(names = performance.getEntriesByType('resource').map(e => e.name), here = HERE) {
   try {
-    const cache = await caches.open(RUNTIME_CACHE);
-    for (const req of await cache.keys()) if (!req.url.startsWith(ORT_BASE)) await cache.delete(req);
-    const used = new Set(names.filter(u => u.startsWith(ORT_BASE) && /^[\w.-]+$/.test(u.slice(ORT_BASE.length))));
+    const cache = await caches.open(RUNTIME_CACHE), base = here + ORT_DIR;
+    await letGo(cache, here, u => u.startsWith(base));
+    const used = new Set(names.filter(u => u.startsWith(base) && /^[\w.-]+$/.test(u.slice(base.length))));
     for (const url of used) if (!(await cache.match(url))) await cache.add(url);
   } catch (e) { /* not kept: fetched again next time */ }
 }

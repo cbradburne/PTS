@@ -7,12 +7,14 @@ JavaScript is RUN IN NODE here, not transcribed.
 
 WHAT THIS TEST IS PROTECTING.
 
-  watch only              the page's code opens no connection but the
-                          detector's download: no WebSocket, no hub address,
-                          nothing sent anywhere; the only addresses in it are
-                          the model's and the runtime's, pinned
-  pinned                  the model is fetched by commit and the runtime by
-                          exact version, so neither can change under the page
+  watch only              the page's code fetches nothing but its own files:
+                          no WebSocket, no hub address, nothing sent anywhere,
+                          and no other site's address in it
+  the detector, bundled   the runtime and the models are in vendor/, each file
+                          exactly the one its row in vendor/README.md names
+                          (size, SHA-256, an exact version of its source); each
+                          folder has its licence and is the one the page uses;
+                          every file the runtime loads is there
   the head                the page finds the head by the PC tracker's own rule
                           (pc_app/cv/tracker.py head_from_keypoints), checked
                           against that Python function on the same keypoints,
@@ -34,8 +36,8 @@ WHAT THIS TEST IS PROTECTING.
                           every module it imports exists (nothing constructs
                           the page in a test otherwise)
   a copy of your own      the README lists every file a copy of the tracker
-                          needs, and nothing in the page names a particular
-                          site, so a copy depends on nobody else's
+                          needs, vendor/ too, and nothing in the page names a
+                          particular site, so a copy depends on nobody else's
   the offline copy        sw.js keeps every file of the page (checked against
                           the folder) and nothing else: whenever the site
                           answers, the page is what it serves now, kept whole;
@@ -44,11 +46,15 @@ WHAT THIS TEST IS PROTECTING.
                           a copy cut short is never opened; recordings, other
                           pages and other sites are left alone; the runtime
                           comes from the copy detect.js keeps; the page says
-                          when it opened from a copy.  sw.js RUNS IN NODE too.
+                          when it opened from a copy; the page keeps its
+                          runtime and model and lets go of its own old ones
+                          only, not another copy's on the same site.  sw.js
+                          RUNS IN NODE too.
 
 Skips the node half cleanly when node is absent — a missing tool, not a
 failure.  Run directly, or via tools/run_tests.sh with the rest.
 """
+import hashlib
 import importlib.util
 import json
 import pathlib
@@ -83,31 +89,106 @@ assert fetchers == ["detect.js", "sw.js"], f"fetch() outside the detector and th
 cachers = [n for n, s in JS.items() if re.search(r"\bcaches\b", s)]
 assert set(cachers) <= {"detect.js", "offline.js", "sw.js"}, \
     f"the browser's cache (which can fetch) used outside the detector and the offline copy: {cachers}"
-PINNED = ("https://huggingface.co/${m.repo}/resolve/${m.rev}/",
-          "https://cdn.jsdelivr.net/npm/onnxruntime-web@${ORT_VERSION}/")
-RUNTIME_ANY_VERSION = "https://cdn.jsdelivr.net/npm/onnxruntime-web@"   # sw.js: exact versions only (7)
-for name, src in JS.items():
-    for url in re.findall(r"https?://[^\s'\"`)]+", src):
-        assert url.startswith(PINNED) or (name == "sw.js" and url == RUNTIME_ANY_VERSION), \
-            f"{name} reaches {url}: only the pinned model and runtime may be fetched"
+# No other site's address, so whatever the page fetches is its own: the
+# detector is in vendor/, beside it (2).
+NAMES_ONLY = {"http://www.w3.org/2000/svg"}    # the favicon's SVG namespace: a name, never fetched
+for name, src in list(JS.items()) + [("index.html", HTML)]:
+    for url in re.findall(r"\b[a-z][\w+.-]*://[^\s'\"`)<>]+", src, re.I):
+        assert url in NAMES_ONLY, f"{name} names {url}: the page must fetch nothing from another site"
+    m = re.search(r"['\"`(]//[\w-]", src)
+    assert not m, f"{name} has an address with no https: in front ({m.group(0)}…), which reaches another site"
 regs = [(n, a) for n, s in JS.items() for a in re.findall(r"serviceWorker\.register\(([^)]*)\)", s)]
 assert regs == [("offline.js", "'./sw.js'")], f"the only service worker is the page's own sw.js: {regs}"
 scripts = re.findall(r"<script\b[^>]*>", HTML)
 assert scripts == ['<script type="module" src="app.js">'], \
     f"the page should run app.js and nothing else: {scripts}"
-print("   no connection but the pinned detector download and the page's own files;\n"
+print("   nothing fetched but the page's own files, and no other site named;\n"
       "   one script and one service worker, the page's own   OK")
 
-# ---- 2. pinned ------------------------------------------------------------------------
-print("\n2. pinned:")
-revs = re.findall(r"rev: '([^']*)'", JS["detect.js"])
-assert len(revs) == 2 and all(re.fullmatch(r"[0-9a-f]{40}", r) for r in revs), \
-    f"each model must be fetched by its 40-character commit, not a branch: {revs}"
-assert "resolve/main" not in JS["detect.js"]
-ver = re.search(r"ORT_VERSION = '([^']*)'", JS["detect.js"])
+# ---- 2. the detector, bundled ---------------------------------------------------------------
+print("\n2. the detector, bundled:")
+VENDOR = WEB / "vendor"
+DET = JS["detect.js"]
+ver = re.search(r"ORT_VERSION = '([^']*)'", DET)
 assert ver and re.fullmatch(r"\d+\.\d+\.\d+", ver.group(1)), \
     f"the runtime must be an exact version: {ver and ver.group(1)}"
-print(f"   both models by commit; the runtime at {ver.group(1)}   OK")
+ORT_VERSION = ver.group(1)
+ort_dir = re.search(r"ORT_DIR = `([^`]*)`", DET)
+assert ort_dir and ort_dir.group(1) == "vendor/onnxruntime-web-${ORT_VERSION}/", \
+    f"the runtime's folder must be named for its version: {ort_dir and ort_dir.group(1)}"
+ORT_FOLDER = f"onnxruntime-web-{ORT_VERSION}"
+MODEL_ROWS = re.findall(r"'([\w-]+)': \{ name: '([^']*)', size: \d+, dir: 'vendor/([^'/]+)/', "
+                        r"mb: \{ fp16: ([\d.]+), fp32: ([\d.]+) \} \}", DET)
+assert [k for k, *_ in MODEL_ROWS] == ["rtmo-s", "rtmo-t"], \
+    f"detect.js's MODELS no longer reads as this test expects: {MODEL_ROWS}"
+
+# vendor/README.md's table: a row for every file, a file for every row, each
+# exactly as published.
+VREADME = (VENDOR / "README.md").read_text()
+rows = re.findall(r"^\| `([^`]+)` \| (\d+) \| `([0-9a-f]{64})` \| (\S+) \|$", VREADME, re.M)
+table = {f: (int(n), h, src) for f, n, h, src in rows}
+assert len(table) == len(rows), "vendor/README.md has two rows for one file"
+on_disk = sorted(p.relative_to(VENDOR).as_posix() for p in VENDOR.rglob("*")
+                 if p.is_file() and p.name != "README.md" and not p.name.startswith("."))
+assert sorted(table) == on_disk, \
+    f"vendor/README.md's table and the folder differ: no row for {sorted(set(on_disk) - set(table))}, " \
+    f"no file for {sorted(set(table) - set(on_disk))}"
+for f, (n, h, _) in sorted(table.items()):
+    data = (VENDOR / f).read_bytes()
+    assert len(data) == n, f"vendor/{f} is {len(data)} bytes; its row says {n}"
+    assert hashlib.sha256(data).hexdigest() == h, f"vendor/{f} is not the file its row names: its SHA-256 differs"
+gattr = VENDOR / ".gitattributes"
+assert gattr.is_file() and re.search(r"^\* -text$", gattr.read_text(), re.M), \
+    "vendor/.gitattributes must stop git changing line endings, or a Windows copy no longer matches its hashes"
+
+# Each folder is one the page uses, named for the exact version its rows came from.
+folders = sorted({f.split("/")[0] for f in table})
+assert folders == sorted([ORT_FOLDER] + [d for _, _, d, _, _ in MODEL_ROWS]), \
+    f"vendor/ should hold the runtime and the models detect.js uses, nothing more: {folders}"
+LICENCE_OF = {ORT_FOLDER: ("MIT License", "Microsoft Corporation"),
+              "model": ("Apache License", "Version 2.0", "Open-MMLab")}
+for folder in folders:
+    lic = (VENDOR / folder / "LICENSE")
+    assert lic.is_file(), f"vendor/{folder} has no LICENSE"
+    for words in LICENCE_OF[ORT_FOLDER if folder == ORT_FOLDER else "model"]:
+        assert words in lic.read_text(), f"vendor/{folder}/LICENSE does not say {words!r}"
+for f, (_, _, src) in sorted(table.items()):
+    folder, name = f.split("/", 1)
+    if folder == ORT_FOLDER:
+        assert src in (f"https://cdn.jsdelivr.net/npm/onnxruntime-web@{ORT_VERSION}/dist/{name}",
+                       f"https://raw.githubusercontent.com/microsoft/onnxruntime/v{ORT_VERSION}/{name}"), \
+            f"vendor/{f} should come from onnxruntime-web {ORT_VERSION} itself, not {src}"
+    elif name == "LICENSE":
+        assert re.fullmatch(r"https://raw\.githubusercontent\.com/open-mmlab/mmpose/v\d+\.\d+\.\d+/LICENSE", src), \
+            f"vendor/{f} should be MMPose's own licence, from a release: {src}"
+    else:
+        m = re.fullmatch(r"https://huggingface\.co/Xenova/([\w-]+)/resolve/([0-9a-f]{40})/onnx/([\w.-]+)", src)
+        assert m and folder == f"{m.group(1).lower()}-{m.group(2)[:7]}" and m.group(3) == name, \
+            f"vendor/{f} should come from the revision its folder is named for, not {src}"
+
+# Every file the page loads is there: the runtime, and the files it names
+# (followed from the one detect.js imports); both precisions of each model.
+ORT = VENDOR / ORT_FOLDER
+entry = re.search(r"import\(ORT_BASE \+ '([\w.-]+)'\)", DET)
+assert entry, "detect.js no longer imports the runtime from ORT_BASE"
+need, runtime = [entry.group(1)], set()
+while need:
+    f = need.pop()
+    if f in runtime:
+        continue
+    runtime.add(f)
+    assert (ORT / f).is_file(), f"the runtime loads {f}, which is not in vendor/{ORT_FOLDER}"
+    if f.endswith(".mjs"):
+        need += re.findall(r"\bort[-.][\w.-]*?\.(?:mjs|wasm|js)\b", (ORT / f).read_text())
+assert any(f.endswith(".wasm") for f in runtime), f"the runtime names no .wasm: {sorted(runtime)}"
+for key, name, d, fp16_mb, fp32_mb in MODEL_ROWS:
+    for file, mb in (("model_fp16.onnx", fp16_mb), ("model.onnx", fp32_mb)):
+        size = (VENDOR / d / file).stat().st_size
+        assert f"{size / 1e6:.1f}" == mb, \
+            f"{name}: detect.js says {file} is {mb} MB, it is {size / 1e6:.1f} (the page shows this while loading)"
+print(f"   vendor/ has the runtime {ORT_VERSION} (all {len(runtime)} files it loads) and "
+      f"{' and '.join(n for _, n, *_ in MODEL_ROWS)} at both\n"
+      "   precisions, each byte for byte as its source published it, each with its licence   OK")
 
 # ---- 3. the page's wiring ---------------------------------------------------------------
 print("\n3. the page's wiring:")
@@ -128,20 +209,22 @@ for q in range(4):
     assert f'data-q="{q}"' in HTML, f"no button for quadrant {q}"
 print(f"   {len(used)} elements, the tile's parts and every import are there   OK")
 
-# A copy of your own: the README's list of files is the folder's, and the page
-# names no particular site, so a copy needs nobody else's.
+# A copy of your own: the README's list of files (the first paragraph of the
+# section) is the folder's, and the page names no particular site, so a copy
+# needs nobody else's.
 README = (WEB / "README.md").read_text()
-own = re.search(r"^## Putting it on your own site\n(.*?)(?=^## |\Z)", README, re.S | re.M)
+own = re.search(r"^## Putting it on your own site\n+(.*?)(?=\n\n|\Z)", README, re.S | re.M)
 assert own, "the README has no '## Putting it on your own site' section"
 listed = set(re.findall(r"`([\w.-]+\.(?:html|js))`", own.group(1)))
 page_files = {"index.html"} | set(JS)
 assert listed == page_files, \
     f"the README's files for a copy differ from the folder's: missing {sorted(page_files - listed)}, " \
     f"not there {sorted(listed - page_files)}"
+assert "`vendor/`" in own.group(1), "the README's list for a copy leaves out vendor/, the detector"
 for name, src in list(JS.items()) + [("index.html", HTML)]:
     m = re.search(r"github|cbradburne", src, re.I)
     assert not m, f"{name} names {m.group(0)!r}: a copy of the page must not depend on one site"
-print(f"   the README lists the {len(page_files)} files a copy needs; the page names no site   OK")
+print(f"   the README lists the {len(page_files)} files a copy needs, and vendor/; the page names no site   OK")
 
 if not shutil.which("node"):
     print("\nnode not installed — skipping the checks that run the page's JavaScript.")
@@ -419,8 +502,8 @@ print("   only the PTS cameras' windows are looked at; picks, Follow centre, Rel
       "   layout change is thrown away; each frame let go once the next is shown   OK")
 
 # ---- 7. the offline copy ------------------------------------------------------------------
-# sw.js runs in node, in a context of its own, against a fake site, CDN, network
-# and browser cache. Its waits run 100 times faster.
+# sw.js runs in node, in a context of its own, against a fake site, network and
+# browser cache. Its waits run 100 times faster.
 SW_HARNESS = r"""
 import vm from 'node:vm';
 import fs from 'node:fs';
@@ -431,9 +514,9 @@ const NAMES = JSON.parse(namesJson);                  // the folder's .js files
 const ORIGIN = 'https://example.test';
 const SCOPE = ORIGIN + '/rig/multicam/';              // the tracker
 const OTHER = ORIGIN + '/demo/multicam/';             // another copy of it, on the same site (sorting first)
-const RT = D.ORT_BASE;
+const RT = SCOPE + D.ORT_DIR;                         // the tracker's runtime, in its vendor/
 
-// ---- the site, the CDN, and a network that can fail ----
+// ---- the site, and a network that can fail ----
 const site = new Map();
 function publish(scope, v, { drop = [], status = {}, redirected = [] } = {}) {
   for (const [n, body] of [['', 'page ' + v], ['index.html', 'page ' + v], ...NAMES.map(n => [n, n + ' ' + v])]) {
@@ -454,7 +537,7 @@ async function network(input, init = {}) {
     const t = setTimeout(() => no(new TypeError('still waiting')), 1500);
     if (init.signal) init.signal.addEventListener('abort', () => { clearTimeout(t); no(new DOMException('aborted', 'AbortError')); });
   });
-  const f = site.get(url.startsWith(RT) ? url.split('?')[0] : url);   // the CDN ignores a query
+  const f = site.get(url.split('?')[0]);              // a site of files ignores a query
   if (!f) return new Response('Not Found', { status: 404 });
   const r = new Response(f.body, { status: f.status, headers: {
     'Content-Type': f.type, 'Content-Encoding': 'gzip', 'Content-Length': '17', Vary: 'Accept-Encoding', 'X-Site': 'yes' } });
@@ -501,7 +584,7 @@ const caches = {
     }
   },
 };
-globalThis.caches = caches;                           // for detect.js's keepRuntime
+globalThis.caches = caches;                           // for detect.js's keepRuntime and fetchModel
 globalThis.fetch = network;
 
 // ---- a service worker running sw.js ----
@@ -544,7 +627,10 @@ const copyNames = scope => [...store.keys()].filter(n => n.includes(scope)).sort
 const files = n => Object.fromEntries([...store.get(n).m].map(([k, e]) => [k, e.body.toString()]));
 const newest = scope => { const n = copyNames(scope).at(-1); return n ? files(n) : null; };
 const nav = { mode: 'navigate' };
+const seed = (cache, url) => cache.m.set(url, { body: Buffer.from('old'), status: 200, headers: [], redirected: false });
 const out = { RT, SCOPE };
+out.paths = { here: D.HERE, detect: detectUrl, ortBase: D.ORT_BASE, ortDir: D.ORT_DIR,
+              models: Object.values(D.MODELS).map(m => [m.dir, D.modelUrl(m, true), D.modelUrl(m, false)]) };
 
 // 1. installed: the page is kept before it is opened again
 publish(SCOPE, 'v1');
@@ -614,12 +700,14 @@ const LEFT = [
   ['a file with a query', SCOPE + 'app.js?v=2', {}],
   ['a page elsewhere on the site', ORIGIN + '/rig/index.html', nav],
   ['a file elsewhere on the site', ORIGIN + '/rig/app.js', {}],
-  ['the detector model', 'https://huggingface.co/Xenova/RTMO-s/resolve/abc/onnx/model_fp16.onnx', {}],
-  ['the runtime, no version', 'https://cdn.jsdelivr.net/npm/onnxruntime-web/dist/ort.webgpu.min.mjs', {}],
-  ['the runtime, latest', 'https://cdn.jsdelivr.net/npm/onnxruntime-web@latest/dist/ort.webgpu.min.mjs', {}],
+  ['the detector model', SCOPE + D.MODELS['rtmo-s'].dir + 'model_fp16.onnx', {}],
+  ['the runtime, no version', SCOPE + 'vendor/onnxruntime-web/ort.webgpu.min.mjs', {}],
+  ['the runtime, latest', SCOPE + 'vendor/onnxruntime-web-latest/ort.webgpu.min.mjs', {}],
   ['the runtime, with a query', RT + 'ort.webgpu.min.mjs?import', {}],
   ['the runtime, a sub-folder', RT + 'esm/ort.min.mjs', {}],
-  ['a host named like the CDN', 'https://cdn.jsdelivr.net.example.test/npm/onnxruntime-web@1.31.1/dist/ort.webgpu.min.mjs', {}],
+  ["another tracker's runtime", OTHER + D.ORT_DIR + 'ort.webgpu.min.mjs', {}],
+  ['a site named like this one', 'https://example.test.other.test/rig/multicam/' + D.ORT_DIR + 'ort.webgpu.min.mjs', {}],
+  ['the runtime where the page once got it', 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort.webgpu.min.mjs', {}],
 ];
 out.left = [];
 for (const [what, url, o] of LEFT) out.left.push([what, url, await A.get(url, o)]);
@@ -628,20 +716,48 @@ for (const [what, url, o] of LEFT) out.left.push([what, url, await A.get(url, o)
 await pause(); net = 'up'; reached.splice(0);
 out.rt = { first: await A.get(RT + 'ort.webgpu.min.mjs') };
 out.rt.keptByWorker = !!(await caches.match(RT + 'ort.webgpu.min.mjs'));
-const OLD = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.30.0/dist/ort.webgpu.min.mjs';
-(await caches.open(D.RUNTIME_CACHE)).m.set(OLD, { body: Buffer.from('old'), status: 200, headers: [], redirected: false });
+const rtCache = await caches.open(D.RUNTIME_CACHE);
+const RT_GOES = ['https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort.webgpu.min.mjs',  // where the page once got it
+                 SCOPE + 'vendor/onnxruntime-web-1.30.0/ort.webgpu.min.mjs'];                    // this tracker's, an older one
+const RT_STAYS = [OTHER + D.ORT_DIR + 'ort.webgpu.min.mjs',                    // another tracker's on the site
+                  SCOPE + 'inner/' + D.ORT_DIR + 'ort.webgpu.min.mjs'];         // one in a folder inside this one
+for (const u of [...RT_GOES, ...RT_STAYS]) seed(rtCache, u);
 reached.splice(0);
 await D.keepRuntime([RT + 'ort.webgpu.min.mjs', RT + 'ort-wasm-simd-threaded.asyncify.wasm',
                      RT + 'ort-wasm-simd-threaded.asyncify.wasm', RT + 'ort.webgpu.min.mjs?import',
-                     'https://huggingface.co/Xenova/RTMO-s/resolve/abc/onnx/model_fp16.onnx', SCOPE + 'app.js']);
-out.rt.keptByPage = (await (await caches.open(D.RUNTIME_CACHE)).keys()).map(r => r.url).sort();
+                     SCOPE + D.MODELS['rtmo-s'].dir + 'model_fp16.onnx', SCOPE + 'app.js',
+                     'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/ort-wasm-simd-threaded.asyncify.mjs'], SCOPE);
+out.rt.keptByPage = (await rtCache.keys()).map(r => r.url).sort();
+out.rt.stays = RT_STAYS;
 out.rt.fetchedToKeep = reached.splice(0).map(r => r[0]).sort();
-await D.keepRuntime([RT + 'ort.webgpu.min.mjs']);
+await D.keepRuntime([RT + 'ort.webgpu.min.mjs'], SCOPE);
 out.rt.fetchedAgain = reached.splice(0).map(r => r[0]);
 net = 'down';
 out.rt.offline = await A.get(RT + 'ort.webgpu.min.mjs');
 out.rt.offlineWasm = await A.get(RT + 'ort-wasm-simd-threaded.asyncify.wasm');
 out.rt.offlineNotKept = await A.get(RT + 'ort-wasm-simd-threaded.asyncify.mjs');
+
+// 10b. the model: kept by the page (fetchModel), never by sw.js; this tracker's
+// older ones, and copies from where the page once got it, let go; others stay
+net = 'up';
+const MS = D.modelUrl(D.MODELS['rtmo-s'], true, SCOPE);
+site.set(MS, { body: 'model s', status: 200, type: 'application/octet-stream' });
+const mCache = await caches.open(D.MODEL_CACHE);
+const M_GOES = ['https://huggingface.co/Xenova/RTMO-s/resolve/d8c526187f341d287753831c9c8b1ecc4855bba1/onnx/model_fp16.onnx',
+                SCOPE + 'vendor/rtmo-s-0000000/model_fp16.onnx'];
+const M_STAYS = [D.modelUrl(D.MODELS['rtmo-t'], false, SCOPE),      // this tracker's other model
+                 D.modelUrl(D.MODELS['rtmo-s'], true, OTHER)];      // another tracker's
+for (const u of [...M_GOES, ...M_STAYS]) seed(mCache, u);
+reached.splice(0);
+const progress = [];
+out.model = { ms: MS, stays: M_STAYS,
+              bytes: Buffer.from(await D.fetchModel(MS, (got, total) => progress.push([got, total]), SCOPE)).toString() };
+out.model.progress = progress;
+out.model.reached = reached.splice(0).map(r => r[0]);
+out.model.kept = (await mCache.keys()).map(r => r.url).sort();
+net = 'down';
+out.model.offline = await D.fetchModel(MS, null, SCOPE).then(b => Buffer.from(b).toString(), e => 'failed: ' + e.message);
+out.model.reachedOffline = reached.splice(0).map(r => r[0]);
 
 // 11. another copy of the tracker on the same site keeps its own copy
 await pause(); net = 'up'; publish(OTHER, 'b1');
@@ -786,13 +902,15 @@ print("   a file the site no longer has is left out; an error, or the page itsel
 for what, url, ans in W["left"]:
     assert ans is None, f"{what} ({url}) should be left to the browser, but sw.js answered it: {ans}"
 print(f"   {len(W['left'])} kinds of request left to the browser: recordings, other pages and sites, the model,\n"
-      "   and any runtime address that is not an exact version   OK")
+      "   another tracker's runtime, and any runtime address that is not an exact version   OK")
 
 T_ = W["rt"]
 assert got_(T_["first"], "body") == "runtime ort.webgpu.min.mjs", f"sw.js should pass the runtime on: {T_['first']}"
 assert not T_["keptByWorker"], "sw.js kept the runtime itself: only the page keeps it (detect.js), letting old versions go"
 keep = sorted([RT + "ort-wasm-simd-threaded.asyncify.wasm", RT + "ort.webgpu.min.mjs"])
-assert T_["keptByPage"] == keep, f"the page should keep this version's runtime files it loaded, and only them: {T_['keptByPage']}"
+assert T_["keptByPage"] == sorted(keep + T_["stays"]), \
+    f"the page should keep this version's runtime files it loaded, and let go of only its own older ones and those " \
+    f"from where it once got them, not another tracker's on the site: {T_['keptByPage']}"
 assert T_["fetchedToKeep"] == keep and T_["fetchedAgain"] == [], \
     f"the page should fetch each runtime file once to keep it, and not again: {T_['fetchedToKeep']}, then {T_['fetchedAgain']}"
 assert got_(T_["offline"], "body") == "runtime ort.webgpu.min.mjs", \
@@ -803,6 +921,24 @@ assert "failed" in (T_["offlineNotKept"] or {}), \
     f"a runtime file the page did not keep should go to the network (down here): {T_['offlineNotKept']}"
 print("   the runtime: answered from the copy the page keeps (this version's files, once each),\n"
       "   never kept by sw.js itself   OK")
+
+MO = W["model"]
+assert MO["bytes"] == "model s" and MO["reached"] == [MO["ms"]], \
+    f"the model should be fetched from the site, once: {MO['bytes']!r}, {MO['reached']}"
+assert MO["progress"] and MO["progress"][-1][0] == len("model s"), f"loading the model should report progress: {MO['progress']}"
+assert MO["kept"] == sorted([MO["ms"]] + MO["stays"]), \
+    f"the page should keep the model, and let go of only its own older ones and those from where it once got " \
+    f"them, not its other model or another tracker's: {MO['kept']}"
+assert MO["offline"] == "model s" and MO["reachedOffline"] == [], \
+    f"the kept model should load without the site: {MO['offline']!r}, {MO['reachedOffline']}"
+PA = W["paths"]
+assert PA["here"] == PA["detect"].rsplit("/", 1)[0] + "/", f"the page's folder should be detect.js's: {PA}"
+assert PA["ortBase"] == PA["here"] + PA["ortDir"], f"the runtime should load from the page's own vendor/: {PA['ortBase']}"
+for d, half, full in PA["models"]:
+    assert (half, full) == (PA["here"] + d + "model_fp16.onnx", PA["here"] + d + "model.onnx"), \
+        f"a model should load from the page's own vendor/: {half}, {full}"
+print("   the model: kept by the page, which lets go of only its own older copies and those from\n"
+      "   where it once got them; the runtime and models load from the page's own folder   OK")
 
 TW = W["two"]
 assert TW["aBefore"] == 1 and TW["a"] == 1 and TW["b"] == 1, f"two trackers on one site let go of each other's copies: {TW}"

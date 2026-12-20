@@ -1,6 +1,6 @@
 // The offline copy, from the page's side. sw.js keeps this page's files, and
-// detect.js the detector's, so the tracker opens without the internet, and
-// without the site that serves it. Nothing here goes to the network.
+// detect.js the detector's, so the tracker opens even when the site that
+// serves it cannot be reached. Nothing here goes to the network.
 
 // sw.js names each copy PAGE + its folder's address + ' ' + when it was made,
 // and puts the folder's address + WHOLE in it once all of it is in.

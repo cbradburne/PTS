@@ -2,8 +2,8 @@
 // in every PTS camera's window, and update who each camera would follow.
 //
 // WATCH ONLY. Nothing here, or anywhere on this page, sends anything to the hub
-// or to a mount: tools/test_multicam_web.py fails if the page's code can open
-// any connection but the detector's download.
+// or to a mount: tools/test_multicam_web.py fails if the page's code can fetch
+// anything but its own files.
 //
 // One detection ROUND takes one frame. The round rate is capped
 // (Config.detect_hz) so the graphics chip is not held at full load for

@@ -1,6 +1,6 @@
 // The offline copy. This service worker keeps the tracker's own files, and
 // answers the detector runtime from the copy detect.js keeps, so the page
-// opens without the internet, and without the site that serves it.
+// opens even when the site that serves it cannot be reached.
 //
 // THE PAGE. Whenever the site answers, the page is what the site serves now:
 // each visit first fetches all of FILES (revalidated, so a few hundred bytes
@@ -10,10 +10,10 @@
 // part one version and part another. A file the site no longer has (404) is
 // left out of the copy; any other failure keeps the old copy.
 //
-// THE RUNTIME (ONNX Runtime Web from cdn.jsdelivr.net, at an exact version, so
-// it never changes): from the copy detect.js keeps (keepRuntime), else the
-// network. This file never stores it. The detector model never passes through
-// here: detect.js keeps that itself.
+// THE RUNTIME (ONNX Runtime Web, in vendor/ in a folder named for its exact
+// version, so a file there never changes): from the copy detect.js keeps
+// (keepRuntime), else the site. This file never stores it. The detector model
+// is not answered here: detect.js keeps that itself.
 //
 // Nothing else is touched: not a recording, another page or another site.
 // Watch only, like the page (tools/test_multicam_web.py).
@@ -24,11 +24,11 @@ const SCOPE = self.registration.scope;                // this folder's address, 
 const PAGE = 'pts-multicam-page ' + SCOPE + ' ';      // + when the copy was made (offline.js reads it)
 const WHOLE = SCOPE + '?whole';                       // put in a copy last, once all of it is in
 const RUNTIME = 'pts-multicam-runtime';               // detect.js fills it
-const RUNTIME_AT = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@';
+const RUNTIME_AT = SCOPE + 'vendor/onnxruntime-web-'; // + its version, '/', a file
 const WAIT_MS = 4000;                                 // for the site, when there is a copy to open instead
 
 const isRuntime = url => url.startsWith(RUNTIME_AT) &&
-  /^\d+\.\d+\.\d+\/dist\/[\w.-]+$/.test(url.slice(RUNTIME_AT.length));
+  /^\d+\.\d+\.\d+\/[\w.-]+$/.test(url.slice(RUNTIME_AT.length));
 
 self.addEventListener('install', e => {
   self.skipWaiting();

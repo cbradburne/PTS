@@ -3,18 +3,20 @@
 A web page that watches the ATEM's multiview and finds people in every PTS
 camera's window: who each camera would follow, and whether it would pan or
 tilt. **It moves nothing.** The page has no way to reach the hub, and the tests
-fail if its code ever fetches anything but its own files and the detector.
+fail if its code ever fetches anything but its own files.
 
 Everything runs in the browser. Nothing is installed, and the picture never
 leaves the computer.
 
 ## Putting it on your own site
 
-The tracker is these files and nothing else: `index.html`, `app.js`,
-`detect.js`, `engine.js`, `follow.js`, `layout.js`, `offline.js` and `sw.js`.
-There is no server code and no build step, and nothing in the files names a
-particular site, so a copy depends on nobody else's. Put them on a web server
-and the tracker is at that address.
+The tracker is this folder and nothing else: the page (`index.html`,
+`app.js`, `detect.js`, `engine.js`, `follow.js`, `layout.js`, `offline.js`
+and `sw.js`) and `vendor/`, the person detector and the runtime it runs on
+(130 MB, with their licences; `vendor/README.md` says where each file came
+from). There is no server code and no build step. Nothing in the page names a
+particular site or fetches from one, so a copy needs no site but its own. Put
+the folder on a web server and the tracker is at that address.
 
 The one rule: the page has to reach the browser over **https**, or from the
 computer it runs on (`localhost`). Browsers only let a page use a camera, the
@@ -30,13 +32,15 @@ repository):
 3. A minute or two later the tracker is at
    `https://<your-user-name>.github.io/<repository>/multicam/`.
 
-**GitHub Pages, the tracker alone:** make a new repository, upload the files
-above to its top level (Add file → Upload files), then in Settings → Pages
-choose branch `main` and folder `/ (root)`. The tracker is at
-`https://<your-user-name>.github.io/<repository>/`.
+**GitHub Pages, the tracker alone:** make a new repository and put the
+folder's contents at its top level with git or GitHub Desktop (GitHub's
+website only uploads files up to 25 MB, and three in `vendor/` are bigger).
+Then in Settings → Pages choose branch `main` and folder `/ (root)`. The
+tracker is at `https://<your-user-name>.github.io/<repository>/`.
 
-**Any other web server with https:** copy the files into a folder on it. Any
-current server sends `.js` files as JavaScript, which is all the page asks.
+**Any other web server with https:** copy the folder onto it. The server has
+to send `.js` and `.mjs` files as JavaScript and `.wasm` as
+`application/wasm`, as current servers do.
 
 **The tracking computer itself**, where Python is there to use: in the folder
 that holds the files, run
@@ -47,16 +51,12 @@ python3 -m http.server 8770 --bind 127.0.0.1
 
 and open http://localhost:8770/ in the browser on that computer.
 
-**After the first visit it needs neither the internet nor its site.** The
-browser keeps a copy of the page (`sw.js`), and the page keeps the detector.
-Whenever the site answers, the page is the site's current one; when it does
-not, the kept copy opens, and a note at the top says so and when the copy was
-made.
-
-The first visit on each computer fetches two things from elsewhere, each
-pinned to an exact version so neither can change under the page: the detector
-runtime (ONNX Runtime Web, about 6 MB) from cdn.jsdelivr.net, and the detector
-(RTMO-s, 20 MB) from huggingface.co.
+**Everything comes from its own site**, the detector included; nothing is
+fetched from anywhere else. **After the first visit it does not even need
+that.** The browser keeps a copy of the page (`sw.js`), and the page keeps the
+detector. Whenever the site answers, the page is the site's current one; when
+it does not, the kept copy opens, and a note at the top says so and when the
+copy was made.
 
 ## What it needs
 
@@ -71,7 +71,8 @@ runtime (ONNX Runtime Web, about 6 MB) from cdn.jsdelivr.net, and the detector
   or Edge, or Safari on macOS 26 or later. The chip at the top shows which:
   "graphics chip · RTMO-s", or "processor" (much slower), with a note saying
   why.
-- **The internet on the first visit**, for the detector (above).
+- **Its site on the first visit**, for the page and the detector: about
+  50 MB, or 70 MB where the graphics chip has no half-precision maths.
 - **Its own screen.** Browsers slow a page down while its window is minimised,
   hidden or covered, and the tracker slows with it.
 
@@ -114,8 +115,8 @@ following five cameras this way can work:
 The PC tracker's detector (Ultralytics YOLO) is AGPL-licensed, which a public
 page cannot carry alongside this project's licence. The page uses **RTMO**
 (OpenMMLab, Apache-2.0), which finds the same 17 keypoints, run by **ONNX
-Runtime Web** (Microsoft, MIT). Both are pinned: the model by its commit, the
-runtime by its version.
+Runtime Web** (Microsoft, MIT). Both are in `vendor/` at exact versions,
+with their licences.
 
 Two windows of the same size go into each picture the detector sees, so the
 rig's five small windows take three runs a round. Measured on an M4 Pro in
@@ -148,7 +149,9 @@ recording on the same server plays that instead of a camera.
 The offline copy checks every file with the server on each load, so an edit
 shows at the next reload; stop the server and reload to see the kept copy. A
 new file also goes into `FILES` in `sw.js`, or the copy will not have it, and
-into the list at the top of this page; the tests check both.
+into the list at the top of this page; the tests check both. A new version of
+the runtime or a model goes into a new folder in `vendor/`: its README says
+how.
 
 The tests run the page's own JavaScript in node:
 

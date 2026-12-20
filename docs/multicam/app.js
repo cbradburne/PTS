@@ -1,8 +1,9 @@
 // The multicam tracker's page: the picture, the detector, the tiles and the
 // Layout panel. Everything runs here, in the browser: the picture comes from a
 // capture device (or a recording) and never leaves this computer, and the only
-// things fetched are the page's own files and the detector. The browser keeps
-// a copy of both (offline.js), so the page also opens without the internet.
+// things fetched are the page's own files, the detector among them (vendor/),
+// all from its own site. The browser keeps a copy of everything (offline.js),
+// so the page also opens when that site cannot be reached.
 //
 // WATCH ONLY: nothing on this page talks to the hub (tools/test_multicam_web.py).
 
@@ -225,7 +226,7 @@ async function loadDetector() {
   } catch (e) {
     console.error(e);
     detError = 'The person detector did not load (' + ((e && e.message) || e) + '). ' +
-               'The first time, it comes from huggingface.co and cdn.jsdelivr.net: is this computer online?';
+               'It comes from the vendor folder beside this page: on a copy of the tracker, check that folder was copied too.';
   }
   loading = '';
   renderStatus();
