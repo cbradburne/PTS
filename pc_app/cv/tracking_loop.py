@@ -61,6 +61,7 @@ import cv2
 import numpy as np
 
 from .capture import CaptureSource
+from .cv_claim import CvClaim
 from .tracker import Tracker, TrackResult, PersonDetector, TrackerKind, Person
 from comms.mount_manager import MountManager
 from config.mount_config import AxisGroupPresets
@@ -362,6 +363,10 @@ class TrackingLoop(QObject):
         self._mm       = mount_manager
         self._capture  = capture
         self._mount_id = 1
+        # Tells the hub which camera CV Track has, so the multicam tracker
+        # cannot take it meanwhile (cv_claim.py).  Kept in step on every tick,
+        # and at once where tracking starts or stops.
+        self._claim    = CvClaim(mount_manager.send_mc_pc_track)
         # Perf settings (see AppConfig.cv_tracker / cv_detect_size, and
         # tools/cv_benchmark.py for measuring a given machine).
         try:
@@ -565,6 +570,9 @@ class TrackingLoop(QObject):
             # A new pick is centred straight away, box or no box.
             self._moving        = [True, True]
             self._sent_zero     = False
+            # The hub hears that CV Track has the camera before its first jog,
+            # so the multicam tracker is told "taken by CV Track", not "jogged".
+            self._claim.update(True, self._mount_id)
             if not was_tracking:
                 self.tracking_active.emit(True)
         else:
@@ -588,11 +596,13 @@ class TrackingLoop(QObject):
         self._track_gen    += 1
         pt_preset = self._mm.state(self._mount_id).active_pt_preset
         self._mm.send_jog(self._mount_id, 0, 0, 0, 0, pt_preset=pt_preset)
+        self._claim.update(False, self._mount_id)     # after its stop: the camera is free
         self.tracking_active.emit(False)
 
     def shutdown(self) -> None:
         """Stop timer and background threads.  Call before discarding."""
         self._tracking = False
+        self._claim.update(False, self._mount_id)     # no more ticks to say it
         self._timer.stop()
         self._detect_exec.shutdown(wait=False, cancel_futures=True)
         self._track_exec.shutdown(wait=False, cancel_futures=True)
@@ -603,6 +613,10 @@ class TrackingLoop(QObject):
 
     def _tick(self) -> None:
         t0 = time.perf_counter()
+        # Before anything that can return early (no frame): the claim is
+        # renewed while CV Track is on, and let go once it has given up, or
+        # moved to another camera, before that camera's first jog.
+        self._claim.update(self._tracking, self._mount_id)
         self._tick_body()
         st = self._stats
         st.ticks += 1

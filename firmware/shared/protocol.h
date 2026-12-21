@@ -868,6 +868,14 @@ typedef enum : uint8_t {
     // mount_id's camera go: someone else moved it, or a jog came for a camera
     // it does not hold.
     CMD_MC_RELEASED       = 0xB3,
+    // PC app → hub, 2B: {camera, 1 | 0}, to the hub sentinel (0xFE), which a
+    // hub too old to know this drops rather than pass to a mount.  The PC
+    // app's CV Track has the camera (1, said again every MC_PC_TRACK_EVERY_MS
+    // while it does) or has finished with it (0).  While it has it the tracker
+    // cannot: the hub lets it go at once, and refuses a pick on it, saying why.
+    // A claim not renewed for MC_PC_TRACK_LEASE_MS is forgotten, so a PC app
+    // that stops without a word cannot keep the camera from the tracker.
+    CMD_MC_PC_TRACK       = 0xB4,
 
 
                                    //   0        = direct, on the hub's own ESP-NOW radio
@@ -880,6 +888,12 @@ typedef enum : uint8_t {
                                    // is next to it, and drop to -85 for no visible reason when
                                    // that satellite dies and it falls back to the hub.
 } CmdType;
+
+// CMD_MC_PC_TRACK's timing (above).  Renewed five times in a lease, so a lost
+// renewal or two never lets the tracker in under CV Track.  No UL suffix:
+// tools/check_protocol.py reads them, and pc_app/comms/protocol.py must agree.
+#define MC_PC_TRACK_EVERY_MS   1000
+#define MC_PC_TRACK_LEASE_MS   5000
 
 // CMD_HEALTH node_type values (payload byte [0])
 #define HEALTH_NODE_HUB      0

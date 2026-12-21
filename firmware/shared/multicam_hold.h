@@ -28,6 +28,14 @@
  * A speed change, a stored position, a setting or a camera control leaves the
  * camera where it is, and with the tracker.
  *
+ * The PC app's CV Track says when it has a camera (CMD_MC_PC_TRACK), and says
+ * it again every second while it does.  The tracker loses that camera at once,
+ * and a pick on it is refused, told why, until CV Track lets it go or the PC
+ * app falls silent for MC_PC_TRACK_LEASE_MS.  Before that existed, CV Track
+ * took a camera only when it moved it, and it moves nothing while the head is
+ * in its hold box, so for a while both trackers could think the camera theirs
+ * (the user's choice, 2026-12-21).
+ *
  * A hub that has just started holds nothing. A moving jog for a camera nobody
  * has moved since is taken back at once: the tracker had it, and nothing can
  * have moved it while the hub was down, because every command goes through the
@@ -39,6 +47,7 @@
 #include <stdint.h>
 #include "protocol.h"
 #include "pos_run.h"      // jog_moves()
+#include "clock_age.h"    // CV Track's claim: an age, safe across millis() wrapping
 
 // Why the hub let a camera go: CMD_MC_RELEASED payload[0].
 #define MC_WHY_JOG        1   // jogged
@@ -49,6 +58,7 @@
 #define MC_WHY_ESTOP      6   // E-STOP
 #define MC_WHY_HOME       7   // homing, or finding limits
 #define MC_WHY_LET_GO     8   // the tracker let it go itself
+#define MC_WHY_CV         9   // the PC app's CV Track has it (CMD_MC_PC_TRACK)
 
 // Where the command came from: payload[1].
 #define MC_SRC_HUB        0   // the hub itself (none of the below)
@@ -70,7 +80,15 @@ struct McHold {
     uint8_t  src[NUM_MOUNTS];
     bool     told[NUM_MOUNTS];    // told_ms means something
     uint32_t told_ms[NUM_MOUNTS];
+    bool     cv[NUM_MOUNTS];      // the PC app's CV Track has claimed it...
+    uint32_t cv_ms[NUM_MOUNTS];   // ...and said so last at this time
 };
+
+// Does the PC app's CV Track have mount i + 1's camera?  Only while its claim
+// is fresh: one not renewed for MC_PC_TRACK_LEASE_MS counts for nothing.
+static inline bool mc_cv_has(const McHold *h, int i, uint32_t now) {
+    return h->cv[i] && clock_age_ms(now, h->cv_ms[i]) < MC_PC_TRACK_LEASE_MS;
+}
 
 // Does this command take a camera back? The MC_WHY_ it does it for, or 0.
 static inline uint8_t mc_move_why(uint8_t cmd, const uint8_t *p, uint16_t n) {
@@ -103,6 +121,10 @@ enum : uint8_t {
     MC_SEND,          // send jog[] to the mount as a CMD_JOG
     MC_RETAKEN,       // the same, and the jog took the camera back after a hub restart
     MC_TELL,          // not held: send CMD_MC_RELEASED with why[] and src[]
+    MC_REFUSED,       // a take refused, CV Track has it: the same, and log it
+    MC_CV_ON,         // CV Track claimed a camera the tracker did not have
+    MC_CV_TOOK,       // ...one the tracker had: let go, send CMD_MC_RELEASED
+    MC_CV_OFF,        // CV Track finished with it
 };
 
 static inline int16_t mc_clamp(int16_t v) {
@@ -122,6 +144,13 @@ static inline uint8_t mc_from_tracker(McHold *h, uint8_t mount_id, uint8_t cmd,
     const int i = mount_id - 1;
     if (cmd == CMD_MC_TAKE) {
         if (h->held[i]) return MC_NOTHING;
+        if (mc_cv_has(h, i, now)) {                // CV Track has it: say so, at once
+            h->why[i]     = MC_WHY_CV;
+            h->src[i]     = MC_SRC_PC;
+            h->told[i]    = true;
+            h->told_ms[i] = now;
+            return MC_REFUSED;
+        }
         h->held[i] = true;
         return MC_TAKEN;
     }
@@ -180,6 +209,47 @@ static inline uint8_t mc_from_operator(McHold *h, uint8_t mount_id, uint8_t cmd,
     return released;
 }
 
+// CMD_MC_PC_TRACK: {camera, 1 | 0}, and only from the PC app (src MC_SRC_PC):
+// from anywhere else it would speak for CV Track, so it is dropped.  *cam: the
+// camera, 0 if none.  A claim renewed says nothing new; one that is new, or
+// renews a lapsed one, is CV_ON (or CV_TOOK: the tracker's camera, let go).
+static inline uint8_t mc_from_pc_track(McHold *h, uint8_t src, const uint8_t *p,
+                                       uint16_t n, uint32_t now, uint8_t *cam) {
+    *cam = 0;
+    if (src != MC_SRC_PC || n < 2 || p[0] < 1 || p[0] > NUM_MOUNTS) return MC_NOTHING;
+    *cam = p[0];
+    const int i = p[0] - 1;
+    if (!p[1]) {
+        if (!h->cv[i]) return MC_NOTHING;
+        h->cv[i] = false;
+        return MC_CV_OFF;
+    }
+    const bool fresh = !mc_cv_has(h, i, now);
+    h->cv[i]    = true;
+    h->cv_ms[i] = now;
+    h->why[i]   = MC_WHY_CV;          // what a refused pick is told, and never 0 again:
+    h->src[i]   = MC_SRC_PC;          // no jog takes it back after a hub restart
+    if (h->held[i]) {
+        h->held[i]    = false;
+        h->told[i]    = true;         // the release says it: a jog on its way need not
+        h->told_ms[i] = now;
+        return MC_CV_TOOK;
+    }
+    return fresh ? MC_CV_ON : MC_NOTHING;
+}
+
+// The cameras whose CV Track claim has lapsed: the PC app stopped renewing it
+// for MC_PC_TRACK_LEASE_MS.  Bit i for mount i + 1, each once: forgotten here.
+static inline uint8_t mc_cv_expire(McHold *h, uint32_t now) {
+    uint8_t gone = 0;
+    for (int i = 0; i < NUM_MOUNTS; i++)
+        if (h->cv[i] && !mc_cv_has(h, i, now)) {
+            h->cv[i] = false;
+            gone |= (uint8_t)(1u << i);
+        }
+    return gone;
+}
+
 // For the hub's log. The hub's page says the same words (multicam_link.h).
 static inline const char *mc_why_text(uint8_t why) {
     switch (why) {
@@ -191,6 +261,7 @@ static inline const char *mc_why_text(uint8_t why) {
         case MC_WHY_ESTOP:   return "E-STOP";
         case MC_WHY_HOME:    return "homed";
         case MC_WHY_LET_GO:  return "let go by the tracker";
+        case MC_WHY_CV:      return "taken by CV Track";
         default:             return "moved";
     }
 }

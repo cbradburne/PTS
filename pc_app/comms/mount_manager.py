@@ -54,6 +54,8 @@ from .protocol import (
     decode_mount_table, decode_mount_route, decode_sat_names, decode_sat_ips,
     # camera and position names (the hub's)
     pkt_names_get, pkts_name_set, decode_names, decode_names_rev,
+    # CV Track's claim on a camera, against the multicam tracker
+    pkt_mc_pc_track,
     MOUNT_EVENT_PAYLOAD_LEN, MOUNT_EVENT_ISOLATED, MOUNT_EVENT_TX_WEDGE,
     MOUNT_EVENT_TX_WEDGE_REBOOT,
     MOUNT_EVENT_NOMEM_REBOOT, MOUNT_EVENT_NOMEM_CURED,
@@ -769,6 +771,12 @@ class MountManager(QObject):
 
     def send_find_home(self, mount_id: int, axis: Axis, stall_threshold: int = 80) -> None:
         self._send(pkt_find_home(mount_id, axis, stall_threshold))
+
+    # ---- CV Track's claim on a camera (CMD_MC_PC_TRACK; cv/cv_claim.py) ----
+    def send_mc_pc_track(self, cam: int, on: bool) -> None:
+        """Tell the hub that CV Track has camera `cam` (on), or is done with it,
+        so the multicam tracker cannot take it meanwhile."""
+        self._send(pkt_mc_pc_track(cam, on))
 
     # ---- Camera and position names (the hub keeps them; see name_sync.py) ----
     def request_names(self, cams) -> None:

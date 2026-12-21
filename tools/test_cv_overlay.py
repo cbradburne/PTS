@@ -144,6 +144,9 @@ class FakeMM:
     def state(self, m):
         return St()
 
+    def send_mc_pc_track(self, cam, on):     # CV Track's claim on the camera (cv_claim.py)
+        pass
+
     def send_jog(self, *a, **k):
         pass
 

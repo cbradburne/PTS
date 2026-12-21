@@ -75,6 +75,9 @@ _TX_QUIET_CMDS = frozenset({
     # Hub-control, fire-and-forget — the hub does not ACK these, so they must NOT
     # be ACK-tracked or they would themselves look like wedged commands.
     int(Cmd.HUB_REINIT_ESPNOW), int(Cmd.HUB_RESTART),
+    # CV Track's claim on a camera: hub-scoped, never ACKed, and sent every
+    # second while it tracks.  The tracking loop logs when it starts and ends.
+    int(Cmd.MC_PC_TRACK),
 })
 # Hub-scoped and answered with the names themselves (CMD_NAMES, and the
 # NAMES_REV beacon moving) rather than an ACK.  Logged — the TX line is the

@@ -196,6 +196,7 @@ class Cmd(IntEnum):
     MC_LET_GO          = 0xB1   # client→hub: the tracker has finished with it
     MC_JOG             = 0xB2   # client→hub, 4B: pan, tilt int16 BE; a CMD_JOG 0x03 if held
     MC_RELEASED        = 0xB3   # hub→clients, 2B: why, from where — the hub let it go
+    MC_PC_TRACK        = 0xB4   # PC→hub (0xFE), 2B: camera, 1|0 — CV Track has it / is done
 
 
 # CMD_HEALTH node_type values (payload byte [0])
@@ -2327,6 +2328,20 @@ def fit_name(name: str) -> bytes:
             cut -= 1
         raw = raw[:cut].rstrip(b" ")
     return raw
+
+
+# The PC app's CV Track claiming a camera from the multicam tracker
+# (CMD_MC_PC_TRACK: firmware/shared/protocol.h, multicam_hold.h).
+MC_PC_TRACK_EVERY_MS      = 1000   # said again this often while CV Track has it
+MC_PC_TRACK_LEASE_MS      = 5000   # the hub forgets a claim not renewed for this long
+
+
+def pkt_mc_pc_track(cam: int, on: bool) -> bytes:
+    """CV Track has camera `cam` (on), or has finished with it.  Sent to the
+    hub sentinel with the camera inside: a hub too old to know the command
+    drops it, where one addressed to the camera would reach the mount and be
+    refused, once a second, for as long as CV Track ran."""
+    return build_packet(HUB_SENTINEL, Cmd.MC_PC_TRACK, bytes([cam & 0xFF, 1 if on else 0]))
 
 
 def pkt_names_get(cams) -> bytes:

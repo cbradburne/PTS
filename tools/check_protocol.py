@@ -180,6 +180,9 @@ SCALAR_MAP = {
     # Names, held by the hub: the limits size a wire record at both ends, and
     # the sentinel addresses every name packet.
     "HUB_SENTINEL":                  ("HUB_SENTINEL", True),
+    # CV Track's claim on a camera: the PC renews it, the hub forgets it.
+    "MC_PC_TRACK_EVERY_MS":          ("MC_PC_TRACK_EVERY_MS", True),
+    "MC_PC_TRACK_LEASE_MS":          ("MC_PC_TRACK_LEASE_MS", True),
     "NAMES_MAX_CAMS":                ("NAMES_MAX_CAMS", True),
     "NAMES_SLOTS":                   ("NAMES_SLOTS", True),
     "NAME_MAX_BYTES":                ("NAME_MAX_BYTES", True),

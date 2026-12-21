@@ -112,7 +112,7 @@ ol li:first-child{border-top:0;}
       <thead><tr><th>Camera</th><th>Hub last heard it</th><th>Speed preset</th><th>Tracker</th></tr></thead>
       <tbody id="mounts"></tbody>
     </table>
-    <p class="hint">Only pan and tilt, and only while the tracker's Move mounts is on. A mount stops by itself half a second after its last move. Moving a camera any other way (a jog, a position, a look-at subject, a slide, a run, E-STOP), from anywhere, takes it back from the tracker.</p>
+    <p class="hint">Only pan and tilt, and only while the tracker's Move mounts is on. A mount stops by itself half a second after its last move. Moving a camera any other way (a jog, a position, a look-at subject, a slide, a run, E-STOP), from anywhere, takes it back from the tracker, and so does CV Track on the PC app, for as long as it runs.</p>
   </section>
 
   <button id="stop-all" class="stop" type="button">Stop all</button>
@@ -168,7 +168,7 @@ function mcJogPayload(pan, tilt) {
 // own words (shared/multicam_hold.h, mc_why_text and mc_src_text).
 const MC_WHY = { 1: 'jogged', 2: 'sent to a position', 3: 'given a look-at subject',
                  4: 'slid along its rail', 5: 'a run started or stopped', 6: 'E-STOP',
-                 7: 'homed', 8: 'let go by the tracker' };
+                 7: 'homed', 8: 'let go by the tracker', 9: 'taken by CV Track' };
 const MC_SRC = { 1: 'the web app', 2: 'the PC app', 3: 'a hub display', 4: 'OSC' };
 function releaseText(why, src) {
   return (MC_WHY[why] || 'moved') + (MC_SRC[src] ? ' from ' + MC_SRC[src] : '');

@@ -2500,8 +2500,26 @@ static void multicam_note_cmd(uint8_t mount_id, uint8_t cmd, const uint8_t *payl
 // The tracker's own commands, CMD_MC_*: true if it was one.  Its jog goes
 // straight to the mount, past forward_to_mounts()'s display intercept, which
 // would put every one of up to five cameras' 20 jogs a second on the display's
-// UART for presets that have not changed.
-static bool handle_multicam_cmd(const ParsedPacket &pkt) {
+// UART for presets that have not changed.  CMD_MC_PC_TRACK is the PC app's
+// CV Track claiming a camera; src, where a command came from (MC_SRC_), keeps
+// anyone else from claiming one for it.
+static bool handle_multicam_cmd(const ParsedPacket &pkt, uint8_t src) {
+    if (pkt.cmd == CMD_MC_PC_TRACK) {
+        uint8_t cam = 0;
+        const uint8_t act = mc_from_pc_track(&_mc, src, pkt.payload, pkt.payload_len, millis(), &cam);
+        if (act == MC_CV_TOOK) {
+            Serial.printf("[MULTICAM] PTS %u released: %s from %s\n", cam,
+                          mc_why_text(MC_WHY_CV), mc_src_text(MC_SRC_PC));
+            mc_tell(cam);
+        } else if (act == MC_CV_ON) {
+            Serial.printf("[MULTICAM] PTS %u: CV Track on the PC app has it; the tracker cannot"
+                          " take it until CV Track stops\n", cam);
+        } else if (act == MC_CV_OFF) {
+            Serial.printf("[MULTICAM] PTS %u: CV Track on the PC app let it go; the tracker may"
+                          " take it\n", cam);
+        }
+        return true;
+    }
     const bool    cam = pkt.mount_id >= 1 && pkt.mount_id <= NUM_MOUNTS;
     const uint8_t pt  = cam ? _mount_pt_preset[pkt.mount_id - 1] : 0;
     const uint8_t sl  = cam ? _mount_sl_preset[pkt.mount_id - 1] : 0;
@@ -2514,6 +2532,10 @@ static bool handle_multicam_cmd(const ParsedPacket &pkt) {
     } else if (act == MC_LET_GO) {
         Serial.printf("[MULTICAM] PTS %u: let go by the tracker\n", pkt.mount_id);
     } else if (act == MC_TELL) {
+        mc_tell(pkt.mount_id);
+    } else if (act == MC_REFUSED) {
+        Serial.printf("[MULTICAM] PTS %u: not taken by the tracker: CV Track on the PC app has it\n",
+                      pkt.mount_id);
         mc_tell(pkt.mount_id);
     } else if (act == MC_SEND || act == MC_RETAKEN) {
         if (act == MC_RETAKEN)
@@ -2531,7 +2553,7 @@ static void forward_to_mounts(const ParsedPacket &pkt, uint8_t src) {
     if (cmd_is_client_activity(pkt.cmd)) _last_client_cmd_ms = millis();
     if (handle_pairing_cmd(pkt)) return;   // hub-scoped pairing — handled here, not sent to mounts
     if (handle_names_cmd(pkt)) return;     // hub-scoped names — likewise
-    if (handle_multicam_cmd(pkt)) return;  // the multicam tracker's own — likewise
+    if (handle_multicam_cmd(pkt, src)) return;  // the multicam tracker's own — likewise
     multicam_note_cmd(pkt.mount_id, pkt.cmd, pkt.payload, pkt.payload_len, src);
     names_note_mount_cmd(pkt.mount_id, pkt.cmd, pkt.payload, pkt.payload_len);
 #if DEMO_MODE
@@ -5336,6 +5358,15 @@ void loop() {
 
     // ---- Names: owed cameras, one at a time; saving; the rev beacon ----
     names_tick(now);
+
+    // ---- CV Track's claim on a camera, lapsed: the PC app stopped saying ----
+    {
+        const uint8_t gone = mc_cv_expire(&_mc, now);
+        for (int i = 0; i < NUM_MOUNTS; i++)
+            if (gone & (1u << i))
+                Serial.printf("[MULTICAM] PTS %d: no word from CV Track on the PC app for %d s:"
+                              " the tracker may take it\n", i + 1, MC_PC_TRACK_LEASE_MS / 1000);
+    }
 
     // ---- A phone has just connected: every camera's link state, now ----
     // Rather than when each mount next reports its health, up to 10 s away —

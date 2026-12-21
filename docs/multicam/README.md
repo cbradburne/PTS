@@ -142,6 +142,18 @@ again. A speed change, a stored position, a camera setting: none of these
 takes it back. The mount moves at the speed preset it is on, as the hub knows
 it, so a speed changed anywhere applies to the tracker's moves at once.
 
+**CV Track on the PC app.** The PC app's CV Track tells the hub when it starts
+on a camera, and keeps telling it every second while it runs. The tracker loses
+that camera at once, its tile says **Released**, "taken by CV Track from the PC
+app", and a pick on it is refused with the same words until CV Track stops (its
+Stop Tracking, the PC joystick, a look-at subject, its window closing, or it
+giving up on a lost person). Then pick the person again. If the PC app stops
+telling the hub without saying it has finished (it crashed, or lost the hub),
+the hub gives up on CV Track after 5 seconds and lets picks through again. This
+needs the PC app and the hub both updated: an older PC app says nothing, and an
+older hub ignores what it says, so the camera goes to whichever tracker moved
+it last.
+
 What stops it: **Release**, **Release all**, **Move mounts** off, **Esc**,
 **Stop all** on the hub's page; someone else moving the camera; the person
 lost for 0.35 s; the tracker's window hidden (covered, minimised), until it is

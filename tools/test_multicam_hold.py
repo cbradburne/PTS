@@ -29,6 +29,13 @@ WHAT THIS TEST IS PROTECTING.
                             not taken back by a jog
   a hub restart             a moving jog for a camera nobody has moved since the
                             hub started takes it back; one moved since does not
+  CV Track's claim          the PC app's CV Track says it has a camera
+                            (CMD_MC_PC_TRACK): the tracker's hold is let go at
+                            once and said; a pick on it is refused and said, at
+                            once, every time; renewed, nothing new; let go, or
+                            not renewed for MC_PC_TRACK_LEASE_MS (across millis()
+                            wrapping), and a pick takes it again; a claim from
+                            anything but the PC app, or for no camera, is nothing
   the hub's words           the hub's log and its page (multicam_link.h) say the
                             same thing for each reason and source
   where it is wired         every command into the hub passes the hold: the
@@ -37,7 +44,10 @@ WHAT THIS TEST IS PROTECTING.
                             reaches a mount; the tracker's own commands are
                             handled before anything is forwarded; its jog goes
                             straight to the mount at the mount's presets, past
-                            the display intercept
+                            the display intercept; CV Track's claim is taken
+                            with where it came from, logged, said to the tracker
+                            when it lets a hold go, and its lapse is looked for
+                            on every pass of the hub's loop
 
 Skips the compiled part cleanly when no C++ compiler is present.  Run directly,
 or via tools/run_tests.sh with the rest.
@@ -77,7 +87,7 @@ COMMANDS = {m.group(1): int(m.group(2), 16)
             for m in re.finditer(r"^\s*(CMD_[A-Z0-9_]+)\s*=\s*0x([0-9A-Fa-f]+)", PROTO, re.M)}
 ACTS = re.search(r"enum : uint8_t \{(.*?)\};", HOLD, re.S).group(1)
 ACT = {name: i for i, name in enumerate(re.findall(r"^\s*(MC_[A-Z_]+)", ACTS, re.M))}
-assert ACT["MC_NOT_OURS"] == 0 and len(ACT) == 7, ACT
+assert ACT["MC_NOT_OURS"] == 0 and len(ACT) == 11, ACT
 
 # ---- 1. every command decided ----------------------------------------------------------------
 print("1. every command decided:")
@@ -106,14 +116,19 @@ KEEPS = {      # leaves the camera where it is, and with the tracker
     "a camera setting": ["CMD_CAM_CONTROL"],
     "the tracker's own": ["CMD_MC_TAKE", "CMD_MC_LET_GO", "CMD_MC_JOG", "CMD_MC_RELEASED"],
 }
+# Takes the camera, but by its own rule (mc_from_pc_track, section 4), handled
+# before the hold ever sees it: never a move to mc_move_why.
+CLAIMS = ["CMD_MC_PC_TRACK"]
 kept = [c for cs in KEEPS.values() for c in cs]
 assert len(kept) == len(set(kept)) and not set(kept) & set(TAKES), "a command is listed twice"
-listed = set(TAKES) | set(kept) | {"CMD_JOG"}
+assert not set(CLAIMS) & (set(kept) | set(TAKES)), "a command is listed twice"
+listed = set(TAKES) | set(kept) | {"CMD_JOG"} | set(CLAIMS)
 undecided = sorted(set(COMMANDS) - listed)
 assert not undecided, (f"decide whether these take a camera back from the multicam tracker, in\n"
                        f"    shared/multicam_hold.h mc_move_why() and here: {undecided}")
 assert not listed - set(COMMANDS), f"listed here but not in protocol.h: {sorted(listed - set(COMMANDS))}"
-assert set(WHY) == {"MC_WHY_" + w for w in set(TAKES.values())} | {"MC_WHY_JOG", "MC_WHY_LET_GO"}, sorted(WHY)
+assert set(WHY) == {"MC_WHY_" + w for w in set(TAKES.values())} | {"MC_WHY_JOG", "MC_WHY_LET_GO", "MC_WHY_CV"}, \
+    sorted(WHY)
 print(f"   each of protocol.h's {len(COMMANDS)} commands is a move or is not, by name   OK")
 
 cxx = shutil.which("c++") or shutil.which("g++") or shutil.which("clang++")
@@ -163,6 +178,18 @@ int main() {
         } else if (op == "S") {
             for (int i = 0; i < NUM_MOUNTS; i++) printf("%d:%u:%u ", H.held[i] ? 1 : 0, H.why[i], H.src[i]);
             printf("\n");
+        } else if (op == "C") {
+            unsigned src; unsigned long now; in >> src >> ph >> now;
+            int n = bytes_of(ph, p); uint8_t cam = 99;
+            uint8_t a = mc_from_pc_track(&H, (uint8_t)src, p, (uint16_t)n, (uint32_t)now, &cam);
+            printf("%u %u\n", a, cam);
+        } else if (op == "X") {
+            unsigned long now; in >> now;
+            printf("%u\n", mc_cv_expire(&H, (uint32_t)now));
+        } else if (op == "CV") {
+            unsigned long now; in >> now;
+            for (int i = 0; i < NUM_MOUNTS; i++) printf("%d ", mc_cv_has(&H, i, (uint32_t)now) ? 1 : 0);
+            printf("\n");
         } else if (op == "RESET") {
             memset(&H, 0, sizeof H); printf("ok\n");
         } else if (op == "PKT") {
@@ -171,7 +198,7 @@ int main() {
             uint16_t len = build_packet(b, (uint8_t)m, (uint16_t)seq, (CmdType)strtoul(c.c_str(), nullptr, 16), p, (uint8_t)n);
             hex(b, len); printf("\n");
         } else if (op == "TXT") {
-            for (unsigned w = 0; w <= 9; w++) printf("%s|", mc_why_text((uint8_t)w));
+            for (unsigned w = 0; w <= 10; w++) printf("%s|", mc_why_text((uint8_t)w));
             printf("\n");
             for (unsigned s = 0; s <= 5; s++) printf("%s|", mc_src_text((uint8_t)s));
             printf("\n");
@@ -317,8 +344,107 @@ print("   taken, its jogs go; a speed, a stored position, a camera control keep 
       "   millis() wrap; stops never said; let go, a jog does not take it back; after a\n"
       "   hub restart a jog takes back a camera nobody has moved, not one moved since   OK")
 
-# ---- 4. the hub's words ---------------------------------------------------------------------------
-print("\n4. the hub's words:")
+# ---- 4. CV Track's claim ------------------------------------------------------------------------
+print("\n4. CV Track's claim (CMD_MC_PC_TRACK):")
+CVW, JOGW, H0 = WHY["MC_WHY_CV"], WHY["MC_WHY_JOG"], SRC["MC_SRC_HUB"]
+
+
+def on(cam, src=P, byte=1):
+    return f"C {src} {cam:02x}{byte:02x}"
+
+
+def said(act, cam):
+    return f"{A[act]} {cam}"
+
+
+claim = [
+    ("RESET", None, "a hub just started"),
+    ("T 1 b0 - 0 0 100", A["taken"], "PTS 1 taken by the tracker"),
+    (f"T 1 b2 {MOVE} 3 2 105", A["send"], "and moving"),
+    (f"{on(1)} 110", said("cv_took", 1), "CV Track starts on it: the tracker's hold let go, to be said"),
+    ("S", f"0:{CVW}:{P}", "let go: taken by CV Track, from the PC app"),
+    ("CV 110", "1 0 0 0 0", "CV Track has PTS 1"),
+    (f"T 1 b2 {MOVE} 3 2 150", A["nothing"], "a jog already on its way: dropped, the release said it"),
+    (f"T 1 b2 {MOVE} 3 2 609", A["nothing"], "... and 499 ms on"),
+    (f"T 1 b2 {MOVE} 3 2 610", A["tell"], "500 ms on: said again"),
+    ("T 1 b0 - 0 0 700", A["refused"], "picked while CV Track has it: refused, and said at once"),
+    ("S", f"0:{CVW}:{P}", "not taken"),
+    (f"T 1 b2 {MOVE} 3 2 750", A["nothing"], "its jog: dropped, the refusal said it"),
+    ("T 1 b0 - 0 0 760", A["refused"], "picked again 60 ms on: refused and said again, every pick answered"),
+    (f"{on(1)} 1110", said("nothing", 1), "renewed: nothing new to say"),
+    (f"O 1 01 {jog_hex(200, 0, 0, 0, 2, 2, 0x03)} {P} 1150", "0", "CV Track's own jog: nothing held to let go"),
+    ("S", f"0:{JOGW}:{P}", "noted as a jog from the PC app"),
+    ("T 1 b0 - 0 0 1160", A["refused"], "a pick: still refused..."),
+    ("S", f"0:{CVW}:{P}", "... and said as CV Track's"),
+    ("X 6109", "0", "4999 ms after the last renewal: still CV Track's"),
+    ("CV 6109", "1 0 0 0 0", "still CV Track's"),
+    ("X 6110", "1", "5000 ms with no word from the PC app: forgotten, PTS 1 (bit 0)"),
+    ("X 6111", "0", "forgotten once"),
+    ("CV 6110", "0 0 0 0 0", "forgotten"),
+    (f"T 1 b2 {MOVE} 3 2 6200", A["tell"], "a jog for it now: said, not taken back"),
+    ("T 1 b0 - 0 0 6300", A["taken"], "picked again: taken"),
+    (f"T 1 b2 {MOVE} 3 2 6310", A["send"], "and moved"),
+    (f"{on(1, byte=0)} 6400", said("nothing", 1), "CV Track letting go of a claim already forgotten: nothing"),
+    (f"{on(2)} 7000", said("cv_on", 2), "CV Track on PTS 2, which the tracker does not have"),
+    ("S", f"1:{CVW}:{P} 0:{CVW}:{P}", "PTS 1 still the tracker's (held: the last reason it was let go stays)"),
+    (f"{on(2)} 7500", said("nothing", 2), "renewed"),
+    ("T 2 b0 - 0 0 7600", A["refused"], "picked: refused"),
+    (f"T 2 b2 {MOVE} 3 2 7650", A["nothing"], "its jog, never told before: dropped, the refusal said it"),
+    (f"{on(2, byte=0)} 7700", said("cv_off", 2), "CV Track stops"),
+    (f"{on(2, byte=0)} 7701", said("nothing", 2), "stopped twice: nothing new"),
+    ("CV 7700", "0 0 0 0 0", "nobody's"),
+    ("T 2 b0 - 0 0 7800", A["taken"], "picked: taken"),
+    (f"{on(3, W)} 7900", said("nothing", 0), "a claim from the web app: it cannot speak for CV Track"),
+    (f"{on(3, D)} 7901", said("nothing", 0), "nor one from a display"),
+    (f"{on(3, O)} 7902", said("nothing", 0), "nor from OSC"),
+    (f"{on(3, H0)} 7903", said("nothing", 0), "nor the hub's own"),
+    (f"C {P} 03 7910", said("nothing", 0), "one byte: nothing"),
+    (f"C {P} - 7911", said("nothing", 0), "no bytes: nothing"),
+    (f"{on(0)} 7912", said("nothing", 0), "camera 0: nothing"),
+    (f"{on(6)} 7913", said("nothing", 0), "camera 6: nothing"),
+    ("CV 7913", "0 0 0 0 0", "none of them claimed anything"),
+    (f"{on(5, byte=2)} 7920", said("cv_on", 5), "any byte but 0 is on"),
+    ("RESET", None, "the hub restarts while CV Track runs"),
+    (f"{on(3)} 10", said("cv_on", 3), "its next renewal claims PTS 3 afresh"),
+    (f"T 3 b2 {ZERO} 2 2 20", A["nothing"], "a stop takes nothing back"),
+    (f"T 3 b2 {MOVE} 2 2 30", A["tell"], "nor does a move, CV Track has it: said"),
+    ("S", f"0:0:0 0:0:0 0:{CVW}:{P}", "CV Track's"),
+    ("RESET", None, "a claim lapsed, before the hub has looked"),
+    (f"{on(4)} 0", said("cv_on", 4), "claimed"),
+    ("T 4 b0 - 0 0 4999", A["refused"], "4999 ms on: refused"),
+    ("T 4 b0 - 0 0 5000", A["taken"], "5000 ms with no word: taken, looked for or not"),
+    (f"{on(4)} 5001", said("cv_took", 4), "CV Track says it again: the tracker's hold let go"),
+    ("RESET", None, "two claims lapsing"),
+    (f"{on(2)} 1000", said("cv_on", 2), "PTS 2"),
+    (f"{on(5)} 1500", said("cv_on", 5), "PTS 5"),
+    ("X 5999", "0", "neither yet"),
+    ("X 6000", "2", "PTS 2 (bit 1), 5000 ms on"),
+    ("X 6500", "16", "PTS 5 (bit 4), 5000 ms on"),
+    ("RESET", None, "a claim stamped after the hub's loop read its clock"),
+    (f"{on(3)} 1000", said("cv_on", 3), "claimed at 1000"),
+    ("X 999", "0", "looked for at 999: fresh, not 49 days old"),
+    ("CV 999", "0 0 1 0 0", "CV Track's"),
+    ("RESET", None, "across millis() wrapping"),
+    (f"{on(1)} 4294967000", said("cv_on", 1), "claimed just before the wrap"),
+    ("T 1 b0 - 0 0 100", A["refused"], "396 ms on, past the wrap: refused"),
+    ("X 4703", "0", "4999 ms on: still CV Track's"),
+    ("X 4704", "1", "5000 ms on: forgotten"),
+]
+out = run([c for c, _, _ in claim])
+for (c, want, what), g in zip(claim, out):
+    if want is None:
+        continue
+    got = g.split()[0] if c.startswith("T") else g.strip()
+    if c == "S":
+        got = " ".join(g.split()[:len(want.split())])
+    assert got == want, f"{what}: `{c}` gave {g!r}, not {want!r}"
+print("   CV Track starting on a camera lets the tracker's hold go, said; a pick on it is\n"
+      "   refused and said, every time; renewed, nothing new; stopped, or silent for\n"
+      "   5 s (across the millis() wrap), and a pick takes it; after a hub restart a\n"
+      "   move does not take it back; only the PC app can claim, and only a camera   OK")
+
+# ---- 5. the hub's words ---------------------------------------------------------------------------
+print("\n5. the hub's words:")
 why_c, src_c = (l.split("|")[:-1] for l in run(["TXT"]))
 page_why = dict((int(k), v) for k, v in re.findall(r"(\d+): '([^']+)'", re.search(r"const MC_WHY = \{(.*?)\};", PAGE, re.S).group(1)))
 page_src = dict((int(k), v) for k, v in re.findall(r"(\d+): '([^']+)'", re.search(r"const MC_SRC = \{(.*?)\};", PAGE, re.S).group(1)))
@@ -328,19 +454,19 @@ for code, text in page_why.items():
 assert set(page_src) == set(SRC.values()) - {SRC["MC_SRC_HUB"]}, page_src
 for code, text in page_src.items():
     assert src_c[code] == text, f"source {code}: the hub says {src_c[code]!r}, its page {text!r}"
-assert src_c[SRC["MC_SRC_HUB"]] == "" and why_c[0] == "moved" and why_c[9] == "moved"
+assert src_c[SRC["MC_SRC_HUB"]] == "" and why_c[0] == "moved" and why_c[10] == "moved"
 for name, val in COMMANDS.items():
-    if name.startswith("CMD_MC_"):
+    if name.startswith("CMD_MC_") and name not in CLAIMS:     # CV Track's is the PC app's, not the page's
         m = re.search(rf"\b{name} = 0x([0-9A-F]+)", PAGE)
         assert m and int(m.group(1), 16) == val, f"the hub's page has {name} wrong or missing"
 print("   the hub's log and its page say the same words for every reason and source;\n"
       "   the page's command numbers are protocol.h's   OK")
 
-# ---- 5. where it is wired ---------------------------------------------------------------------------
-print("\n5. where it is wired (esp32_hub_eth.ino):")
+# ---- 6. where it is wired ---------------------------------------------------------------------------
+print("\n6. where it is wired (esp32_hub_eth.ino):")
 assert '#include "../shared/multicam_hold.h"' in HUB
 fwd = body(HUB, "static void forward_to_mounts(const ParsedPacket &pkt, uint8_t src) {")
-order = ["handle_names_cmd(pkt)", "if (handle_multicam_cmd(pkt)) return;",
+order = ["handle_names_cmd(pkt)", "if (handle_multicam_cmd(pkt, src)) return;",
          "multicam_note_cmd(pkt.mount_id, pkt.cmd, pkt.payload, pkt.payload_len, src);", "send_to_mount_routed("]
 missing = [x for x in order if x not in fwd]
 assert not missing, f"forward_to_mounts lost {missing}"
@@ -368,7 +494,7 @@ assert len(others) >= 5, others
 for c in others:
     cmd = c.split(",")[1].strip()
     assert cmd in kept, f"ui_send_to_mount({c}) sends {cmd}, a move, as the hub's own: name where it came from"
-mc = body(HUB, "static bool handle_multicam_cmd(const ParsedPacket &pkt) {")
+mc = body(HUB, "static bool handle_multicam_cmd(const ParsedPacket &pkt, uint8_t src) {")
 for need in ("_mount_pt_preset[pkt.mount_id - 1]", "_mount_sl_preset[pkt.mount_id - 1]",
              "build_packet(raw, pkt.mount_id, pkt.seq, CMD_JOG, jog, MC_JOG_LEN)",
              "send_to_mount_routed(pkt.mount_id - 1, raw, raw_len)", "mc_tell(pkt.mount_id)"):
@@ -384,8 +510,35 @@ assert "mc_from_operator(&_mc, mount_id, cmd, payload, plen, src, millis())" in 
 assert "if (pkt.cmd == CMD_JOG || pkt.cmd == CMD_MC_JOG) _ws_last_jog_ms = millis();" in ws, \
     "the tracker's jogs load the radio as a phone's do: they slow STATUS to the web app the same way\n" \
     "    (once a second per mount: tools/test_ws_jog_status.py)"
+pc = mc[mc.index("{") + 1:mc.index("const bool    cam = pkt.mount_id")]     # CV Track's claim, ahead of the rest
+assert pc.lstrip().startswith("if (pkt.cmd == CMD_MC_PC_TRACK) {") and pc.rstrip().endswith("return true;\n    }"), \
+    "handle_multicam_cmd: CV Track's claim first, and always consumed: it is the hub's, never a mount's"
+assert "mc_from_pc_track(&_mc, src, pkt.payload, pkt.payload_len, millis(), &cam)" in pc, \
+    "handle_multicam_cmd: the claim judged with where it came from"
+
+
+def branch(src, act):
+    i = src.index(f"act == {act}")
+    j = src.find("} else if", i)
+    return src[i:j if j >= 0 else len(src)]
+
+
+for act, need in (("MC_CV_TOOK", "mc_tell(cam);"), ("MC_CV_ON", ""), ("MC_CV_OFF", "")):
+    b = branch(pc, act)
+    assert "[MULTICAM]" in b and need in b, f"handle_multicam_cmd: {act} logged{' and said' if need else ''}"
+b = branch(mc, "MC_REFUSED")
+assert "[MULTICAM]" in b and "mc_tell(pkt.mount_id);" in b, "handle_multicam_cmd: a refused pick logged and said"
+loop = body(HUB, "void loop() {")
+assert "mc_cv_expire(&_mc, now)" in loop, "loop(): a lapsed CV Track claim is never looked for"
+at = loop.index("mc_cv_expire(&_mc, now)")
+code = re.sub(r"/\*.*?\*/", "", re.sub(r"//[^\n]*", "", loop[:at]), flags=re.S)      # its comments say "return"
+assert not re.search(r"\breturn\b", code), "the lapse is looked for on every pass: nothing in loop() may return first"
+assert "now = millis();" in loop[:at], "loop(): the lapse judged at a fresh millis()"
+assert "[MULTICAM] PTS %d: no word from CV Track" in loop[at:at + 600] and "MC_PC_TRACK_LEASE_MS" in loop[at:at + 600], \
+    "a lapsed claim is logged"
 print("   the WebSocket, USB, TCP, the displays and OSC each name themselves and pass\n"
       "   the hold before a mount; the tracker's commands first; its jog straight to the\n"
-      "   mount at the mount's presets; a release logged and said   OK")
+      "   mount at the mount's presets; a release logged and said; CV Track's claim\n"
+      "   judged by where it came from, logged, said; its lapse looked for every pass   OK")
 
 print("\nALL CHECKS PASSED")
