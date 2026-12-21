@@ -929,6 +929,20 @@ void MountMotion::clearLaSubject() {
 void MountMotion::jogPanTilt(int16_t pan, int16_t tilt, uint8_t pt_preset) {
     if (_state == STATE_FINDING_LIMITS)  return;
 
+    // On its way to a position: the joystick's own rule, by the joystick's own
+    // path.  Taking pan/tilt abandons the move and jog() stops what the move
+    // left turning; a stop asks for nothing, so the move carries on.
+    //
+    // This used to fall through and set STATE_JOGGING, which is what jog() was
+    // cured of on 2026-08-19 (see the note there): _updateGoto() stopped being
+    // called with the slider and the zoom under an unbounded rotateAsync(), and
+    // neither the watchdog nor the soft limits look at an axis nobody is
+    // jogging.  One person picked during a recall ran the slider past both.
+    if (_state == STATE_MOVING_TO_POS) {
+        if (pan != 0 || tilt != 0) jog(pan, tilt, 0, 0, pt_preset, 1);
+        return;
+    }
+
     // Taking the joystick during a look-at move hands pan and tilt to the
     // operator and DROPS the subject — the slider carries on to the end of its
     // travel regardless.
@@ -1044,6 +1058,15 @@ void MountMotion::jogSliderZoom(int16_t slider, int16_t zoom, uint8_t sz_preset)
     if (_state == STATE_FINDING_LIMITS)  return;
     if (_state == STATE_LOOK_AT_MOVE ||
         _state == STATE_LOOK_AT_PRE_AIM) return;   // look-at owns slider
+
+    // On its way to a position: as jogPanTilt() above, and here it was the head
+    // that was left turning, with no limits to stop it.  jog() has both halves:
+    // the slider abandons the move, the zoom alone is handed over and the rest
+    // of the move finishes.
+    if (_state == STATE_MOVING_TO_POS) {
+        jog(0, 0, slider, zoom, 1, sz_preset);
+        return;
+    }
 
     sz_preset = constrain(sz_preset, 1, 4);
 

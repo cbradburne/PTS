@@ -368,6 +368,8 @@ public:
     // Slider/zoom-only jog — drives slider and zoom only, leaving pan/tilt
     // untouched.  Used when CV tracking owns pan/tilt and the operator wants
     // joystick control of the slider simultaneously (axis_mask = 0x0C).
+    // Both: a move to a position under way (STATE_MOVING_TO_POS) is dealt with
+    // as jog() deals with it — abandoned, every axis it left turning stopped.
     void jogSliderZoom(int16_t slider, int16_t zoom, uint8_t sz_preset = 2);
 
     // Move only the slider to an absolute step position using an individual
