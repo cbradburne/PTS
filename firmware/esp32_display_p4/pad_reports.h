@@ -22,8 +22,8 @@
 #include <string.h>
 #include <math.h>
 
-// The same bits as shared/pad_link.h, so a pad read here and one read by the
-// Bluetooth receiver mean the same thing.
+// Buttons by POSITION, not by label: a PlayStation Cross, an Xbox A and a
+// Nintendo B are all SOUTH, whichever controller family read them.
 #ifndef PAD_BTN_SOUTH
 #define PAD_BTN_SOUTH    0x00000001UL   // Cross / A
 #define PAD_BTN_EAST     0x00000002UL   // Circle / B
