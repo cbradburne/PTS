@@ -12,12 +12,14 @@ throttled, had both.
 
   1. shared/ws_status_gate.h, compiled here under the address sanitizer: the
      store's correction arrives within the window and goes when it ends; the
-     newest of several held wins; one that passes retires anything held; a
-     jog's hush holds everything until it lifts; mounts are independent; a
+     newest of several held wins; one that passes retires anything held; in a
+     jog's hush the window is a second, not endless (2026-12-21: the multicam
+     tracker's jogs never stop, and the phones heard nothing); a hush can only
+     slow STATUS down; mounts are independent; a
      clock stamp a moment ahead is not a 49-day age; the rate is still at most
      one per window, and the last word always arrives;
   2. the hub: STATUS through the gate, held when it cannot go, released every
-     loop, the jog hush intact;
+     loop, the jog hush a second;
   3. the satellite: the same gate, released every loop;
   4. the mount: the store's own STATUS already says it is at the slot, so
      there is no red to correct (from the Teensy flash after 2026-10-14).
@@ -37,32 +39,39 @@ DRIVER = r"""
 #include "ws_status_gate.h"
 
 int main() {
-    static WsStatusGate<5, 64> g(200);
+    WsStatusGate<5, 64> *g = new WsStatusGate<5, 64>(200, 1000);
     char op[16];
     while (scanf("%15s", op) == 1) {
         unsigned m, now, hush, b, n;
         if (!strcmp(op, "admit")) {                 // admit m now hush
             if (scanf("%u %u %u", &m, &now, &hush) != 3) return 1;
-            printf("%d\n", (int)g.admit(m, now, hush != 0));
+            printf("%d\n", (int)g->admit(m, now, hush != 0));
         } else if (!strcmp(op, "hold")) {           // hold m byte len
             if (scanf("%u %u %u", &m, &b, &n) != 3) return 1;
             uint8_t f[300];
             for (unsigned i = 0; i < n && i < sizeof(f); i++) f[i] = (uint8_t)(b + i);
-            printf("%d\n", (int)g.hold(m, f, (uint16_t)n));
+            printf("%d\n", (int)g->hold(m, f, (uint16_t)n));
         } else if (!strcmp(op, "offer")) {          // what the hub and satellite do
             if (scanf("%u %u %u %u", &m, &now, &hush, &b) != 4) return 1;
             uint8_t f[20];
             for (unsigned i = 0; i < sizeof(f); i++) f[i] = (uint8_t)(b + i);
-            if (g.admit(m, now, hush != 0))   printf("go %u\n", b);
-            else if (g.hold(m, f, sizeof(f))) printf("held\n");
+            if (g->admit(m, now, hush != 0))   printf("go %u\n", b);
+            else if (g->hold(m, f, sizeof(f))) printf("held\n");
             else                              printf("go %u\n", b);   // cannot hold: send
         } else if (!strcmp(op, "due")) {            // due m now hush -> 1 first-byte len | 0
             if (scanf("%u %u %u", &m, &now, &hush) != 3) return 1;
             uint8_t out[64]; uint16_t len = 0;
-            if (g.due(m, now, hush != 0, out, &len)) printf("1 %u %u\n", out[0], len);
+            if (g->due(m, now, hush != 0, out, &len)) printf("1 %u %u\n", out[0], len);
             else printf("0\n");
+        } else if (!strcmp(op, "gate")) {           // gate window hush_window -> what it kept
+            unsigned w, hw;
+            if (scanf("%u %u", &w, &hw) != 2) return 1;
+            delete g;
+            g = new WsStatusGate<5, 64>(w, hw);
+            printf("%u %u\n", (unsigned)g->window_ms, (unsigned)g->hush_window_ms);
         } else return 2;
     }
+    delete g;
     return 0;
 }
 """
@@ -123,12 +132,58 @@ assert out[4:] == ["0", "0"], \
     f"a STATUS held BEFORE a newer one went was sent after it: {out[4:]} (stale state)"
 print("   one that goes on its own retires the older held one")
 
-# The jog's hush holds everything, and the newest goes when it lifts.
-out = run("admit 3 8000 1\nhold 3 40 20\ndue 3 8300 1\ndue 3 8300 0\n")
-assert out[0] == "0", "a STATUS went during the jog hush"
-assert out[2] == "0", "a held STATUS went during the jog hush"
-assert out[3] == "1 40 20", f"the held STATUS did not go when the hush lifted: {out[3]}"
-print("   the jog hush holds everything; it goes when the hush lifts")
+# The jog's hush: the window is a second, not endless.  The newest goes once a
+# second while the jogs go on, and the ordinary window is back when they stop.
+out = run("admit 3 8000 0\n"                  # goes
+          "admit 3 8300 1\nhold 3 40 20\n"    # a jog has the radio, 300 ms on: held
+          "due 3 8500 1\ndue 3 8999 1\n"      # under a second: still held
+          "due 3 9000 1\n"                    # a second: goes, though the jogs go on
+          "admit 3 9100 1\nhold 3 41 20\n"    # held again
+          "due 3 9300 0\n"                    # the jogs stopped: 300 ms is past the 200 ms window
+          "admit 3 10400 1\n")                # jogs again, 1.1 s after the last went: at once
+assert out[1] == "0", "a STATUS 300 ms after the last went while a jog had the radio"
+assert out[3:5] == ["0", "0"], "a held STATUS went under a second after the last, while a jog had the radio"
+assert out[5] == "1 40 20", \
+    f"a held STATUS did not go a second after the last while the jogs went on ({out[5]}):\n" \
+    "    the multicam tracker's jogs never stop, so the phones would hear nothing and grey every mount"
+assert out[6] == "0" and out[8] == "1 41 20", \
+    f"once the jogs stopped, the ordinary 200 ms window did not come back: {out[6:9]}"
+assert out[9] == "1", "a STATUS a second after the last was held while a jog had the radio: it goes at once"
+print("   while a jog has the radio, one a second, the newest; the 200 ms window when it stops")
+
+# A long follow: 10 Hz for 10 s, every one in a hush, then the hush lifts.
+script = []
+for i in range(100):
+    t = 40000 + i * 100
+    script.append(f"offer 4 {t} 1 {i}")
+    script.append(f"due 4 {t + 50} 1")
+script.append("due 4 50200 0")
+out = run("\n".join(script) + "\n")
+went = []
+for i in range(100):
+    t = 40000 + i * 100
+    o, d = out[2 * i], out[2 * i + 1]
+    if o.startswith("go"):
+        went.append((t, int(o.split()[1])))
+    if d.startswith("1"):
+        went.append((t + 50, int(d.split()[1])))
+if out[-1].startswith("1"):
+    went.append((50200, int(out[-1].split()[1])))
+gaps = [b[0] - a[0] for a, b in zip(went, went[1:])]
+assert len(went) >= 10 and max(gaps[:-1]) <= 1050, \
+    f"in a 10 s hush, {len(went)} went, largest gap {max(gaps)} ms: want about one a second"
+assert min(gaps) >= 1000 or (min(gaps[:-1]) >= 1000 and gaps[-1] >= 200), \
+    f"two STATUS {min(gaps)} ms apart in a hush: the second's window was not kept"
+assert went[-1][1] == 99, f"the last STATUS to go was #{went[-1][1]}, not the final #99"
+print(f"   a 10 Hz stream through a 10 s hush: {len(went)} sent, a second apart, the final among them")
+
+# A hush only ever slows STATUS: a hush window under the window, or none (the
+# satellite, which never hushes), is the window.
+out = run("gate 200 50\ngate 200 0\ngate 200 1000\n")
+assert out == ["200 200", "200 200", "200 1000"], f"the gate's windows: {out}"
+out = run("gate 200 0\nadmit 0 1000 0\nadmit 0 1250 1\n")
+assert out[1:] == ["1", "1"], "with no hush window, a hush held a STATUS past the ordinary window"
+print("   a hush window under the window, or none, is the window: a hush never speeds STATUS up")
 
 # Mounts are independent.
 out = run("admit 0 9000 0\nadmit 1 9000 0\nadmit 0 9050 0\nhold 0 50 20\nadmit 4 9060 0\n")
@@ -177,16 +232,17 @@ print("\n2. the hub:")
 flat = re.sub(r"\s+", " ", HUB)
 assert "_ws_status_ms" not in HUB, "the old drop-only throttle is still in the hub"
 assert '#include "../shared/ws_status_gate.h"' in HUB
-assert "static WsStatusGate<NUM_MOUNTS, WS_STATUS_MAX> _ws_gate(WS_STATUS_INTERVAL_MS);" in HUB
+assert "static WsStatusGate<NUM_MOUNTS, WS_STATUS_MAX> _ws_gate(WS_STATUS_INTERVAL_MS, WS_JOG_STATUS_MS);" in HUB, \
+    "the hub's gate must be built with the jog window (tools/test_ws_jog_status.py)"
 assert re.search(r"if \(pkt\.cmd == CMD_STATUS\) \{ uint32_t t = millis\(\); "
-                 r"bool hush = clock_age_ms\(t, _ws_last_jog_ms\) < WS_JOG_SUPPRESS_MS; "
+                 r"bool hush = clock_age_ms\(t, _ws_last_jog_ms\) < WS_JOG_HUSH_MS; "
                  r"if \(!_ws_gate\.admit\(msg\.src_idx, t, hush\)\) \{", flat), \
     "the hub's STATUS must go through the gate, with the jog hush"
 assert re.search(r"if \(_ws_gate\.hold\(msg\.src_idx, sb, sn\)\) ws_send = false;", flat), \
     "a STATUS the gate cannot hold must still be sent: never lost"
 rel = HUB[HUB.find("// ---- A STATUS the gate held back goes"):HUB.find("MARK(SEC_RELAY);")]
 assert re.search(r"if \(_ws_gate\.due\(i, t, hush, sb, &sn\)\) _ws\.binaryAll\(sb, \(size_t\)sn\);", rel) \
-    and "clock_age_ms(t, _ws_last_jog_ms) < WS_JOG_SUPPRESS_MS" in rel, \
+    and "clock_age_ms(t, _ws_last_jog_ms) < WS_JOG_HUSH_MS" in rel, \
     "the hub must release a held STATUS every loop, hush and all"
 print("   STATUS through the gate, held when it cannot go, released every loop")
 

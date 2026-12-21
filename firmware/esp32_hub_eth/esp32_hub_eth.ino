@@ -1143,15 +1143,26 @@ static void pair_forget(uint8_t cam) {
 // intermittently unavailable, delaying TCP ACKs from the phone.  When enough
 // ACKs are missed, lwIP fires _onTimeout → _client->close(true).
 //
-// Fix: suppress ALL WS STATUS during active jogging (last jog < 200 ms ago).
-// When idle, limit to 5 Hz per mount — well within what the phone UI needs.
-// A STATUS that cannot go is HELD, not dropped, and goes when its window ends
-// (shared/ws_status_gate.h): the mount now sends one only on a change.
+// Fix: limit STATUS to 5 Hz per mount — well within what the phone UI needs —
+// and slow it further while a jog from a browser or OSC has the radio (the
+// "hush": until 200 ms after the last one).  A STATUS that cannot go is HELD,
+// not dropped, and goes when its window ends (shared/ws_status_gate.h): the
+// mount now sends one only on a change.
+//
+// A hush held back EVERY STATUS until 2026-12-21.  The multicam tracker's jogs
+// never stop while it follows someone, so phones heard nothing for minutes,
+// and the web app greys out a mount after 16 s without one.  Now each mount's
+// newest STATUS still goes once a second in a hush, and a camera report (see
+// cam_ws_due) once a second per setting.  The satellite never had the hush:
+// its phones get 5 Hz during jogs.  If phones drop off during long jogs, the
+// line "WS client N disconnected, during jogs" in the hub's log says so:
+// raise WS_JOG_STATUS_MS.
 static uint32_t _ws_last_jog_ms           = 0;
 #define WS_STATUS_INTERVAL_MS  200   // 5 Hz idle rate
-#define WS_JOG_SUPPRESS_MS     200   // suppress STATUS for 200 ms after last jog
+#define WS_JOG_HUSH_MS         200   // a jog has the radio until 200 ms after it
+#define WS_JOG_STATUS_MS      1000   // ...and meanwhile STATUS goes once a second
 #define WS_STATUS_MAX          64    // a STATUS packet is ~20 bytes
-static WsStatusGate<NUM_MOUNTS, WS_STATUS_MAX> _ws_gate(WS_STATUS_INTERVAL_MS);
+static WsStatusGate<NUM_MOUNTS, WS_STATUS_MAX> _ws_gate(WS_STATUS_INTERVAL_MS, WS_JOG_STATUS_MS);
 
 // ---------------------------------------------------------------------------
 // TCP / WebSocket / Serial
@@ -2847,8 +2858,9 @@ static void dispatch_disp_msg(uint8_t type, uint8_t len, const uint8_t *d) {
 //   - again every CAM_WS_REFRESH_MS, so a report dropped by a full client queue
 //     (setCloseClientOnQueueFull(false) drops rather than disconnects) is not
 //     missing for good;
-//   - never during a jog.  A report skipped then is NOT marked as sent, so the
-//     mount's next replay of it goes out instead.
+//   - during a jog, each one at most once a second (WS_JOG_STATUS_MS).  A
+//     report skipped then is NOT marked as sent, so the mount's next replay
+//     of it, or its next change, goes out instead.
 // The PC app is untouched by all of this: TCP and Serial still get every
 // report, through broadcast_to_all().
 static const uint8_t CAM_WS_PARAMS[][2] = {
@@ -2899,9 +2911,11 @@ static bool cam_ws_due(int m, const uint8_t *p, uint8_t n, uint32_t now) {
             break;
         }
     if (k < 0) return false;                          // the web app does not show it
-    if (now - _ws_last_jog_ms < WS_JOG_SUPPRESS_MS) return false;   // radio busy
     if (_ws.count() == 0) return false;               // nobody to tell
     CamWsSent &s  = _cam_ws_sent[m][k];
+    if (clock_age_ms(now, _ws_last_jog_ms) < WS_JOG_HUSH_MS       // radio busy:
+            && clock_age_ms(now, s.ms) < WS_JOG_STATUS_MS)        //   once a second
+        return false;
     uint32_t   h   = cam_ws_hash(p, n);
     uint32_t   gen = _ws_connects;
     bool due = (s.gen != gen)                          // a client arrived since
@@ -2948,7 +2962,12 @@ static void on_ws_event(AsyncWebSocket *server, AsyncWebSocketClient *client,
             }
         }
     } else if (type == WS_EVT_DISCONNECT) {
-        Serial.printf("WS client %u disconnected\n", client->id());
+        // Say whether jogs had the radio: phones dropping under them is why
+        // STATUS is slowed during jogs, and this says whether that came back.
+        if (clock_age_ms(millis(), _ws_last_jog_ms) < WS_JOG_HUSH_MS)
+            Serial.printf("WS client %u disconnected, during jogs\n", client->id());
+        else
+            Serial.printf("WS client %u disconnected\n", client->id());
     } else if (type == WS_EVT_DATA) {
         AwsFrameInfo *info = (AwsFrameInfo *)arg;
         if (info->final && info->index == 0 && info->len == len
@@ -3297,7 +3316,7 @@ static void hub_wifi_full_reinit() {
 //
 // Jogs are re-streamed at 20 Hz (the mount dead-man needs a live stream) with
 // a 15 s TTL bounding a lost UDP release.  OSC jogs stamp _ws_last_jog_ms so
-// the existing radio-contention protection (WS STATUS suppression) applies,
+// the existing radio-contention protection (WS STATUS slowed) applies,
 // and every OSC command stamps _last_client_cmd_ms (defers the maintenance
 // restart while Companion is in use).
 
@@ -5080,7 +5099,7 @@ void loop() {
             for (uint16_t i = 0; i < ws_msg.len; i++) {
                 if (pkt_feed(&p, ws_msg.data[i], &pkt)) {
                     forward_to_mounts(pkt, MC_SRC_WEB);
-                    // Track jog activity so STATUS broadcasts can be suppressed
+                    // Track jog activity so STATUS broadcasts can be slowed
                     // while the radio is busy with concurrent ESP-NOW traffic.
                     // The tracker's jogs load the radio the same way.
                     if (pkt.cmd == CMD_JOG || pkt.cmd == CMD_MC_JOG) _ws_last_jog_ms = millis();
@@ -5244,14 +5263,14 @@ void loop() {
                     // dead button (2026-10-15).  Satellites pass these on already.
                     if (pkt.cmd == CMD_REF_CONFIRMED || pkt.cmd == CMD_NACK)
                         ws_force = true;
-                    // Suppress STATUS to WS while jogging (radio shared with ESP-NOW)
+                    // Slow STATUS to WS while jogging (radio shared with ESP-NOW)
                     // and rate-limit to 5 Hz when idle.  This prevents TCP ACK
                     // starvation that previously caused lwIP to close the connection.
                     // What cannot go now is held and goes when its window ends —
                     // see the release after this loop.
                     if (pkt.cmd == CMD_STATUS) {
                         uint32_t t = millis();
-                        bool hush = clock_age_ms(t, _ws_last_jog_ms) < WS_JOG_SUPPRESS_MS;
+                        bool hush = clock_age_ms(t, _ws_last_jog_ms) < WS_JOG_HUSH_MS;
                         if (!_ws_gate.admit(msg.src_idx, t, hush)) {
                             uint8_t  sb[PKT_BUF_SIZE + 4];
                             uint16_t sn = build_packet(sb, pkt.mount_id, pkt.seq, pkt.cmd,
@@ -5337,7 +5356,7 @@ void loop() {
     // away: an iPad SET showed red, not green, for exactly that long.
     {
         uint32_t t = millis();
-        bool hush = clock_age_ms(t, _ws_last_jog_ms) < WS_JOG_SUPPRESS_MS;
+        bool hush = clock_age_ms(t, _ws_last_jog_ms) < WS_JOG_HUSH_MS;
         uint8_t  sb[WS_STATUS_MAX];
         uint16_t sn;
         for (int i = 0; i < NUM_MOUNTS; i++)

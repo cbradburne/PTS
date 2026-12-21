@@ -156,12 +156,12 @@ When the tracker's window closes, and on Stop all, every camera goes back to
 the hub. While the tracker is only hidden, or the hub's page cannot reach the
 hub, it keeps them, and carries on when it can.
 
-Not yet:
-
-- While the tracker is moving any mount, the hub holds back the mounts'
-  status from every browser, phones and iPads too, until 200 ms after the
-  last move. During a long follow the web app can show the cameras as not
-  connected.
+**Phones and iPads while it moves.** The hub's Wi-Fi and its link to the
+mounts share one radio, so while anyone moves a mount from a browser or OSC
+(the tracker included) the hub sends the browsers less: each mount's status
+once a second instead of up to five times, and each camera setting (iris,
+focus and so on) at most once a second. The web app stays connected and up to
+date, a little more slowly, however long the tracker follows someone.
 
 ## How it decides
 

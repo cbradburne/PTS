@@ -382,8 +382,8 @@ note = body(HUB, "static void multicam_note_cmd(uint8_t mount_id, uint8_t cmd, c
 assert "mc_from_operator(&_mc, mount_id, cmd, payload, plen, src, millis())" in note and "mc_tell(" in note \
     and "[MULTICAM]" in note, "a release is logged and said"
 assert "if (pkt.cmd == CMD_JOG || pkt.cmd == CMD_MC_JOG) _ws_last_jog_ms = millis();" in ws, \
-    "the tracker's jogs load the radio as a phone's do: they hush STATUS to the web app the same way\n" \
-    "    (until it is decided otherwise)"
+    "the tracker's jogs load the radio as a phone's do: they slow STATUS to the web app the same way\n" \
+    "    (once a second per mount: tools/test_ws_jog_status.py)"
 print("   the WebSocket, USB, TCP, the displays and OSC each name themselves and pass\n"
       "   the hold before a mount; the tracker's commands first; its jog straight to the\n"
       "   mount at the mount's presets; a release logged and said   OK")

@@ -18,6 +18,13 @@
 // Now a STATUS that cannot go yet is held, the newest replacing any older one,
 // and goes the moment its window ends.  The same rate, and nothing lost.
 //
+// While a jog from a browser or OSC has the radio (the hub's "hush"), the
+// window is longer, not endless.  Until 2026-12-21 a hush held everything until
+// it lifted, 200 ms after the last jog.  A phone's jog ends, but the multicam
+// tracker's do not: it moves cameras for minutes, so the phones heard nothing,
+// and after 16 s without a STATUS the web app shows every mount as not
+// connected.  Now each mount's newest STATUS still goes once per hush window.
+//
 // Pure C++, no Arduino: tools/test_ws_status_gate.py compiles it here.  Used
 // from one task (loop()) on both boards, so it takes no lock.
 #pragma once
@@ -27,19 +34,25 @@
 
 template <unsigned MOUNTS, unsigned MAXLEN>
 struct WsStatusGate {
-    uint32_t window_ms;
+    uint32_t window_ms;        // one STATUS per mount per window
+    uint32_t hush_window_ms;   // ...and per this one while a jog has the radio
     uint32_t sent_ms[MOUNTS]  = {};
     uint16_t held_len[MOUNTS] = {};
     uint8_t  held[MOUNTS][MAXLEN];
 
-    explicit WsStatusGate(uint32_t window) : window_ms(window) {}
+    // A hush only ever slows STATUS down: a hush window shorter than the
+    // window (or none, the satellite's case: it never hushes) is the window.
+    explicit WsStatusGate(uint32_t window, uint32_t hush_window = 0)
+        : window_ms(window), hush_window_ms(hush_window > window ? hush_window : window) {}
+
+    uint32_t span(bool hush) const { return hush ? hush_window_ms : window_ms; }
 
     // A STATUS from mount m (0-based) has arrived.  True: send it now, and
-    // anything held for m is out of date.  False: keep it with hold().  `hush`
-    // holds everything: the hub's quiet while a jog has the radio.
+    // anything held for m is out of date.  False: keep it with hold().  `hush`:
+    // a jog has the radio, so the longer window.
     bool admit(unsigned m, uint32_t now, bool hush) {
         if (m >= MOUNTS) return true;
-        if (hush || clock_age_ms(now, sent_ms[m]) < window_ms) return false;
+        if (clock_age_ms(now, sent_ms[m]) < span(hush)) return false;
         sent_ms[m]  = now;
         held_len[m] = 0;
         return true;
@@ -54,10 +67,10 @@ struct WsStatusGate {
         return true;
     }
 
-    // The STATUS held for m, once its window has passed and the hush is over.
+    // The STATUS held for m, once its window (the hush window in a hush) has passed.
     bool due(unsigned m, uint32_t now, bool hush, uint8_t *out, uint16_t *n) {
-        if (m >= MOUNTS || !held_len[m] || hush) return false;
-        if (clock_age_ms(now, sent_ms[m]) < window_ms) return false;
+        if (m >= MOUNTS || !held_len[m]) return false;
+        if (clock_age_ms(now, sent_ms[m]) < span(hush)) return false;
         memcpy(out, held[m], held_len[m]);
         *n          = held_len[m];
         held_len[m] = 0;
