@@ -384,12 +384,12 @@ print("   a moved rev fetches again; a camera whose answer was lost is asked for
 
 # ---- 4. the hub's glue, and the web app's --------------------------------------
 # The definitions, not the forward declarations that come first.
-fwd = HUB[HUB.index("static void forward_to_mounts(const ParsedPacket &pkt) {"):]
+fwd = HUB[HUB.index("static void forward_to_mounts(const ParsedPacket &pkt, uint8_t src) {"):]
 fwd = fwd[:fwd.index("\n}\n")]
 assert fwd.index("handle_names_cmd(pkt)") < fwd.index("demo_consume_cmd"), \
     "names must be handled before the demo or the mounts see them"
 assert "names_note_mount_cmd(pkt.mount_id" in fwd, "client clears no longer take the name"
-ui = HUB[HUB.index("static void ui_send_to_mount(uint8_t mount_id, CmdType cmd,\n                              const uint8_t *payload, uint8_t plen) {"):]
+ui = HUB[HUB.index("static void ui_send_to_mount(uint8_t mount_id, CmdType cmd,\n                              const uint8_t *payload, uint8_t plen, uint8_t src) {"):]
 assert "names_note_mount_cmd(mount_id" in ui[:ui.index("\n}\n")], \
     "a CLEAR from the hub display no longer takes the name"
 assert "    names_load();" in HUB and "    names_tick(now);" in HUB

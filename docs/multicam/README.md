@@ -1,9 +1,12 @@
-# Multicam tracker (watch only)
+# Multicam tracker
 
-A web page that watches the ATEM's multiview and finds people in every PTS
-camera's window: who each camera would follow, and whether it would pan or
-tilt. **It moves nothing.** The page has no way to reach the hub, and the tests
-fail if its code ever fetches anything but its own files.
+A web page that watches the ATEM's multiview, finds people in every PTS
+camera's window and follows them. Opened from the hub's own page
+(`http://<hub>/multicam`) it can move the mounts: pan and tilt only, and only
+while its **Move mounts** switch is on. Opened any other way it is **watch
+only**: it shows who each camera would follow and whether it would pan or
+tilt, and moves nothing. The page talks to nothing but the hub's page that
+opened it, and the tests fail if its code fetches anything but its own files.
 
 Everything runs in the browser. Nothing is installed, and the picture never
 leaves the computer.
@@ -11,8 +14,8 @@ leaves the computer.
 ## Putting it on your own site
 
 The tracker is this folder and nothing else: the page (`index.html`,
-`app.js`, `detect.js`, `engine.js`, `follow.js`, `layout.js`, `offline.js`
-and `sw.js`) and `vendor/`, the person detector and the runtime it runs on
+`app.js`, `detect.js`, `drive.js`, `engine.js`, `follow.js`, `layout.js`,
+`link.js`, `offline.js` and `sw.js`) and `vendor/`, the person detector and the runtime it runs on
 (130 MB, with their licences; `vendor/README.md` says where each file came
 from). There is no server code and no build step. Nothing in the page names a
 particular site or fetches from one, so a copy needs no site but its own. Put
@@ -96,6 +99,70 @@ copy was made.
 The defaults are the rig's multiview: Preview and Program large across the
 top, eight small windows below, window 3 is PTS 1 through window 7 is PTS 5.
 
+## Moving the mounts
+
+The tracker cannot reach the hub by itself: it is an https page, the hub is
+plain http, and browsers let no https page connect to an http address. So
+the hub serves a page of its own that opens the tracker and carries its moves
+to the hub. It needs the hub firmware that has that page, and the computer on
+the hub's network (its Wi-Fi, or the wired network of a wired hub).
+
+1. Open **http://pts-hub.local/multicam** in the browser. The name works on
+   the hub's Wi-Fi and on the wired network of a wired hub. Where the browser
+   cannot find it, use the hub's number instead: on its Wi-Fi,
+   http://192.168.4.1/multicam; on a wired network, the address the network
+   gave the hub.
+2. The first time, type the tracker's address: your own copy of it (above),
+   https. The browser keeps it, once for each way of reaching the hub: opened
+   by its name and by its number, the hub's page asks once for each.
+3. **Open the tracker.** It opens in a window of its own: put that on its own
+   screen. Leave the hub's page open in its window: it carries the moves.
+4. The tracker says **Linked · mounts still**. Switch **Move mounts** on: each
+   camera that is following someone moves, the others stay still.
+
+What a mount is sent: pan/tilt jogs, never the slider or the zoom, by the PC
+app's tracker's rules, with its numbers (`pc_app/cv/tracking_loop.py`; the
+tests fail if the two disagree). It holds while the head is inside the hold
+box; once out, it moves at a speed in proportion to how far the head is from
+the aim point, no faster than the mount's speed preset allows and slow enough
+to stop in time, until the head is back at the aim point. **Speed** on each
+tile is the PC app's CV window gain: 20 there is 2.0 here. Taking someone new
+takes the camera from a look-at subject at once, as a pick on the PC app does.
+
+**Who has the camera.** The hub moves a camera for the tracker only while it
+holds it for it: from the moment someone picks a person on that camera (or
+switches Move mounts on while it follows someone) until the tracker has
+finished with it. Moving that camera any other way takes it back at once,
+from anywhere: a jog (a zoom too, which stops the pan and tilt) from a phone,
+the PC app, a hub display or OSC; a stored position; a look-at subject; a
+slide; a run started or stopped; E-STOP; homing. The tracker's tile then says
+**Released** and why, "sent to a position from the web app" say, and nothing
+more of the tracker's reaches that mount until someone picks a person on it
+again. A speed change, a stored position, a camera setting: none of these
+takes it back. The mount moves at the speed preset it is on, as the hub knows
+it, so a speed changed anywhere applies to the tracker's moves at once.
+
+What stops it: **Release**, **Release all**, **Move mounts** off, **Esc**,
+**Stop all** on the hub's page; someone else moving the camera; the person
+lost for 0.35 s; the tracker's window hidden (covered, minimised), until it is
+in view again; the hub's page not answering for a second; either page
+closing. A move that takes more than a quarter of a second to get from the
+tracker to the hub's page (the computer stalled) is dropped, not sent late; a
+stop is sent however late. And whatever happens to the pages, the computer or
+the network, a mount stops by itself half a second after the last move it was
+sent.
+
+When the tracker's window closes, and on Stop all, every camera goes back to
+the hub. While the tracker is only hidden, or the hub's page cannot reach the
+hub, it keeps them, and carries on when it can.
+
+Not yet:
+
+- While the tracker is moving any mount, the hub holds back the mounts'
+  status from every browser, phones and iPads too, until 200 ms after the
+  last move. During a long follow the web app can show the cameras as not
+  connected.
+
 ## How it decides
 
 The same rules as the PC app's tracker, so a night of watching says whether
@@ -159,6 +226,9 @@ The tests run the page's own JavaScript in node:
 tools/run_tests.sh multicam
 ```
 
-`layout.js` is the multiview map, `follow.js` the follower, `detect.js` the
-head rule, packing and the detector, `engine.js` the rounds, `app.js` the page,
-`offline.js` and `sw.js` the offline copy.
+`layout.js` is the multiview map, `follow.js` the follower, `drive.js` what
+each mount is sent, `link.js` the link to the hub's page, `detect.js` the head
+rule, packing and the detector, `engine.js` the rounds, `app.js` the page,
+`offline.js` and `sw.js` the offline copy. The hub's page is
+`firmware/shared/multicam_link.h` in the PTS repository, and which cameras
+the hub holds for the tracker `firmware/shared/multicam_hold.h`.

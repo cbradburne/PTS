@@ -1,7 +1,7 @@
-// Watch-only following: who each camera would follow, and what it would do.
+// Following: who each camera follows, and what its mount should do.
 //
-// Nothing here talks to a mount. It answers the questions the page shows, so
-// detection on the real multiview can be judged before anything moves:
+// Nothing here talks to a mount: drive.js turns these answers into jogs, and
+// only while Move mounts is on. It answers the questions the page shows:
 //   - which person the operator picked, and whether the tracker keeps the SAME
 //     person from one detection round to the next;
 //   - where that person's head is against where it should sit (the target);
@@ -72,6 +72,8 @@ export class Follower {
     this.lostSince = null;
     this.lostFor = 0;
     this.switches = 0;            // times the followed person was found again
+    this.picks = 0;               // people picked: a new one is a new person to follow
+    this.note = '';               // why it was released, when not by this page's operator
   }
 
   // ---- what the operator does ----------------------------------------------
@@ -110,7 +112,8 @@ export class Follower {
     return true;
   }
 
-  release() {
+  release(why = '') {
+    this.note = why;
     this.state = 'idle';
     this.box = this.aim = null;
     this.picked = null;
@@ -121,6 +124,8 @@ export class Follower {
   }
 
   _take(p) {
+    this.picks += 1;
+    this.note = '';
     this.state = 'following';
     this.box = p.box;
     this.aim = aimOf(p);
@@ -204,6 +209,7 @@ export class Follower {
       moving: this.moving.slice(),
       err: this.err.slice(),
       lost_for: Math.round(this.lostFor * 10) / 10,
+      note: this.note,
     };
   }
 }

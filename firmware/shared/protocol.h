@@ -854,6 +854,20 @@ typedef enum : uint8_t {
     // reached the hub through its network port and who sent the most of it,
     // and the TCP connections it holds.  Layout with the HUB_NET_ constants.
     CMD_HUB_NET           = 0xAF,
+    // The multicam tracker (docs/multicam), through the hub's page /multicam.
+    // The hub moves a camera for it only while it holds the camera, and any
+    // other move of that camera releases it: shared/multicam_hold.h.
+    // client → hub, no payload: hold mount_id's camera for the tracker.
+    CMD_MC_TAKE           = 0xB0,
+    // client → hub, no payload: the tracker has finished with mount_id's camera.
+    CMD_MC_LET_GO         = 0xB1,
+    // client → hub, 4B: pan, tilt (int16 BE, ±1000).  Sent on as a CMD_JOG with
+    // the axis mask 0x03 at the mount's own presets, if the hub holds it.
+    CMD_MC_JOG            = 0xB2,
+    // hub → clients, 2B: why (MC_WHY_), from where (MC_SRC_).  The hub let
+    // mount_id's camera go: someone else moved it, or a jog came for a camera
+    // it does not hold.
+    CMD_MC_RELEASED       = 0xB3,
 
 
                                    //   0        = direct, on the hub's own ESP-NOW radio

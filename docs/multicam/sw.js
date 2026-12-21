@@ -15,11 +15,11 @@
 // (keepRuntime), else the site. This file never stores it. The detector model
 // is not answered here: detect.js keeps that itself.
 //
-// Nothing else is touched: not a recording, another page or another site.
-// Watch only, like the page (tools/test_multicam_web.py).
+// Nothing else is touched: not a recording, another page or another site
+// (tools/test_multicam_web.py).
 
 // The page's files, all but this one. A new file goes here too: the tests check.
-const FILES = ['./', 'app.js', 'detect.js', 'engine.js', 'follow.js', 'layout.js', 'offline.js'];
+const FILES = ['./', 'app.js', 'detect.js', 'drive.js', 'engine.js', 'follow.js', 'layout.js', 'link.js', 'offline.js'];
 const SCOPE = self.registration.scope;                // this folder's address, ending in /
 const PAGE = 'pts-multicam-page ' + SCOPE + ' ';      // + when the copy was made (offline.js reads it)
 const WHOLE = SCOPE + '?whole';                       // put in a copy last, once all of it is in

@@ -191,7 +191,7 @@ assert "static_assert(MAINT_RESTART_HOURS <= 1193UL" in HUB, \
     "the firmware no longer refuses an interval that overflows"
 print(f"   interval {hours} h, and 0 genuinely disables it     OK")
 
-fwd = block("static void forward_to_mounts(const ParsedPacket &pkt)")
+fwd = block("static void forward_to_mounts(const ParsedPacket &pkt, uint8_t src)")
 assert "if (cmd_is_client_activity(pkt.cmd)) _last_client_cmd_ms = millis();" in fwd, \
     "forward_to_mounts still stamps the activity clock unconditionally, so the\n" \
     "    keepalive poll keeps the 20-minute quiet window permanently shut and the\n" \

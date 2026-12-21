@@ -190,6 +190,12 @@ class Cmd(IntEnum):
     NAMES              = 0xAD   # hub→clients: one camera's names, the camera's own first
     NAMES_REV          = 0xAE   # hub→clients, 8B: rev u32 BE + named count + the hub's limits
     HUB_NET            = 0xAF   # hub→clients, 72B: what reached it over the wire, its TCP clients
+    # The multicam tracker's hold on a camera (firmware/shared/multicam_hold.h).
+    # Sent and answered over the hub's WebSocket only; listed so the two agree.
+    MC_TAKE            = 0xB0   # client→hub: hold mount_id's camera for the tracker
+    MC_LET_GO          = 0xB1   # client→hub: the tracker has finished with it
+    MC_JOG             = 0xB2   # client→hub, 4B: pan, tilt int16 BE; a CMD_JOG 0x03 if held
+    MC_RELEASED        = 0xB3   # hub→clients, 2B: why, from where — the hub let it go
 
 
 # CMD_HEALTH node_type values (payload byte [0])

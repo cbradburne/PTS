@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Multicam tracker</title>
-<meta name="description" content="Finds the people in each PTS camera's window of the ATEM multiview and shows what each camera would do. Runs in the browser; watch only.">
+<meta name="description" content="Finds the people in each PTS camera's window of the ATEM multiview and follows them: watch only, or, opened from the hub's own page, moving the mounts. Runs in the browser.">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎥</text></svg>">
 <style>
 /* The hub web app's colours (firmware/shared/web_app.h), so the two read as one rig. */
@@ -41,6 +41,11 @@ select { font: inherit; font-size: 13px; color: var(--text); background: var(--b
 .watch { border: 1px solid var(--yellow); color: var(--yellow); border-radius: 999px;
   padding: 2px 10px; font-size: 11px; font-weight: 700; letter-spacing: .08em;
   text-transform: uppercase; white-space: nowrap; }
+.watch.ok { border-color: var(--green-lit); color: var(--green-lit); }
+.watch.bad { border-color: var(--red-lit); color: var(--red-lit); }
+.watch.go { background: var(--amber); border-color: var(--amber); color: #1a1200; }
+#arm[aria-pressed="true"] { background: var(--amber); border-color: var(--amber); color: #1a1200;
+  font-weight: 650; }
 .chips { display: flex; gap: 6px; flex-wrap: wrap; }
 .chip { font: 12px var(--mono); color: var(--text2); background: var(--surf2);
   border: 1px solid var(--border); border-radius: 4px; padding: 2px 8px;
@@ -79,6 +84,11 @@ select { font: inherit; font-size: 13px; color: var(--text); background: var(--b
 .tile[data-state="lost"] .state { color: var(--red-lit); }
 .move { font-size: 13px; color: var(--text2); }
 .move.go { color: var(--amber); }
+.move.live { color: var(--amber); font-weight: 650; }
+.speed { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text2);
+  font-variant-numeric: tabular-nums; }
+.speed input { width: 96px; accent-color: var(--blue-lit); }
+.speed output { min-width: 2.2em; font: 12px var(--mono); color: var(--text); }
 .count, .where { margin-left: auto; font-size: 12px; color: var(--dim);
   font-variant-numeric: tabular-nums; }
 .view { position: relative; background: #000; }
@@ -124,14 +134,16 @@ select { font: inherit; font-size: 13px; color: var(--text); background: var(--b
 <body>
 <header class="bar">
   <div class="title"><span>PTS</span>Multicam tracker</div>
-  <div class="watch" title="This tracker finds people and shows what each camera would do. It sends nothing to the hub.">Watch only · no mount moves</div>
+  <div class="watch" id="mode" role="status">Watch only · no mount moves</div>
   <div class="chips">
+    <span class="chip" id="c-link" hidden></span>
     <span class="chip" id="c-source">no picture</span>
     <span class="chip" id="c-detect">not detecting</span>
     <span class="chip" id="c-device">detector loading</span>
   </div>
   <div class="spacer"></div>
   <button id="source-btn" type="button" aria-pressed="false" aria-controls="source">Picture</button>
+  <button id="arm" type="button" aria-pressed="false" hidden title="Let the cameras following someone move (Esc stops them)">Move mounts</button>
   <button id="release-all" type="button">Release all</button>
   <button id="layout-btn" type="button" aria-pressed="false" aria-controls="setup">Layout</button>
 </header>
@@ -222,6 +234,7 @@ select { font: inherit; font-size: 13px; color: var(--text); background: var(--b
     <div class="tile-foot">
       <button type="button" data-act="follow">Follow centre</button>
       <button type="button" data-act="release">Release</button>
+      <label class="speed" hidden>Speed <input type="range" step="0.1"><output>2.0</output></label>
       <span class="where"></span>
     </div>
   </article>

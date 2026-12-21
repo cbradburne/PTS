@@ -1,5 +1,5 @@
 """The multicam tracker page (docs/multicam/): detection, the engine, and that
-it can never move a mount.
+it talks to nothing but the hub's page that opened it.
 
 The tracker is a web page that runs in the browser of the machine that has
 the multiview (the Mac Studio, where nothing can be installed).  Its own
@@ -7,9 +7,11 @@ JavaScript is RUN IN NODE here, not transcribed.
 
 WHAT THIS TEST IS PROTECTING.
 
-  watch only              the page's code fetches nothing but its own files:
-                          no WebSocket, no hub address, nothing sent anywhere,
-                          and no other site's address in it
+  only the hub's page      the page's code fetches nothing but its own files:
+                          no WebSocket, no hub address, no window opened, and
+                          no other site's address in it; the one thing it
+                          sends anything to is the window that opened it (the
+                          hub's own page, link.js), and only link.js does
   the detector, bundled   the runtime and the models are in vendor/, each file
                           exactly the one its row in vendor/README.md names
                           (size, SHA-256, an exact version of its source); each
@@ -73,15 +75,28 @@ JS = {p.name: p.read_text() for p in sorted(WEB.glob("*.js"))}
 HTML = (WEB / "index.html").read_text()
 assert {"app.js", "detect.js", "engine.js", "follow.js", "layout.js", "offline.js", "sw.js"} <= set(JS), sorted(JS)
 
-# ---- 1. watch only ------------------------------------------------------------------
-print("1. watch only:")
+# ---- 1. only the hub's page ------------------------------------------------------------
+print("1. only the hub's page:")
 FORBIDDEN = (r"\bWebSocket\b", r"\bEventSource\b", r"sendBeacon", r"XMLHttpRequest",
              r"RTCPeerConnection", r"navigator\.(serial|usb|hid|bluetooth)", r"\bwss?://",
-             r"192\.168\.", r"\bpostMessage\b", r"\bwindow\.open\b", r"\bimportScripts\b")
+             r"192\.168\.", r"\bwindow\.open\b", r"\bimportScripts\b", r"\bBroadcastChannel\b",
+             r"\bMessageChannel\b", r"\bSharedWorker\b", r"\bwindow\.(parent|top|frames)\b")
 for name, src in list(JS.items()) + [("index.html", HTML)]:
     for pat in FORBIDDEN:
         m = re.search(pat, src)
-        assert not m, f"{name} has {m.group(0)!r}: the watch-only page must not talk to anything"
+        assert not m, f"{name} has {m.group(0)!r}: the page talks to nothing but the hub's page that opened it"
+# The one thing the page sends anything to: the window that opened it, and only
+# through link.js (whose behaviour tools/test_multicam_link.py runs).
+posts = [(n, line.strip()) for n, s in JS.items() for line in s.splitlines() if "postMessage" in line
+         and not line.strip().startswith("//")]
+assert posts == [("link.js", "this.opener.postMessage({ pts: PROTOCOL, v: VERSION, ...msg }, this.origin || '*');")], \
+    f"postMessage only in link.js, only to the window that opened the page: {posts}"
+openers = sorted({n for n, s in JS.items() if re.search(r"\bopener\b", s)})
+assert openers == ["app.js", "link.js"], f"the opener is used by app.js (handing it to link.js) and link.js only: {openers}"
+assert re.findall(r"\bwindow\.opener\b", JS["app.js"]) == ["window.opener"], "app.js hands window.opener to the Link, once"
+listeners = [(n, l.strip()) for n, s in JS.items() for l in s.splitlines() if re.search(r"addEventListener\('message'", l)]
+assert listeners == [("app.js", "window.addEventListener('message', ev => link.receive(ev));")], \
+    f"messages go to link.receive, which checks who sent them: {listeners}"
 # What fetches: the detector (its model, and keeping its runtime) and the
 # offline copy (the page's own files, from its own folder; section 7).
 fetchers = [n for n, s in JS.items() if re.search(r"\bfetch\s*\(", s)]
@@ -103,6 +118,7 @@ scripts = re.findall(r"<script\b[^>]*>", HTML)
 assert scripts == ['<script type="module" src="app.js">'], \
     f"the page should run app.js and nothing else: {scripts}"
 print("   nothing fetched but the page's own files, and no other site named;\n"
+      "   messages only to and from the window that opened it, through link.js;\n"
       "   one script and one service worker, the page's own   OK")
 
 # ---- 2. the detector, bundled ---------------------------------------------------------------

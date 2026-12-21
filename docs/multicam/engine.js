@@ -1,9 +1,9 @@
 // The tracker's working part: take the newest multiview frame, find the people
 // in every PTS camera's window, and update who each camera would follow.
 //
-// WATCH ONLY. Nothing here, or anywhere on this page, sends anything to the hub
-// or to a mount: tools/test_multicam_web.py fails if the page's code can fetch
-// anything but its own files.
+// Nothing here sends anything anywhere. After each round, afterRound(now) lets
+// the page move the mounts (drive.js, through link.js); the engine itself only
+// looks.
 //
 // One detection ROUND takes one frame. The round rate is capped
 // (Config.detect_hz) so the graphics chip is not held at full load for
@@ -41,6 +41,7 @@ export class Engine {
     this.gen = 0;                     // bumped by every layout change
     this.listeners = new Set();
     this.running = false;
+    this.afterRound = null;           // afterRound(now): each round's followers are fresh
   }
 
   onChange(fn) { this.listeners.add(fn); return () => this.listeners.delete(fn); }
@@ -104,6 +105,9 @@ export class Engine {
       this._logChange(cam, before, f, lostFor);
     });
     for (const cam of [...this.followers.keys()]) if (!present.has(cam)) this.followers.delete(cam);
+    if (this.afterRound) {
+      try { this.afterRound(now); } catch (e) { console.error(e); }
+    }
 
     if (this.frame && this.frame !== image && this.frame.close) this.frame.close();
     this.frame = image;
@@ -182,14 +186,20 @@ export class Engine {
     return { ok: true, message: '' };
   }
 
-  release(cam = null) {
+  // Released from this page, or (why given) by the hub: someone else moved the
+  // camera. True if a camera was following, searching or lost.
+  release(cam = null, why = '') {
+    let any = false;
     for (const [c, f] of this.followers) {
       if ((cam === null || c === cam) && f.state !== 'idle') {
-        this.log(`PTS ${c}: released from the page (was ${f.state})`);
-        f.release();
+        this.log(why ? `PTS ${c}: released — ${why} (was ${f.state})`
+                     : `PTS ${c}: released from the page (was ${f.state})`);
+        f.release(why);
+        any = true;
       }
     }
     this._changed();
+    return any;
   }
 
   // Apply settings from the page and keep them. The message says which cameras

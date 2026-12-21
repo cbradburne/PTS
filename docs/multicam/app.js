@@ -5,12 +5,16 @@
 // all from its own site. The browser keeps a copy of everything (offline.js),
 // so the page also opens when that site cannot be reached.
 //
-// WATCH ONLY: nothing on this page talks to the hub (tools/test_multicam_web.py).
+// Opened by the hub's own page (http://<hub>/multicam), it can move the mounts:
+// link.js talks to that page, the only thing this one talks to, and drive.js
+// decides each jog. Opened any other way, it is watch only and moves nothing.
 
 import { Config } from './layout.js';
 import { Engine } from './engine.js';
 import { Detector, MODELS, DEFAULT_MODEL } from './detect.js';
 import { keepPage, openedFromCopy } from './offline.js';
+import { Mover, GAIN_MIN, GAIN_MAX } from './drive.js';
+import { Link, BEAT_MS } from './link.js';
 
 const $ = (s, el = document) => el.querySelector(s);
 const grid = $('#grid'), setupEl = $('#setup'), sourceEl = $('#source'), mv = $('#mv'), video = $('#video');
@@ -26,6 +30,7 @@ const FIELDS = [
 const KEY_SETTINGS = 'pts.multicam.settings';
 const KEY_CAMERA = 'pts.multicam.camera';
 const KEY_MODEL = 'pts.multicam.model';
+const KEY_SPEED = 'pts.multicam.speed';
 
 const store = {
   get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
@@ -40,6 +45,64 @@ const engine = new Engine({
 let S = engine.state();
 let selWin = null;            // the window chosen in Layout
 const tiles = new Map();
+
+// ==== moving the mounts ==========================================================
+const log = msg => console.info('[multicam] ' + msg);
+const link = new Link({
+  opener: window.opener,
+  now: () => performance.now(),
+  onChange: () => { settle(); render(); },
+  onStopAll: () => { arm(false); toast('Stopped from the hub’s page: Move mounts is off'); },
+  // Someone else moved the camera, so the hub let it go: so does this page.
+  onRelease: (cam, why) => {
+    mover.released(cam);
+    if (engine.release(cam, why)) toast(`PTS ${cam} released: ${why}`);
+  },
+  log,
+});
+const mover = new Mover({
+  send: (cam, jog) => link.jog(cam, jog),
+  take: cam => link.take(cam),
+  letGo: cam => link.letGo(cam),
+  log,
+});
+try {
+  const kept = JSON.parse(store.get(KEY_SPEED) || '{}');
+  for (const [cam, g] of Object.entries(kept)) mover.setGain(+cam, +g);
+} catch (e) { /* none kept */ }
+
+const linkView = () => ({ ok: link.ok(), hub: link.hub, mounts: link.mounts });
+const visible = () => document.visibilityState !== 'hidden';
+function settle() { mover.settle(engine.followers, linkView(), visible(), engine.now()); }
+engine.afterRound = now => mover.round(engine.followers, linkView(), visible(), now);
+
+function arm(on) {
+  mover.arm(on, engine.now());
+  settle();
+  render();
+}
+
+function saveSpeeds() {
+  store.set(KEY_SPEED, JSON.stringify(Object.fromEntries(mover.gains)));
+}
+
+// What this page tells the hub's page, every BEAT_MS: it is here, and what
+// each camera is doing.
+function trackerStatus() {
+  const now = engine.now(), cams = {};
+  for (const [cam, f] of engine.followers) cams[cam] = { state: f.state, doing: mover.doing(cam, now) };
+  return { armed: mover.armed, cams };
+}
+if (link.opened) {
+  window.addEventListener('message', ev => link.receive(ev));
+  setInterval(() => link.beat(trackerStatus()), BEAT_MS);
+  link.beat(trackerStatus());
+}
+document.addEventListener('visibilitychange', () => { settle(); render(); });
+window.addEventListener('pagehide', () => {     // closing or reloading: stop first, then say so
+  if (mover.armed) arm(false);
+  link.bye();
+});
 
 function toast(msg) {
   const t = $('#toast');
@@ -239,7 +302,34 @@ $('#f-model').addEventListener('change', ev => {
 });
 
 // ==== status =======================================================================
+// What the badge says: whether, and why not, this page moves mounts.
+function mode() {
+  if (!link.opened) return ['watch', 'Watch only · no mount moves',
+    'This tracker finds people and shows what each camera would do. Opened from the hub’s page (http://<hub>/multicam), it can move the mounts.'];
+  if (link.otherVersion) return ['bad', 'Hub link out of date', 'The hub’s page and this one speak different versions of the link: update the older one.'];
+  if (!link.ok()) return ['bad', 'Hub link not answering', 'The hub’s page that opened this one is not answering: is it still open?'];
+  if (!link.hub) return ['bad', 'Hub not connected', 'The hub’s page is open but not connected to the hub.'];
+  if (!mover.armed) return ['ok', 'Linked · mounts still', 'Linked to the hub. Switch Move mounts on to let the cameras that are following someone move.'];
+  if (!visible()) return ['watch', 'Mounts paused', 'This page is hidden, so it moves nothing until it is in view again.'];
+  return ['go', 'Moving mounts', 'The cameras following someone move. Esc, or Move mounts, stops them.'];
+}
+
+function renderMode() {
+  const [kind, text, title] = mode(), b = $('#mode');
+  b.className = 'watch ' + kind;
+  b.textContent = text;
+  b.title = title;
+  const a = $('#arm');
+  a.hidden = !link.opened;
+  a.disabled = !mover.armed && !(link.ok() && link.hub);
+  a.setAttribute('aria-pressed', mover.armed ? 'true' : 'false');
+  const c = $('#c-link');
+  c.hidden = !link.opened || !link.origin;
+  c.textContent = link.origin ? 'hub · ' + link.origin.replace(/^https?:\/\//, '') : '';
+}
+
 function renderStatus() {
+  renderMode();
   const st = S.status || {};
   $('#c-source').textContent = src.name ? src.name + ' · ' + (src.fps ? src.fps.toFixed(1) + ' fps' : 'no frames') : 'no picture';
   const d = engine.detector;
@@ -273,7 +363,7 @@ function render() {
     if (!setupEl.hidden) renderSetup(S);
   });
 }
-engine.onChange(render);
+engine.onChange(() => { settle(); render(); });   // a release stops its mount at once
 window.addEventListener('resize', render);
 
 // ---- camera tiles ------------------------------------------------------------------
@@ -284,6 +374,7 @@ function makeTile(cam) {
     canvas: $('canvas', el), note: $('.note', el),
     state: $('.state', el), move: $('.move', el), count: $('.count', el),
     where: $('.where', el), release: $('[data-act="release"]', el),
+    speed: $('.speed', el), speedIn: $('.speed input', el), speedOut: $('.speed output', el),
   };
   t.ctx = t.canvas.getContext('2d');
   $('.cam', el).textContent = 'PTS ' + cam;
@@ -301,6 +392,17 @@ function makeTile(cam) {
     if (!j.ok) toast(j.message);
   });
   t.release.addEventListener('click', () => engine.release(cam));
+  t.speedIn.min = GAIN_MIN;
+  t.speedIn.max = GAIN_MAX;
+  t.speedIn.value = mover.gain(cam);
+  t.speedIn.setAttribute('aria-label', 'PTS ' + cam + ' speed');
+  t.speedIn.addEventListener('input', () => {
+    t.speedOut.textContent = mover.setGain(cam, parseFloat(t.speedIn.value)).toFixed(1);
+  });
+  t.speedIn.addEventListener('change', () => {
+    log(`PTS ${cam}: speed ${mover.gain(cam).toFixed(1)}`);
+    saveSpeeds();
+  });
   return t;
 }
 
@@ -321,17 +423,28 @@ function stateText(c) {
   if (c.state === 'following') return 'Following';
   if (c.state === 'searching') return 'Searching ' + c.lost_for.toFixed(1) + ' s';
   if (c.state === 'lost') return 'Lost · given up';
-  return 'Not following';
+  return c.note ? 'Released' : 'Not following';
 }
 
+// What the tile says the mount is doing: 'Moving …' only when this page has it
+// moving; 'Would …' when it would, were Move mounts on.
 function moveText(c) {
+  if (c.state === 'idle' && c.note) return c.note;     // why the hub let it go
   if (c.state !== 'following') return '';
+  const doing = mover.doing(c.cam, engine.now());
   const [mp, mt] = c.moving, [ex, ey] = c.err;
   if (!mp && !mt) return 'Holding';
   const parts = [];
   if (mp) parts.push(ex > 0 ? 'pan right' : 'pan left');
   if (mt) parts.push(ey > 0 ? 'tilt down' : 'tilt up');
-  return 'Would ' + parts.join(', ');
+  return (doing === 'moving' ? 'Moving ' : 'Would ') + parts.join(', ');
+}
+
+// What the hub has said of camera cam's mount, when it matters.
+function mountNote(cam) {
+  if (!link.ok()) return '';
+  const m = link.mounts[cam];
+  return m && m.pt ? '' : ' · not heard from the hub';
 }
 
 function updateTile(t, c) {
@@ -340,8 +453,14 @@ function updateTile(t, c) {
   const mvText = moveText(c);
   t.move.textContent = mvText;
   t.move.classList.toggle('go', mvText.startsWith('Would'));
+  t.move.classList.toggle('live', mvText.startsWith('Moving'));
   t.count.textContent = c.people.length === 1 ? '1 person' : c.people.length + ' people';
-  t.where.textContent = 'Window ' + (c.window + 1) + (c.large ? ' · large' : ' · small');
+  t.where.textContent = 'Window ' + (c.window + 1) + (c.large ? ' · large' : ' · small') + mountNote(c.cam);
+  t.speed.hidden = !link.opened;
+  if (document.activeElement !== t.speedIn) {
+    t.speedIn.value = mover.gain(c.cam);
+    t.speedOut.textContent = mover.gain(c.cam).toFixed(1);
+  }
   t.release.disabled = c.state === 'idle';
   t.note.hidden = !!engine.frame;
   drawTile(t, c);
@@ -626,6 +745,13 @@ $('#layout-btn').addEventListener('click', ev => {
   render();
 });
 $('#release-all').addEventListener('click', () => engine.release());
+$('#arm').addEventListener('click', () => {
+  arm(!mover.armed);
+  if (mover.armed) toast('Move mounts on: cameras following someone move');
+});
+document.addEventListener('keydown', ev => {       // Esc: everything still, at once
+  if (ev.key === 'Escape' && mover.armed) { arm(false); toast('Move mounts off'); }
+});
 
 // ==== start ==========================================================================
 async function start() {

@@ -103,6 +103,8 @@
 #include <lwip/sockets.h> // SOL_SOCKET / SO_SNDTIMEO for the satellite link
 #include "../shared/disp_uart.h"
 #include "../shared/web_app.h"
+#include "../shared/multicam_link.h"   // /multicam: the multicam tracker's link to the hub
+#include "../shared/multicam_hold.h"   // which cameras the hub moves for the tracker
 #include "../shared/hub_types.h"
 #include "../shared/names.h"      // camera and position names, shared by every client
 #include <ESPmDNS.h>
@@ -1474,7 +1476,7 @@ static void espnow_send_if_present(int idx, const uint8_t *raw, uint16_t len) {
     _entx_deferred++;
 }
 
-static void forward_to_mounts(const ParsedPacket &pkt);
+static void forward_to_mounts(const ParsedPacket &pkt, uint8_t src);
 #if DEMO_MODE
 // Defined further down (needs _relay_queue); ui_send_to_mount() calls it above.
 static bool demo_consume_cmd(uint8_t mount_id, uint8_t cmd,
@@ -1484,7 +1486,12 @@ static void demo_tick();
 #endif
 static void intercept_la_move_dir(uint8_t mount_id, uint8_t dir);
 static void ui_send_to_mount(uint8_t mount_id, CmdType cmd,
-                              const uint8_t *payload, uint8_t plen);
+                              const uint8_t *payload, uint8_t plen,
+                              uint8_t src = MC_SRC_HUB);
+// An operator's move of a camera the multicam tracker holds: the hub lets the
+// camera go (shared/multicam_hold.h).  Defined with forward_to_mounts().
+static void multicam_note_cmd(uint8_t mount_id, uint8_t cmd, const uint8_t *payload,
+                              uint8_t plen, uint8_t src);
 // Defined with the names further down; ui_send_to_mount() calls it above.
 static void names_note_mount_cmd(uint8_t mount_id, uint8_t cmd,
                                  const uint8_t *payload, uint8_t plen);
@@ -1492,7 +1499,8 @@ static void names_note_mount_cmd(uint8_t mount_id, uint8_t cmd,
 // ---------------------------------------------------------------------------
 
 static void ui_send_to_mount(uint8_t mount_id, CmdType cmd,
-                              const uint8_t *payload, uint8_t plen) {
+                              const uint8_t *payload, uint8_t plen, uint8_t src) {
+    multicam_note_cmd(mount_id, cmd, payload, plen, src);   // a display or OSC move
     names_note_mount_cmd(mount_id, cmd, payload, plen);   // a display CLEAR too
 #if DEMO_MODE
     if (demo_consume_cmd(mount_id, cmd, payload, plen)) return;   // display presses
@@ -2447,10 +2455,73 @@ static inline bool cmd_is_client_activity(uint8_t cmd) {
     }
 }
 
-static void forward_to_mounts(const ParsedPacket &pkt) {
+// ---------------------------------------------------------------------------
+// The multicam tracker's cameras (shared/multicam_hold.h)
+// ---------------------------------------------------------------------------
+// Its jogs arrive from its page (/multicam) as CMD_MC_JOG and go on as CMD_JOG
+// only for a camera the hub holds for it; any other move of that camera, from
+// any client, a display or OSC, lets it go and says so.  All on the loop task:
+// the WebSocket, TCP, USB, display and OSC are all read there.
+static McHold _mc;     // all zeros: nothing held, nothing moved since the hub started
+
+// The hub let mount_id's camera go: to the WebSocket clients, where the
+// tracker's page is.  The web app ignores it.
+static void mc_tell(uint8_t mount_id) {
+    const int i = mount_id - 1;
+    uint8_t  pl[2] = { _mc.why[i], _mc.src[i] };
+    static uint16_t seq = 0;
+    uint8_t  b[PKT_BUF_SIZE + 4];
+    uint16_t n = build_packet(b, mount_id, ++seq, CMD_MC_RELEASED, pl, 2);
+    _ws.binaryAll(b, (size_t)n);
+}
+
+static void multicam_note_cmd(uint8_t mount_id, uint8_t cmd, const uint8_t *payload,
+                              uint8_t plen, uint8_t src) {
+    uint8_t gone = mc_from_operator(&_mc, mount_id, cmd, payload, plen, src, millis());
+    for (int i = 0; i < NUM_MOUNTS; i++) {
+        if (!(gone & (1u << i))) continue;
+        Serial.printf("[MULTICAM] PTS %d released: %s from %s\n", i + 1,
+                      mc_why_text(_mc.why[i]), mc_src_text(src));
+        mc_tell((uint8_t)(i + 1));
+    }
+}
+
+// The tracker's own commands, CMD_MC_*: true if it was one.  Its jog goes
+// straight to the mount, past forward_to_mounts()'s display intercept, which
+// would put every one of up to five cameras' 20 jogs a second on the display's
+// UART for presets that have not changed.
+static bool handle_multicam_cmd(const ParsedPacket &pkt) {
+    const bool    cam = pkt.mount_id >= 1 && pkt.mount_id <= NUM_MOUNTS;
+    const uint8_t pt  = cam ? _mount_pt_preset[pkt.mount_id - 1] : 0;
+    const uint8_t sl  = cam ? _mount_sl_preset[pkt.mount_id - 1] : 0;
+    uint8_t jog[MC_JOG_LEN];
+    const uint8_t act = mc_from_tracker(&_mc, pkt.mount_id, pkt.cmd, pkt.payload,
+                                        pkt.payload_len, pt, sl, millis(), jog);
+    if (act == MC_NOT_OURS) return false;
+    if (act == MC_TAKEN) {
+        Serial.printf("[MULTICAM] PTS %u: taken by the tracker\n", pkt.mount_id);
+    } else if (act == MC_LET_GO) {
+        Serial.printf("[MULTICAM] PTS %u: let go by the tracker\n", pkt.mount_id);
+    } else if (act == MC_TELL) {
+        mc_tell(pkt.mount_id);
+    } else if (act == MC_SEND || act == MC_RETAKEN) {
+        if (act == MC_RETAKEN)
+            Serial.printf("[MULTICAM] PTS %u: taken back by the tracker after a hub restart\n",
+                          pkt.mount_id);
+        uint8_t  raw[PKT_BUF_SIZE + 4];
+        uint16_t raw_len = build_packet(raw, pkt.mount_id, pkt.seq, CMD_JOG, jog, MC_JOG_LEN);
+        send_to_mount_routed(pkt.mount_id - 1, raw, raw_len);
+    }
+    return true;
+}
+
+// src: where it came from, MC_SRC_ (shared/multicam_hold.h).
+static void forward_to_mounts(const ParsedPacket &pkt, uint8_t src) {
     if (cmd_is_client_activity(pkt.cmd)) _last_client_cmd_ms = millis();
     if (handle_pairing_cmd(pkt)) return;   // hub-scoped pairing — handled here, not sent to mounts
     if (handle_names_cmd(pkt)) return;     // hub-scoped names — likewise
+    if (handle_multicam_cmd(pkt)) return;  // the multicam tracker's own — likewise
+    multicam_note_cmd(pkt.mount_id, pkt.cmd, pkt.payload, pkt.payload_len, src);
     names_note_mount_cmd(pkt.mount_id, pkt.cmd, pkt.payload, pkt.payload_len);
 #if DEMO_MODE
     if (demo_consume_cmd(pkt.mount_id, pkt.cmd, pkt.payload, pkt.payload_len)) return;
@@ -2748,7 +2819,7 @@ static void dispatch_disp_msg(uint8_t type, uint8_t len, const uint8_t *d) {
         uint8_t plen     = d[2];
         if (len >= 3 + plen) {
             _last_client_cmd_ms = millis();   // display touch counts as client activity
-            ui_send_to_mount(mount_id, cmd, d + 3, plen);
+            ui_send_to_mount(mount_id, cmd, d + 3, plen, MC_SRC_DISPLAY);
             // Intercept START_LOOK_AT_MOVE from the display board — same
             // notification path as TCP/WebSocket clients (see forward_to_mounts).
             if (cmd == CMD_START_LOOK_AT_MOVE && plen >= 2) {
@@ -3556,7 +3627,7 @@ static void osc_send_jog_pkt(uint8_t mid) {
     write_be16(p + 6, (uint16_t)_osc_jog[i][3]);
     p[8] = _mount_pt_preset[i];
     p[9] = _mount_sl_preset[i];
-    ui_send_to_mount(mid, CMD_JOG, p, 10);
+    ui_send_to_mount(mid, CMD_JOG, p, 10, MC_SRC_OSC);
     _ws_last_jog_ms = millis();
     osc_note_jog(mid);   // TEMPORARY — log on change only
 }
@@ -3620,7 +3691,7 @@ static void osc_dispatch(const char *addr, const int32_t *a, const float *af,
             _osc_jog_until[i] = 0;
             memset(_osc_jog[i], 0, sizeof(_osc_jog[i]));
         }
-        ui_send_to_mount(MOUNT_BROADCAST, CMD_E_STOP, nullptr, 0);
+        ui_send_to_mount(MOUNT_BROADCAST, CMD_E_STOP, nullptr, 0, MC_SRC_OSC);
         return;
     }
 
@@ -3646,28 +3717,28 @@ static void osc_dispatch(const char *addr, const int32_t *a, const float *af,
         Serial.printf("[OSC] CAM %d E-STOP\n", mid);
         _osc_jog_until[idx] = 0;
         memset(_osc_jog[idx], 0, sizeof(_osc_jog[idx]));
-        ui_send_to_mount((uint8_t)mid, CMD_E_STOP, nullptr, 0);
+        ui_send_to_mount((uint8_t)mid, CMD_E_STOP, nullptr, 0, MC_SRC_OSC);
 
     } else if (strcmp(verb, "goto") == 0 && argc >= 1) {
         if (a[0] >= 1 && a[0] <= 10) {
             uint8_t p[3] = { (uint8_t)(a[0] - 1),
                              _mount_pt_preset[idx], _mount_sl_preset[idx] };
             Serial.printf("[OSC] CAM %d goto slot %ld\n", mid, (long)a[0]);
-            ui_send_to_mount((uint8_t)mid, CMD_GOTO_SLOT, p, 3);
+            ui_send_to_mount((uint8_t)mid, CMD_GOTO_SLOT, p, 3, MC_SRC_OSC);
         }
 
     } else if (strcmp(verb, "store") == 0 && argc >= 1) {
         if (a[0] >= 1 && a[0] <= 10) {
             uint8_t s = (uint8_t)(a[0] - 1);
             Serial.printf("[OSC] CAM %d store slot %ld\n", mid, (long)a[0]);
-            ui_send_to_mount((uint8_t)mid, CMD_STORE_POS, &s, 1);
+            ui_send_to_mount((uint8_t)mid, CMD_STORE_POS, &s, 1, MC_SRC_OSC);
         }
 
     } else if (strcmp(verb, "clear") == 0 && argc >= 1) {
         if (a[0] >= 1 && a[0] <= 10) {
             uint8_t s = (uint8_t)(a[0] - 1);
             Serial.printf("[OSC] CAM %d clear slot %ld\n", mid, (long)a[0]);
-            ui_send_to_mount((uint8_t)mid, CMD_CLEAR_POS, &s, 1);
+            ui_send_to_mount((uint8_t)mid, CMD_CLEAR_POS, &s, 1, MC_SRC_OSC);
         }
 
     } else if (strcmp(verb, "jog") == 0) {
@@ -3787,7 +3858,7 @@ static void osc_dispatch(const char *addr, const int32_t *a, const float *af,
             *cur = (uint8_t)want;
             uint8_t p[2] = { grp, (uint8_t)want };
             Serial.printf("[OSC] CAM %d speed/%s %d\n", mid, tok[4], want);
-            ui_send_to_mount((uint8_t)mid, CMD_SET_ACTIVE_PRESET, p, 2);
+            ui_send_to_mount((uint8_t)mid, CMD_SET_ACTIVE_PRESET, p, 2, MC_SRC_OSC);
         }
 
     } else if (strcmp(verb, "subject") == 0 && argc >= 1) {
@@ -3797,7 +3868,7 @@ static void osc_dispatch(const char *addr, const int32_t *a, const float *af,
             if (_mount_last_state[idx] == STATE_LOOK_AT_MOVE ||
                 _mount_last_state[idx] == STATE_LOOK_AT_PRE_AIM) {
                 uint8_t s = (uint8_t)a[0];
-                ui_send_to_mount((uint8_t)mid, CMD_SWITCH_SUBJECT, &s, 1);
+                ui_send_to_mount((uint8_t)mid, CMD_SWITCH_SUBJECT, &s, 1, MC_SRC_OSC);
             }
         }
 
@@ -3818,7 +3889,7 @@ static void osc_dispatch(const char *addr, const int32_t *a, const float *af,
                                         0x00, 0x00, 0x00, 0x00 };
         Serial.printf("[OSC] CAM %d autofocus\n", mid);
         send_osc_cam_event((uint8_t)mid, 0, 0);
-        ui_send_to_mount((uint8_t)mid, CMD_CAM_CONTROL, AF, sizeof(AF));
+        ui_send_to_mount((uint8_t)mid, CMD_CAM_CONTROL, AF, sizeof(AF), MC_SRC_OSC);
 
     } else if (strcmp(verb, "tally") == 0 && argc >= 1) {
         // /pts/cam/N/tally <0..1>, or .../tally/front | .../tally/rear.
@@ -3867,7 +3938,7 @@ static void osc_dispatch(const char *addr, const int32_t *a, const float *af,
         Serial.printf("[OSC] CAM %d tally %s = %.2f\n", mid,
                       param == 1 ? "front" : param == 2 ? "rear" : "both", b);
         send_osc_cam_event((uint8_t)mid, (uint8_t)(param + 1), (uint16_t)fx);
-        ui_send_to_mount((uint8_t)mid, CMD_CAM_CONTROL, T, sizeof(T));
+        ui_send_to_mount((uint8_t)mid, CMD_CAM_CONTROL, T, sizeof(T), MC_SRC_OSC);
 
     } else if (strcmp(verb, "record") == 0) {
         // /pts/cam/N/record 0|1, or .../record/toggle.
@@ -3904,7 +3975,7 @@ static void osc_dispatch(const char *addr, const int32_t *a, const float *af,
                           0x00, 0x00, 0x00, 0x00 };
         Serial.printf("[OSC] CAM %d record %s\n", mid, mode == 2 ? "START" : "STOP");
         send_osc_cam_event((uint8_t)mid, 4, mode);
-        ui_send_to_mount((uint8_t)mid, CMD_CAM_CONTROL, R, sizeof(R));
+        ui_send_to_mount((uint8_t)mid, CMD_CAM_CONTROL, R, sizeof(R), MC_SRC_OSC);
 
     } else if (strcmp(verb, "refresh") == 0) {
         _fb_valid[idx] = false;                 // this mount only
@@ -3917,7 +3988,7 @@ static void osc_dispatch(const char *addr, const int32_t *a, const float *af,
             uint8_t p[3] = { subj, (uint8_t)a[0], _mount_sl_preset[idx] };
             Serial.printf("[OSC] CAM %d lookat %s subject %u\n",
                           mid, a[0] ? ">" : "<", subj);
-            ui_send_to_mount((uint8_t)mid, CMD_START_LOOK_AT_MOVE, p, 3);
+            ui_send_to_mount((uint8_t)mid, CMD_START_LOOK_AT_MOVE, p, 3, MC_SRC_OSC);
             intercept_la_move_dir((uint8_t)mid, (uint8_t)a[0]);  // arrow flash everywhere
         }
     }
@@ -4235,6 +4306,13 @@ void setup() {
         // flash pointer and streams it in small buffers — no large allocation.
         // sizeof-1 = the literal's length (the raw string has no interior NULs).
         req->send(200, "text/html", (const uint8_t *)WEB_APP_HTML, sizeof(WEB_APP_HTML) - 1);
+    });
+    // The multicam tracker's link (shared/multicam_link.h): the tracker is an
+    // https page, which no browser lets reach this http hub, so the hub's own
+    // page opens it and passes its pan/tilt jogs on, over /ws like the web app.
+    // Streamed from flash, like the web app.
+    _http_server.on("/multicam", HTTP_GET, [](AsyncWebServerRequest *req) {
+        req->send(200, "text/html", (const uint8_t *)MULTICAM_LINK_HTML, sizeof(MULTICAM_LINK_HTML) - 1);
     });
 
     // Hub location name.  Plain HTTP rather than a new protocol command: this
@@ -4915,7 +4993,7 @@ void loop() {
             ParsedPacket pkt;
             if (pkt_feed(&_slots[i].parser, _slots[i].client.read(), &pkt)) {
                 _usb_rx_pkts++;
-                forward_to_mounts(pkt);
+                forward_to_mounts(pkt, MC_SRC_PC);
             }
         }
     }
@@ -4933,7 +5011,7 @@ void loop() {
             } else if (pkt.cmd == CMD_HUB_RESTART) {
                 _need_full_restart = true;        // hub-targeted; actioned in loop(), not forwarded
             } else {
-                forward_to_mounts(pkt);
+                forward_to_mounts(pkt, MC_SRC_PC);
             }
         }
     }
@@ -5001,10 +5079,11 @@ void loop() {
             PacketParser p; pkt_parser_init(&p); ParsedPacket pkt;
             for (uint16_t i = 0; i < ws_msg.len; i++) {
                 if (pkt_feed(&p, ws_msg.data[i], &pkt)) {
-                    forward_to_mounts(pkt);
+                    forward_to_mounts(pkt, MC_SRC_WEB);
                     // Track jog activity so STATUS broadcasts can be suppressed
                     // while the radio is busy with concurrent ESP-NOW traffic.
-                    if (pkt.cmd == CMD_JOG) _ws_last_jog_ms = millis();
+                    // The tracker's jogs load the radio the same way.
+                    if (pkt.cmd == CMD_JOG || pkt.cmd == CMD_MC_JOG) _ws_last_jog_ms = millis();
                     break;
                 }
             }
