@@ -10,7 +10,6 @@ Played here on the clock, not read: the P4's host harness
 (firmware/esp32_display_p4/host) builds the real hub_display.cpp and the real
 LVGL for this Mac, and this file's script presses and lifts RUN the way the
 touch panel does, on a fake clock, and checks what reached the mount and when.
-The S3's RUN is the same code, held to it by test_display_run_button.py.
 
   A  a tap starts nothing, and the button says to hold
   B  held: the start at five seconds, once; the mount's report turns it into

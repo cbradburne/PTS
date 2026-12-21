@@ -1,24 +1,20 @@
 /*
  * hub_display.cpp — LVGL v9 UI for the Waveshare ESP32-P4-WIFI6-Touch-LCD-7B  (1024 × 600)
  *
- * A copy of firmware/esp32_display/hub_display.cpp — the S3 display, 800 × 480 —
- * with three differences, each marked "(P4)" where it lands:
+ * The UI was first written for an 800 × 480 panel of the same 7", and is still
+ * written in its units.  Three parts are this board's own, each marked "(P4)"
+ * where it lands:
  *
  *   1. The hardware layer.  board_p4.cpp's MIPI-DSI panel and its own GT911
- *      reader, in place of the S3's RGB panel and touch library: flush_cb, the
- *      touch callbacks, init_hardware(), init_lvgl().
+ *      reader: flush_cb, the touch callbacks, init_hardware(), init_lvgl().
  *   2. The layout, scaled — see "Layout scale" below.  Every coordinate in this
- *      file is still written in the S3's 800 × 480 units, so the screens are
- *      the S3's screens, drawn at the same physical size on the same 7" glass,
- *      at 1.28 × the pixels.
+ *      file is written in 800 × 480 design units and drawn at the same
+ *      physical size on the 7" glass, at 1.28 × the pixels.
  *   3. The USB controller: the PAD button in the top bar, the controller
  *      panel, the mark on the driven camera's tile and CAM tab, and
  *      pad_timer_cb(), which reads it.  The Home screen's tiles are split in
  *      two for it: the upper card chooses the controller's camera, the lower
  *      card opens the camera's screen and carries the moving/idle border.
- *
- * Everything else is the S3's code unchanged.  A change to the S3 UI ports by
- * copying the changed function: diff the two files and only these three show.
  */
 
 #include <Arduino.h>
@@ -38,23 +34,23 @@
 // ============================================================
 //  Layout scale (P4)
 // ============================================================
-// The S3 display is 800 × 480 on 7" of glass; this one is 1024 × 600 on the
-// same 7".  So the layout is the S3's, scaled: x by 1024/800 = 1.28, y by
+// The layout is drawn for 800 × 480 on 7" of glass; this panel is 1024 × 600
+// on the same 7".  So the layout is scaled: x by 1024/800 = 1.28, y by
 // 600/480 = 1.25, and sizes that must stay round or even (radius, borders,
 // padding all round, arc widths) by 1.25 both ways.  Fonts go up a size to
 // match (below).  Text, buttons and touch targets are the size they were.
 //
 // It is done here, once, by having this file's calls to LVGL's geometry
 // functions go through the scale: the code below says lv_obj_set_pos(btn, 14,
-// 58) exactly as the S3's does, and the button lands at (18, 73).  LCD_WIDTH
-// and LCD_HEIGHT are therefore DESIGN units, the S3's screen; the panel itself
+// 58) in design units, and the button lands at (18, 73).  LCD_WIDTH and
+// LCD_HEIGHT are therefore DESIGN units, not the panel's; the panel itself
 // is BOARD_LCD_W × BOARD_LCD_H.
 //
 // What does not go through it: anything LVGL hands back — touch points and
 // lv_obj_get_coords() — which is in panel pixels.  joy_update() and
 // hsl_update() turn those back into design units with ui_ux() / ui_uy().
 
-#define LCD_WIDTH   800     // design units, the S3's screen
+#define LCD_WIDTH   800     // design units, not the panel's pixels
 #define LCD_HEIGHT  480
 
 // Rounded DOWN (towards zero), never to nearest: a position and a size each
@@ -92,9 +88,9 @@ static inline int32_t ui_uy(int32_t v) { return ui_scale(v, LCD_HEIGHT, BOARD_LC
 #define lv_obj_set_style_border_width(o, v, s)  (lv_obj_set_style_border_width)((o), ui_ss(v), (s))
 #define lv_obj_set_style_arc_width(o, v, s)     (lv_obj_set_style_arc_width)((o), ui_ss(v), (s))
 
-// A larger font for every size the S3 layout uses: ×1.25, to a size lv_conf.h
+// A larger font for every size the design uses: ×1.25, to a size lv_conf.h
 // builds.  12 would be 15, which Montserrat doesn't come in: 14, not 16, since
-// the S3's boxes were sized round 12 px text and 16 overflows some of them (a
+// the design's boxes were sized round 12 px text and 16 overflows some of them (a
 // speed value of "100 mm/s" wraps).
 // Through references, not one macro to another, which would chain 12 → 16 → 20.
 static const lv_font_t &UI_FONT_10 = lv_font_montserrat_12;
@@ -1809,7 +1805,7 @@ static void joy_update(Joystick *joy, bool is_pt) {
     int32_t cy = (area.y1 + area.y2) / 2;
     // (P4) The touch point and the widget's coordinates are panel pixels; the
     // joystick's sizes below are design units.  Back to design units here,
-    // so the rest is the S3's arithmetic.
+    // so the arithmetic below stays in design units.
     int32_t dx = ui_ux(p.x - cx);
     int32_t dy = ui_uy(p.y - cy);
 
@@ -2305,9 +2301,10 @@ static void det_run_hold_done() {
 }
 
 // Every RUN_TICK_MS while RUN is held.  The finger's lifts come from
-// ev_detail_run(); one shorter than RUN_LIFT_MS is not letting go, because the
-// S3's touch library reports a frame the GT911 has not finished as no touch at
-// all, and that must not throw away five seconds of holding.  While the finger
+// ev_detail_run(); one shorter than RUN_LIFT_MS is not letting go.  A GT911
+// reader can report a frame the chip has not finished as no touch at all (the
+// TAMC library did; board_touch_read() keeps the last points instead), and
+// that must not throw away five seconds of holding.  While the finger
 // is up the fill waits, so letting go never shows it full.
 static void run_hold_tick(lv_timer_t *) {
     // A hold whose button has gone, or has left the screen — BACK, or the
@@ -2539,11 +2536,11 @@ static void build_status_screen() {
         //           ("action") border that was the whole tile's.
         // _tile_obj[] is the LOWER card, so everything that colours the
         // action border — hub_ui_update_cam(), hub_ui_set_disconnected() —
-        // lands there unchanged.  The S3's divider between the two halves is
-        // the gap between the cards now.
+        // lands there unchanged.  The one-card tile's divider between the two
+        // halves is the gap between the cards now.
         const int TILE_TOP_H  = 96;              // 10 + the 76 its labels need + 10
         const int TILE_GAP    = 6;
-        const int TILE_LOWER  = 100;             // the S3's y for the lower block, less this
+        const int TILE_LOWER  = 100;             // the one-card tile's y for the lower block, less this
         lv_obj_t *col = lv_obj_create(tiles);
         lv_obj_set_flex_grow(col, 1);
         lv_obj_set_height(col, LV_PCT(100));
@@ -2608,7 +2605,7 @@ static void build_status_screen() {
         lv_obj_set_pos(_tile_state[i], 0, 62);
 
         // ── Arc dials — SL left, PT right ────────────────────────
-        // (P4) In the lower card: the S3's y, less TILE_LOWER, from here down.
+        // (P4) In the lower card: the one-card tile's y, less TILE_LOWER, from here down.
         build_tile_dial(&_tile_sl_dial[i], tile,  4, 126 - TILE_LOWER, C_CAM_BG[i]);
         build_tile_dial(&_tile_pt_dial[i], tile, 68, 126 - TILE_LOWER, C_CAM_BG[i]);
 
@@ -2915,7 +2912,7 @@ static void build_config_screen() {
 }
 
 // ============================================================
-//  Build DETAIL screen  (800 × 480, opened by tapping a camera tile)
+//  Build DETAIL screen  (800 × 480 design units, opened from a camera tile's lower card)
 // ============================================================
 //
 //  y=  0  Header: [← Back]  CAM N                               h=50
@@ -3198,10 +3195,14 @@ static void init_lvgl() {
     lv_init();
     lv_tick_set_cb(lvgl_tick_ms);
 
-    // LVGL's heap: the S3's arrangement (see its init_lvgl for the history) —
-    // 32 KB more from internal RAM, then 32 KB overflow pools in PSRAM, a size
-    // that registers whatever LV_MEM_SIZE the cached LVGL was built with.  The
-    // P4 has 32 MB of PSRAM, so twice the S3's eight.
+    // LVGL's heap: 32 KB more from internal RAM, then 32 KB overflow pools in
+    // PSRAM, which TLSF fills only once the earlier pools are full.  32 KB,
+    // never one big pool, because of the build cache: libraries/lv_conf.h sets
+    // LV_MEM_SIZE, but a stale .build/ (or Arduino IDE cache) compiled before
+    // it bakes in LVGL's 64 KB default, and a TLSF built for a pool of 64 KB or
+    // less silently REJECTS any added pool larger than that.  32 KB registers
+    // under either build.  After changing lv_conf.h, rebuild clean.  The P4 has
+    // 32 MB of PSRAM, so up to sixteen.
     void *extra_heap = malloc(32 * 1024);
     if (extra_heap) lv_mem_add_pool(extra_heap, 32 * 1024);
     int pools_ok = 0;
@@ -3257,9 +3258,7 @@ static void init_lvgl() {
     lv_indev_set_read_cb(indev1, touch_read_cb_1);
     lv_indev_set_display(indev1, _disp);
 
-    // 33 ms (30 fps), where the S3 settled on 80: there, every frame also
-    // cost RGB-panel bandwidth from PSRAM; here only the dirty bands are drawn,
-    // and DMA2D carries them.
+    // 33 ms (30 fps): only the dirty bands are drawn, and DMA2D carries them.
     lv_timer_t *render_timer = lv_display_get_refr_timer(_disp);
     if (render_timer) lv_timer_set_period(render_timer, 33);
 }

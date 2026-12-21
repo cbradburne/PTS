@@ -22,15 +22,18 @@
 
     <p>An optional <strong>7″ touchscreen console</strong> wires directly to the
     hub. It's a standalone control surface: a hub, its display, five mounts and a
-    Stream Deck make a complete rig with no PC in sight. It runs on an LVGL
-    interface and connects to the hub over a wired UART link automatically on
-    power-up.</p>
+    Stream Deck make a complete rig with no PC in sight. It is a Waveshare
+    ESP32-P4 board (1024 × 600) running an LVGL interface, and connects to the
+    hub over a wired UART link automatically on power-up. Plug a game controller
+    into its USB-A port and it drives a camera too.</p>
 
-    <figure class="shot" data-file="hub-home.svg">
-      <img src="../assets/img/hub-home.svg" alt="The 7-inch hub console home screen"
+    <figure class="shot" data-file="hub-home.png">
+      <img src="../assets/img/hub-home.png" alt="The 7-inch hub console home screen"
            onerror="this.closest('figure').classList.add('missing')">
-      <figcaption>The home screen — five live camera tiles, each with its link,
-      activity, speed presets and stored-position dots.</figcaption>
+      <figcaption>The home screen — five live camera tiles. The upper card shows
+      each camera's link and state, and picks it for the controller; the lower
+      card shows its speed presets and stored-position dots, and opens its
+      screen.</figcaption>
     </figure>
 
     <h2>What's on it</h2>
@@ -45,6 +48,8 @@
       (<a href="lookat.html">Look-at tracking</a>).</li>
       <li><strong>Per-camera config</strong> — speeds, homing, inversion and stall
       tuning, right on the touchscreen (<a href="config.html">Configuration</a>).</li>
+      <li><strong>A game controller</strong> — plugged into the USB-A port, it
+      drives one camera at a time (<a href="#controller">below</a>).</li>
       <li><strong>Pairing UI</strong> — view the hub's mount table, resolve
       same-number conflicts, and forget a mount. The console does this, and so do
       the web app and PC app — all acting on the hub's one table
@@ -52,21 +57,23 @@
     </ul>
 
     <h2>The screens</h2>
-    <p>The top bar switches between Home, Positions and Config; tap any camera tile
-    to drop into its detailed control screen. E-STOP is always top-right.</p>
+    <p>The top bar switches between Home, Positions and Config, and opens the
+    Mounts table and the controller panel (PAD); tap the lower part of a camera
+    tile to drop into its detailed control screen. E-STOP is always
+    top-right.</p>
 
-    <figure class="shot" data-file="hub-positions.svg">
-      <img src="../assets/img/hub-positions.svg" alt="Hub Positions screen"
+    <figure class="shot" data-file="hub-positions.png">
+      <img src="../assets/img/hub-positions.png" alt="Hub Positions screen"
            onerror="this.closest('figure').classList.add('missing')">
       <figcaption><strong>Positions</strong> — every camera's ten slots on one screen,
       colour-coded by state, with each camera's live speed presets down the right side.
       A look-at camera shows ◀ / ▶ in place of two of its slots.</figcaption>
     </figure>
 
-    <figure class="shot" data-file="hub-detail.svg">
-      <img src="../assets/img/hub-detail.svg" alt="Hub per-camera control screen"
+    <figure class="shot" data-file="hub-detail.png">
+      <img src="../assets/img/hub-detail.png" alt="Hub per-camera control screen"
            onerror="this.closest('figure').classList.add('missing')">
-      <figcaption><strong>Per-camera control</strong> — tap a tile for zoom and slider
+      <figcaption><strong>Per-camera control</strong> — tap the lower part of a tile for zoom and slider
       faders, a pan/tilt joystick, the two speed dials, Clear and Set for its
       positions, Run above the joystick, and the focus crosshair above the zoom
       fader.</figcaption>
@@ -103,8 +110,8 @@
     It follows the camera's live link, so it appears when a camera connects and
     goes away when one drops, without leaving the screen.</div>
 
-    <figure class="shot" data-file="hub-config.svg">
-      <img src="../assets/img/hub-config.svg" alt="Hub Config screen"
+    <figure class="shot" data-file="hub-config.png">
+      <img src="../assets/img/hub-config.png" alt="Hub Config screen"
            onerror="this.closest('figure').classList.add('missing')">
       <figcaption><strong>Config</strong> — the four pan/tilt and slider speed presets,
       homing, Set Reference, the invert toggles and the slider angle, per camera
@@ -127,8 +134,8 @@
     changing an invert flag on a camera you have only just opened cannot level a
     rail by accident.</div>
 
-    <figure class="shot" data-file="hub-pairing.svg">
-      <img src="../assets/img/hub-pairing.svg" alt="Hub Paired Mounts screen"
+    <figure class="shot" data-file="hub-pairing.png">
+      <img src="../assets/img/hub-pairing.png" alt="Hub Paired Mounts screen"
            onerror="this.closest('figure').classList.add('missing')">
       <figcaption><strong>Paired mounts</strong> — the hub's live mount table with each
       mount's signal strength; Forget unbinds a retired mount's slot
@@ -139,6 +146,41 @@
     shots, jog, speeds, look-at, E-STOP — is on the console. Add a
     <a href="companion.html">Stream Deck over OSC</a> for one-touch shot buttons and
     you have a full front-of-house setup without opening a laptop.</div>
+
+    <h2 id="controller">A game controller</h2>
+    <p>Plug a controller into the console's <strong>USB-A</strong> port and it
+    drives a camera the way the PC app's joystick does, with the same deadzone,
+    smoothing and 20 Hz jogs.</p>
+    <table>
+      <tr><th style="width:34%">Control</th><th>Does</th></tr>
+      <tr><td>Right stick</td><td>Pan / tilt (stick up is tilt up)</td></tr>
+      <tr><td>Left stick</td><td>Slider (left / right) and zoom (up / down; up zooms in)</td></tr>
+      <tr><td>L1 / R1</td><td>Previous / next connected camera</td></tr>
+      <tr><td>D-pad up / down</td><td>Pan / tilt speed preset</td></tr>
+      <tr><td>D-pad left / right</td><td>Slider / zoom speed preset</td></tr>
+      <tr><td>Cross / A</td><td>Autofocus, when the camera is linked</td></tr>
+    </table>
+    <p><strong>Which camera it drives.</strong> On the Home screen, tap the upper
+    part of a camera's tile: its border turns blue, or dim grey while no
+    controller is plugged in. On a camera's own screen it drives that camera, and
+    L1 / R1 switch screens as the CAM tabs do. <strong>PAD n</strong> in the top
+    bar and a USB mark beside the camera's name show which camera it has.</p>
+    <p>A finger on the touch joystick or a fader keeps the camera until it lifts,
+    and unplugging the controller mid-move stops its camera. Tap
+    <strong>PAD</strong> for the controller panel: what is plugged in, the camera
+    it drives, the jog it is sending, and an <strong>On</strong> switch to take
+    it out of play.</p>
+
+    <figure class="shot" data-file="hub-controller.png">
+      <img src="../assets/img/hub-controller.png" alt="Hub controller panel"
+           onerror="this.closest('figure').classList.add('missing')">
+      <figcaption><strong>Controller</strong> — the controller plugged in, the
+      camera it drives, and the jog it is sending.</figcaption>
+    </figure>
+
+    <p>DualSense, DualShock 4, Xbox 360-type, Xbox One / Series and Switch Pro
+    controllers are supported, and so is any USB controller that describes
+    itself as a HID game pad: one at a time, wired.</p>
 
     <h2>Working alongside other surfaces</h2>
     <p>The console is a peer, not a master. It shows the same state as the PC app,

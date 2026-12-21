@@ -14,9 +14,8 @@
 // and the button follows what the mount reports in STATUS byte [10], which the
 // hub passes on as UPDATE_CAM's seventh byte.
 //
-// Both hub displays (firmware/esp32_display, firmware/esp32_display_p4) call
-// this rather than carrying a copy each, and tools/test_display_run_button.py
-// compiles it on a laptop.
+// The hub display (firmware/esp32_display_p4) calls this, and
+// tools/test_display_run_button.py compiles it on a laptop.
 #include <stdint.h>
 #include "protocol.h"
 #include "disp_uart.h"

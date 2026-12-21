@@ -27,7 +27,7 @@ FW = REPO / "firmware"
 PROTO = (FW / "shared/protocol.h").read_text()
 MOUNT = (FW / "esp_mount_amoled175/esp_mount_amoled175.ino").read_text()
 HUB = (FW / "esp32_hub_eth/esp32_hub_eth.ino").read_text()
-DISP = (FW / "esp32_display/hub_display.cpp").read_text()
+DISP = (FW / "esp32_display_p4/hub_display.cpp").read_text()
 
 
 def c_value(expr: str, names: dict) -> int:

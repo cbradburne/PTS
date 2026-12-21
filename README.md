@@ -71,7 +71,7 @@ flowchart TB
 |---|---|---|
 | Hub | Waveshare ESP32-S3-ETH (W5500 Ethernet, PoE variant) | [`firmware/esp32_hub_eth`](firmware/esp32_hub_eth) |
 | Satellite | Waveshare ESP32-S3-ETH — extends ESP-NOW to another room over the wire | [`firmware/esp32_satellite`](firmware/esp32_satellite) |
-| Hub display | Waveshare ESP32-S3 Touch LCD 7″ (800×480, LVGL 9) | [`firmware/esp32_display`](firmware/esp32_display) |
+| Hub display | Waveshare ESP32-P4-WIFI6-Touch-LCD-7B, 7″ (1024×600, LVGL 9), game controller on its USB-A port | [`firmware/esp32_display_p4`](firmware/esp32_display_p4) |
 | Mount bridge | Waveshare ESP32-S3 Touch AMOLED 1.75″ (466×466 round, LVGL 9) | [`firmware/esp_mount_amoled175`](firmware/esp_mount_amoled175) |
 | Motion controller | Teensy 4.1 @ 600 MHz, TMC2209 ×4, TeensyStep4 | [`firmware/teensy41_mount`](firmware/teensy41_mount) |
 | PC app | Python 3.11+, PyQt6, OpenCV (+ optional YOLO) | [`pc_app`](pc_app) |
@@ -108,7 +108,7 @@ one command compiles everything against the repo-pinned libraries:
 
 ```sh
 tools/build.sh                      # every target
-tools/build.sh hubeth display       # a subset
+tools/build.sh hubeth p4display     # a subset
 tools/build.sh flash hubeth [port]  # compile + upload
 ```
 
@@ -171,7 +171,7 @@ firmware/
                         self-recovery — plus Ethernet and satellites on the
                         Waveshare ESP32-S3-ETH, WiFi-only on the XIAO ESP32S3
   esp32_satellite/      relay: extends ESP-NOW to another room over Ethernet
-  esp32_display/        7" hub touchscreen (LVGL 9)
+  esp32_display_p4/     7" hub touchscreen (LVGL 9) + USB game controller
   esp_mount_amoled175/  mount bridge + round touchscreen, pairing UI
   teensy41_mount/       motion control: TMC2209, StallGuard, look-at solver
 pc_app/                 PyQt6 controller: joystick, positions, look-at, CV, OSC

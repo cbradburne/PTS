@@ -59,7 +59,7 @@ if "%TARGET%"=="" (
     echo usage: tools\build.bat ^<target^>
     echo        tools\build.bat flash ^<target^> ^<port^>
     echo.
-    echo targets: hub hubeth display amoled sat teensy teensyts3 usbprobe p4display
+    echo targets: hub hubeth amoled sat teensy teensyts3 p4display
     goto :fail
 )
 
@@ -156,11 +156,6 @@ if /i "%~1"=="hubeth" (
     set "SKETCH=firmware\esp32_hub_eth"
     set "SKETCHNAME=esp32_hub_eth.ino"
 )
-if /i "%~1"=="display" (
-    set "FQBN=esp32:esp32:esp32s3:CDCOnBoot=cdc,FlashSize=16M,PartitionScheme=default_8MB,PSRAM=opi"
-    set "SKETCH=firmware\esp32_display"
-    set "SKETCHNAME=esp32_display.ino"
-)
 if /i "%~1"=="amoled" (
     set "FQBN=esp32:esp32:esp32s3:CDCOnBoot=cdc,FlashSize=16M,PartitionScheme=default_8MB,PSRAM=opi"
     set "SKETCH=firmware\esp_mount_amoled175"
@@ -182,13 +177,6 @@ if /i "%~1"=="teensyts3" (
     set "FQBN=teensy:avr:teensy41:usb=serial,speed=600,opt=o2std"
     set "SKETCH=firmware\teensy41_mount_ts3"
     set "SKETCHNAME=teensy41_mount_ts3.ino"
-)
-REM The USB controller test on the 7" display's board, on its own.  The build
-REM that runs it beside the screen needs USB_PAD_PROBE=1, so build.sh only.
-if /i "%~1"=="usbprobe" (
-    set "FQBN=esp32:esp32:esp32s3:CDCOnBoot=cdc,FlashSize=16M,PartitionScheme=default_8MB,PSRAM=opi"
-    set "SKETCH=firmware\usb_pad_probe"
-    set "SKETCHNAME=usb_pad_probe.ino"
 )
 REM The P4 hub display (Waveshare ESP32-P4-WIFI6-Touch-LCD-7B).  Built for v3.x
 REM chips, as the first board is; for a P4 older than v3.00 first

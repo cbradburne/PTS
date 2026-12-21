@@ -2093,8 +2093,7 @@ function _onOnePkt(buf, off) {
 
         // If a look-at calibration move just finished, treat it as slider-arrived.
         // The Teensy does not reliably send CP_WAIT_SET_B (sub=4), so we detect
-        // the transition from STATE_MOVING_TO_POS in STATUS instead — same approach
-        // used by the esp32_display fix.
+        // the transition from STATE_MOVING_TO_POS in STATUS instead.
         if (camIsLookAt(mountId) &&
                 cs.calibPhase === CP_MOVING_TO_B &&
                 cs.prevState  === STATE_MOVING_TO_POS &&

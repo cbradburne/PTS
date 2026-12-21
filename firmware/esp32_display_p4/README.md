@@ -3,13 +3,9 @@
 The hub display firmware for the **Waveshare ESP32-P4-WIFI6-Touch-LCD-7B**
 (1024 × 600, MIPI-DSI), with a game controller in its USB-A port.
 
-It is a separate firmware from `firmware/esp32_display` (the S3 board, 800 × 480),
-which it leaves untouched.  If the P4 board doesn't work out, delete this folder.
-
-**Status:** running on the first board (a v3.2 chip) since 2026-11-23: the
-screens, touch, and a DualSense in the USB-A port.  Its link to the hub hasn't
-been tried yet.  The screens and the controller code are also tested on the Mac
-(below).
+**Status:** in use with the wired hub (December 2026).  Confirmed on the
+board: the screens, touch, the link to the hub, and a DualSense in the USB-A
+port.  The screens and the controller code are also tested on the Mac (below).
 
 ## Wiring to the hub
 
@@ -31,7 +27,7 @@ Don't use the 4-pin "UART" connector: it is GPIO37/38, the P4's own console,
 shared with the USB-serial chip.  Don't use IO34 or IO36 either: they are
 strapping pins.
 
-The hub needs no change: it speaks the same UART protocol as to the S3 display.
+Nothing to set on the hub: it opens its end of the link as it starts.
 
 ### Power, from the hub
 
@@ -131,18 +127,15 @@ change the defaults in `board_p4.h` (or the `.ino` for `PAD_USB`).
 
 ## The layout
 
-These are the S3's screens, drawn at the same physical size on the same 7"
-glass, at 1.28 × the pixels.  Text, buttons and touch targets are the size they
-were; everything is sharper.
+The UI was first written for an 800 × 480 panel of the same 7", and every
+coordinate in `hub_display.cpp` is still in those **design units**.  A
+**layout scale** block at the top of the file routes its LVGL position, size and
+padding calls through ×1.28 (x) and ×1.25 (y), and maps each font one size up.
+So the screens are drawn at their designed physical size, at 1.28 × the pixels:
+text, buttons and touch targets keep their size, and everything is sharper.
 
-The layout is not redrawn by hand.  `hub_display.cpp` is the S3's file with a
-**layout scale** block at the top.  It routes this file's LVGL position, size
-and padding calls through ×1.28 (x) and ×1.25 (y), and maps each font one size
-up.  Every coordinate in the file is still in the S3's 800 × 480 units.
-
-That keeps the two files in step.  Diff them, and the only differences are the
-scale block, the hardware layer and the controller, each marked **(P4)**.  To
-port a change to the S3 UI, copy the changed function across.
+This board's own parts — the scale block, the hardware layer and the
+controller — are each marked **(P4)** in the file.
 
 ## The controller
 
@@ -223,8 +216,8 @@ Tests the controller code:
 
 | File | What it is |
 |------|------------|
-| `esp32_display_p4.ino` | Setup, the hub UART, the message dispatcher (the S3's, on P4 pins) |
-| `hub_display.cpp/.h` | The UI: the S3's, scaled, with the controller added |
+| `esp32_display_p4.ino` | Setup, the hub UART, the message dispatcher |
+| `hub_display.cpp/.h` | The UI, in 800 × 480 design units scaled to the panel, with the controller |
 | `board_p4.cpp/.h` | Panel (MIPI-DSI, EK79007), backlight, GT911 touch |
 | `usb_pad.cpp/.h` | USB host: finds the controller and reads it, on core 0 |
 | `pad_reports.h` | Report layouts, per controller family (pure C++) |

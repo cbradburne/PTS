@@ -26,7 +26,7 @@ import os, sys, pathlib, re
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 REPO = pathlib.Path(__file__).resolve().parent.parent
 
-SRC = REPO / "firmware/esp32_display/hub_display.cpp"
+SRC = REPO / "firmware/esp32_display_p4/hub_display.cpp"
 src = SRC.read_text()
 
 # What lv_font_montserrat_* actually contains.

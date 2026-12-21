@@ -10,7 +10,7 @@ one; the PC app, the web app and the mount's own screen did.
    byte [10], and a display reads a six-byte UPDATE_CAM (an older hub) the same.
 2. What a press does is shared/disp_run.h, compiled here — and the same cases
    run through the web app's own toggleRun() in node must come out the same.
-3. Both displays draw it from the same code: one size and one row with FOCUS,
+3. The display draws it: one size and one row with FOCUS,
    CLEAR and SET together on the centre line and RUN over the PAN / TILT stick
    (2026-12-04; the web app's row is CLEAR, RUN, SET); at rest a colour and an
    icon each (2026-12-03), armed and running in the web app's colours, read
@@ -34,13 +34,11 @@ UART = (SHARED / "disp_uart.h").read_text()
 WEB = (SHARED / "web_app.h").read_text()
 HUB = (REPO / "firmware/esp32_hub_eth/esp32_hub_eth.ino").read_text()
 DISPLAYS = {
-    "S3": REPO / "firmware/esp32_display",
     "P4": REPO / "firmware/esp32_display_p4",
 }
 SRC = {k: (d / "hub_display.cpp").read_text() for k, d in DISPLAYS.items()}
 HDR = {k: (d / "hub_display.h").read_text() for k, d in DISPLAYS.items()}
-INO = {"S3": (DISPLAYS["S3"] / "esp32_display.ino").read_text(),
-       "P4": (DISPLAYS["P4"] / "esp32_display_p4.ino").read_text()}
+INO = {"P4": (DISPLAYS["P4"] / "esp32_display_p4.ino").read_text()}
 TMP = pathlib.Path(tempfile.mkdtemp())
 
 
@@ -111,7 +109,7 @@ for k in DISPLAYS:
     assert "uint8_t run = DISP_RUN_UNKNOWN" in HDR[k] and \
            re.search(r"uint8_t\s+run\s+= DISP_RUN_UNKNOWN;", HDR[k]), \
         f"the {k} display's run does not start unknown"
-print("   both displays read six bytes as 'unknown', not 'idle'  OK")
+print("   the display reads six bytes as 'unknown', not 'idle'  OK")
 
 # ---- 2. what a press does: shared/disp_run.h, against the web app -------------
 print("\n2. what a press does — shared/disp_run.h, compiled here:")
@@ -263,9 +261,8 @@ console.log(JSON.stringify(out));
             assert gpl == wpl, f"{c}: the display sends {gpl}, the web app {wpl}"
     print(f"   {len(CASES)} of {len(CASES)} the same as the phone's Run            OK")
 
-# ---- 3. drawn the same on both displays, as the web app draws it ---------------
-print("\n3. the row, on both displays:")
-RUN_CODE = {}
+# ---- 3. drawn as the web app draws it -------------------------------------------
+print("\n3. the row:")
 for k, src in SRC.items():
     code = code_only(src)
     assert '#include "../shared/disp_run.h"' in src, f"the {k} display decides for itself"
@@ -320,17 +317,8 @@ for k, src in SRC.items():
         f"{k}: RUN (y={box['run'][1]}..{box['run'][1] + box['run'][3]}) runs into the stick's " \
         f"label at y={label_y}"
     assert box["set"][0] + box["set"][2] < jx, f"{k}: SET runs into the PAN / TILT stick at x={jx}"
-    # The code that decides and draws RUN, for the parity check below.
-    start = src.index("// ── RUN — the web app's and the PC app's")
-    RUN_CODE[k] = src[start:src.index("\n}\n", src.index("static void ev_detail_run(")) + 3]
-    # ...and the row's looks and the helpers that build and colour it.
-    start = src.index("// The detail screen's action row")
-    RUN_CODE[k] += src[start:src.index("\n}\n", src.index("static lv_obj_t *make_action_button(")) + 3]
     print(f"   {k}: FOCUS | CLEAR SET | RUN, {sizes['run'][0]}x{sizes['run'][1]}, the pair on "
           f"x=400, RUN over the stick on x={run_centre:.0f}  OK")
-assert RUN_CODE["S3"] == RUN_CODE["P4"], \
-    "the two displays' RUN code has drifted apart — port the change to both"
-print("   the same RUN code in both files                    OK")
 
 # The colours: the web app's stylesheet, resolved, against the display's looks.
 css_var = dict(re.findall(r"--([a-z0-9-]+):\s*(#[0-9a-fA-F]{3,6})", WEB))
@@ -371,7 +359,7 @@ want = {
     "DET_LOOK_CLEAR": {**base, **css_rule(".ctrl-btn.clear-armed")},
     "DET_LOOK_RUNNING": css_rule(".cam-btn.running"),
 }
-src = SRC["S3"]
+src = SRC["P4"]
 CDEF = {n: int(v, 16) for n, v in re.findall(r"^#define\s+(C_[A-Z0-9_]+)\s+0x([0-9A-Fa-f]+)",
                                              src, re.M)}
 for look, w in want.items():
@@ -391,7 +379,7 @@ print("   rest, armed SET, armed CLEAR, running: the web app's colours   OK")
 # grey buttons alike ("too dull / boring / similar").  The states above stay the
 # web app's.  FOCUS, the fourth, became the Positions screen's crosshair, bare
 # (test_display_focus_button.py).
-def look(name, src=SRC["S3"]):
+def look(name, src=SRC["P4"]):
     mm = re.search(rf"static const BtnLook {name}\s*=\s*\{{\s*([^}}]+)\}};", src)
     assert mm, f"no {name}"
     vals = [v.strip() for v in mm.group(1).split(",")]

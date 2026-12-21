@@ -31,8 +31,8 @@
  *   Partition Scheme : 8M with spiffs (3MB APP/1.5MB SPIFFS)
  *   PSRAM            : Disabled          <-- NOT "OPI PSRAM"
  *
- * That last one is the trap.  The mounts and the 7" display are also "ESP32S3
- * Dev Module" but need OPI PSRAM, and the IDE remembers the setting per board
+ * That last one is the trap.  The mounts are also "ESP32S3 Dev Module" but
+ * need OPI PSRAM, and the IDE remembers the setting per board
  * type, not per sketch — so opening this straight after flashing a mount leaves
  * PSRAM enabled on a module that has none.  Naming the satellite means editing
  * SAT_NAME below, since the IDE has no way to pass the build flag build.sh uses.

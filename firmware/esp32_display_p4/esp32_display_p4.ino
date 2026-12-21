@@ -1,10 +1,9 @@
 /*
  * esp32_display_p4.ino — the hub display on a Waveshare ESP32-P4-WIFI6-Touch-LCD-7B
  *
- * The S3 display's firmware (firmware/esp32_display) on the 1024 × 600 P4 board:
- * the same job — draw what the hub sends over UART, send back what is touched —
- * plus a game controller in the USB-A port, driving a camera as the PC app's
- * joystick does.  No WiFi, no ESP-NOW (the board's ESP32-C6 is left asleep).
+ * Draws what the hub sends over UART and sends back what is touched, plus a
+ * game controller in the USB-A port, driving a camera as the PC app's joystick
+ * does.  No WiFi, no ESP-NOW (the board's ESP32-C6 is left asleep).
  *
  * UART wiring (3 wires, the 12-pin header P1 along the bottom edge):
  *   P1 pin 6  GPIO47 (TX)  →  hub GPIO44 (its RX, DISP_RX_PIN)

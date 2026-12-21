@@ -1,6 +1,6 @@
 /*
  * lv_conf.h — SHARED LVGL v9 configuration for both LVGL boards:
- *   - esp32_display        (Waveshare 7" 800×480, hub touchscreen)
+ *   - esp32_display_p4     (Waveshare 7" 1024×600, hub touchscreen)
  *   - esp_mount_amoled175  (1.75" 466×466 round AMOLED, mount bridge)
  *
  * This file sits next to the lvgl/ library folder, which is where LVGL's
@@ -9,7 +9,7 @@
  * anyone who clones the repo and copies libraries/ into their Arduino dir.
  *
  * Union of both boards' needs: fonts used by either UI, 16-bit colour,
- * 192 KB pool (fits both — the S3s keep their frame buffers in PSRAM).
+ * 192 KB pool (fits both — each keeps its frame buffer in PSRAM).
  */
 
 #if 1 /* Set to 0 to disable this configuration */

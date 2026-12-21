@@ -1,10 +1,11 @@
 /*
  * usb_pad.cpp — reads one USB game controller through ESP-IDF's USB host library.
  *
- * Built from firmware/shared/usb_pad_probe.h (the S3 display's probe): the same
- * transfers and the same start-up packets, cut down to one controller and to
- * the one interface it is read through, and printing only what an operator
- * needs — what was plugged in, and whether it is being read.
+ * Cut down from a probe written for an earlier display, which printed
+ * everything a controller sends: the same transfers and the same start-up
+ * packets, for one controller and the one interface it is read through,
+ * printing only what an operator needs — what was plugged in, and whether it
+ * is being read.
  *
  * Three families need a word from the host before they send anything, and get it:
  *   - Xbox One / Series (GIP): the power-on packet, and an acknowledgement each
@@ -528,7 +529,7 @@ static void client_cb(const usb_host_client_event_msg_t *msg, void *) {
 
 // ---- the port itself ------------------------------------------------------------------
 // What the high-speed port's own register says, printed when it changes, as the
-// S3's USB probe did.  It is the one view below the USB conversation: whether
+// full probe did.  It is the one view below the USB conversation: whether
 // anything is attached at all, and the levels on D+ and D-.  A device with
 // power pulls one of them up the moment it is plugged in, so this tells
 // "no power to it, or not reaching the chip" from "it is there and would not

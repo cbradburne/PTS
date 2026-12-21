@@ -26,7 +26,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 REPO = pathlib.Path(__file__).resolve().parent.parent
 
 WEB  = (REPO / "firmware/shared/web_app.h").read_text()
-DISP = (REPO / "firmware/esp32_display/hub_display.cpp").read_text()
+DISP = (REPO / "firmware/esp32_display_p4/hub_display.cpp").read_text()
 INO  = (REPO / "firmware/teensy41_mount/teensy41_mount.ino").read_text()
 
 # ---- 1. the mount's rule, which everything else depends on -----------------

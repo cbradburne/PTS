@@ -31,7 +31,7 @@
       <tr><td><strong>Hub</strong> — wired</td><td>Waveshare ESP32-S3-ETH (W5500): Ethernet and satellites</td><td><code>firmware/esp32_hub_eth</code>, target <code>hubeth</code></td></tr>
       <tr><td><strong>Hub</strong> — simple kit</td><td>Seeed Studio XIAO ESP32S3: WiFi only, no satellites</td><td><code>firmware/esp32_hub_eth</code>, target <code>hub</code></td></tr>
       <tr><td><strong>Satellite</strong></td><td>Waveshare ESP32-S3-ETH (W5500)</td><td><code>firmware/esp32_satellite</code></td></tr>
-      <tr><td><strong>Hub display</strong></td><td>Waveshare ESP32-S3 Touch LCD 7″ (800×480, LVGL 9)</td><td><code>firmware/esp32_display</code></td></tr>
+      <tr><td><strong>Hub display</strong></td><td>Waveshare ESP32-P4-WIFI6-Touch-LCD-7B, 7″ (1024×600, LVGL 9), game controller on its USB-A port</td><td><code>firmware/esp32_display_p4</code>, target <code>p4display</code></td></tr>
       <tr><td><strong>Mount bridge</strong></td><td>Waveshare ESP32-S3 Touch AMOLED 1.75″ (466×466 round, LVGL 9)</td><td><code>firmware/esp_mount_amoled175</code></td></tr>
       <tr><td><strong>Motion controller</strong></td><td>Teensy 4.1 @ 600 MHz, TMC2209 ×4, TeensyStep4</td><td><code>firmware/teensy41_mount</code></td></tr>
     </table>
@@ -49,7 +49,7 @@
     against the pinned libraries — board FQBNs are baked in, so there's no
     Tools-menu state to get wrong:</p>
     <pre><code>tools/build.sh                      # compile every target
-tools/build.sh hubeth display       # compile a subset
+tools/build.sh hubeth p4display     # compile a subset
 tools/build.sh flash hubeth [port]  # compile + upload one target
 tools/build.sh flash hub [port]     # the same hub firmware, for the XIAO</code></pre>
     <p>Both hubs run <strong>one firmware</strong>. Built for the XIAO it leaves

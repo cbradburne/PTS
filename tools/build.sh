@@ -3,7 +3,7 @@
 #
 # USAGE
 #   tools/build.sh                    compile the default targets (* below)
-#   tools/build.sh hub display        compile only the targets named
+#   tools/build.sh hub p4display      compile only the targets named
 #   tools/build.sh flash hub [port]   compile and upload one target.  The port
 #                                     is found by itself when one board is
 #                                     plugged in; with several, name it.
@@ -14,14 +14,12 @@
 #   hubeth     *  the hub, wired: Waveshare ESP32-S3-ETH.  Same source as hub
 #   hubdemo       the XIAO hub with five made-up mounts and stored positions,
 #                 for screenshots without a rig.  Flash hub to go back
-#   display    *  the 7" hub display: Waveshare ESP32-S3-Touch-LCD-7
-#   p4display  *  the P4 hub display: Waveshare ESP32-P4-WIFI6-Touch-LCD-7B
+#   p4display  *  the hub display: Waveshare ESP32-P4-WIFI6-Touch-LCD-7B
 #   amoled     *  a mount's AMOLED bridge board (radio, camera Bluetooth)
 #   sat        *  a satellite: Waveshare ESP32-S3-ETH
 #   teensy     *  a mount's Teensy 4.1, on our patched TeensyStep4
 #   teensyts3  *  the same mount on TeensyStep 3, for bench tests only
 #                 (firmware/teensy41_mount_ts3/README.md)
-#   usbprobe      the USB controller test on its own, on the 7" display
 #   bench         ESP-NOW bench test, sending end: an amoled board
 #   benchrx       ESP-NOW bench test, receiving end: a hubeth-type board.
 #                 One sketch; set each board's role over serial (role tx/rx)
@@ -46,9 +44,6 @@
 #     CAM_REPLAY_MS=0        no replay of the camera's status
 #     CAM_PAIR_KEEP_WIFI=1   keep WiFi on while pairing a camera (a diagnostic)
 #     UI_PROFILE=1 or 2      screen timings in the health report (temporary)
-#   display:
-#     USB_PAD_PROBE=1        the USB controller test beside the screen.  A test
-#                            build, into .build/display-usbprobe
 #   p4display:
 #     CHIP=prev3             a P4 older than silicon v3.00 (default: v3.x).
 #                            The wrong one flashes, then restarts endlessly
@@ -113,7 +108,6 @@ esac
 # ENABLED and "cdc" is DISABLED — so "default" is right here and would be wrong
 # on FQBN_HUBETH.
 FQBN_HUB="esp32:esp32:XIAO_ESP32S3:USBMode=hwcdc,CDCOnBoot=default,PartitionScheme=default_8MB,FlashSize=8M"
-FQBN_DISPLAY="esp32:esp32:esp32s3:CDCOnBoot=cdc,FlashSize=16M,PartitionScheme=default_8MB,PSRAM=opi"
 FQBN_AMOLED="esp32:esp32:esp32s3:CDCOnBoot=cdc,FlashSize=16M,PartitionScheme=default_8MB,PSRAM=opi"
 # Waveshare ESP32-S3-ETH.  GPIO33-37 are broken out on this board, so the module
 # is NOT octal-PSRAM; PSRAM stays disabled until the exact variant is confirmed.
@@ -143,11 +137,6 @@ out_for() {
     if [ -n "${BLE_VERBOSE:-}" ] && [ "$1" = "amoled" ]; then
         echo "$OUT/$1-dbg"; return
     fi
-    # The USB probe build of the display is a test: its own directory, so the
-    # binary that ships is never one rebuilt over it.
-    if [ -n "${USB_PAD_PROBE:-}" ] && [ "$1" = "display" ]; then
-        echo "$OUT/$1-usbprobe"; return
-    fi
     # The two P4 revisions are two different cores, so two directories.
     if [ "$1" = "p4display" ] && [ "$P4_VARIANT" = "prev3" ]; then
         echo "$OUT/$1-prev3"; return
@@ -159,7 +148,6 @@ sketch_for() {
     case "$1" in
         hub)     echo "$REPO/firmware/esp32_hub_eth" ;;   # one hub firmware, two boards
         hubdemo) echo "$REPO/firmware/esp32_hub_eth" ;;
-        display) echo "$REPO/firmware/esp32_display" ;;
         amoled)  echo "$REPO/firmware/esp_mount_amoled175" ;;
         bench)   echo "$REPO/firmware/espnow_bench" ;;
         benchrx) echo "$REPO/firmware/espnow_bench" ;;
@@ -170,7 +158,6 @@ sketch_for() {
         # tests: firmware/teensy41_mount_ts3/README.md.
         teensyts3) echo "$REPO/firmware/teensy41_mount_ts3" ;;
         p4display) echo "$REPO/firmware/esp32_display_p4" ;;
-        usbprobe) echo "$REPO/firmware/usb_pad_probe" ;;
         *)       echo "" ;;
     esac
 }
@@ -186,7 +173,6 @@ fqbn_for() {
     case "$1" in
         hub)     echo "$FQBN_HUB" ;;
         hubdemo) echo "$FQBN_HUB" ;;
-        display) echo "$FQBN_DISPLAY" ;;
         amoled)  echo "$FQBN_AMOLED" ;;
         # Same board as a mount BRIDGE, so the fault it hunts is the fault the
         # rig has — but no display, no Teensy, no protocol.  This is the board
@@ -203,9 +189,6 @@ fqbn_for() {
         teensy)  echo "$FQBN_TEENSY" ;;
         teensyts3) echo "$FQBN_TEENSY" ;;
         p4display) echo "$FQBN_P4DISPLAY" ;;
-        # The USB controller test, on its own: the display's board, so the same
-        # settings.  See shared/usb_pad_probe.h.
-        usbprobe) echo "$FQBN_DISPLAY" ;;
     esac
 }
 
@@ -302,13 +285,6 @@ props_for() {
     # as before.  Default 1.  The log's HUB NET line says "nothing counted".
     #   HUB_NET_COUNT=0 tools/build.sh flash hubeth
     [ -n "${HUB_NET_COUNT:-}" ] && _f="$_f -DHUB_NET_COUNT=${HUB_NET_COUNT}"
-    # USB_PAD_PROBE=1 builds the display with the USB controller test running
-    # beside the screen (shared/usb_pad_probe.h), into .build/display-usbprobe.
-    # A test, never the build that ships:
-    #   USB_PAD_PROBE=1 tools/build.sh flash display <port>
-    case "$1" in
-        display) [ -n "${USB_PAD_PROBE:-}" ] && _f="$_f -DUSB_PAD_PROBE=${USB_PAD_PROBE}" ;;
-    esac
     # The P4 display's options (firmware/esp32_display_p4/board_p4.h):
     #   DISPLAY_FLIP=0     the picture not turned 180° (it is, by default)
     #   TOUCH_MIRROR_XY=0  if taps land in the diagonally opposite corner
@@ -432,7 +408,7 @@ if [ "${1:-}" = "flash" ]; then
         --input-dir "$(out_for "$t")" -p "$port" "$(sketch_for "$t")"
 fi
 
-targets="${*:-hub hubeth display p4display amoled sat teensy teensyts3}"
+targets="${*:-hub hubeth p4display amoled sat teensy teensyts3}"
 fails=""
 for t in $targets; do
     compile_one "$t" || fails="$fails $t"

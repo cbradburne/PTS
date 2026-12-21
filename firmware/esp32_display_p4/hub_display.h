@@ -2,8 +2,7 @@
 /*
  * hub_display.h — LVGL display interface, Waveshare ESP32-P4-WIFI6-Touch-LCD-7B
  *
- * The S3 display's interface (firmware/esp32_display/hub_display.h) unchanged:
- * the same screens and the same calls from the sketch.  The P4's hardware is
+ * The screens, and the calls the sketch makes into them.  The P4's hardware is
  * board_p4.h; its USB controller is usb_pad.h.
  *
  * Required Arduino library: lvgl (v9.x), with the repo's libraries/lv_conf.h.
@@ -74,7 +73,7 @@ void hub_ui_notify_pair_conflict(uint8_t cam, const uint8_t *new_mac,
                                  const uint8_t *old_mac);
 
 // Raw display→hub UART send (pairing decisions / table requests).
-// Implemented by the sketch (esp32_display.ino).
+// Implemented by the sketch (esp32_display_p4.ino).
 void disp_send_raw(uint8_t type, const uint8_t *payload, uint8_t len);
 
 
