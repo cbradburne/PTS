@@ -69,7 +69,8 @@ copy was made.
   will not show up on a machine where nothing can be installed. The browser
   asks whether the page may use the camera; allowed on every visit, the page
   starts the same camera on its own next time. **Picture** chooses another, or
-  plays a recording of the multiview instead.
+  plays a recording of the multiview, to try the tracker out: a recording never
+  moves a mount. Changing the picture lets every camera go.
 - **A browser with WebGPU**, so the detector runs on the graphics chip: Chrome
   or Edge, or Safari on macOS 26 or later. The chip at the top shows which:
   "graphics chip · RTMO-s", or "processor" (much slower), with a note saying
@@ -86,15 +87,18 @@ copy was made.
   placed from the shoulders), the hold box and, when it is following someone,
   what it would do: "Would pan left", "Holding". "Searching" counts the
   seconds since the person was last seen; after 2 s it gives up ("Lost").
+  "Picture frozen" does the same for a window that has shown exactly the same
+  picture, to the last pixel, for half a second: the feed has stopped, and
+  nobody can be picked there until it moves again.
 - **Click a person** in a tile to follow them, or **Follow centre** to take the
   person nearest the aim point. **Release** (or **Release all**) stops.
 - **Layout** sets the multiview: each quadrant is one large window or four
   small ones (the ATEM's 4, 7, 10, 13 and 16 views), which window is which PTS
   camera, and Preview and Program, which are never tracked. Below that:
   Border trim and Label strip (what is cut off each window), Head height
-  (where the head is aimed), Hold box, Rounds (per second) and Detector:
-  **RTMO-s** finds more, **RTMO-t** is faster. Everything is saved in this
-  browser.
+  (where the head is aimed), Hold box, Rounds (per second; below 4 the tracker
+  only watches) and Detector: **RTMO-s** finds more, **RTMO-t** is faster.
+  Everything is saved in this browser.
 
 The defaults are the rig's multiview: Preview and Program large across the
 top, eight small windows below, window 3 is PTS 1 through window 7 is PTS 5.
@@ -128,19 +132,30 @@ the aim point, no faster than the mount's speed preset allows and slow enough
 to stop in time, until the head is back at the aim point. **Speed** on each
 tile is the PC app's CV window gain: 20 there is 2.0 here. Taking someone new
 takes the camera from a look-at subject at once, as a pick on the PC app does.
+Taken while the camera is on its way to a stored position, the tracker's first
+move ends that journey, slider and zoom included, as the joystick's does.
 
 **Who has the camera.** The hub moves a camera for the tracker only while it
 holds it for it: from the moment someone picks a person on that camera (or
 switches Move mounts on while it follows someone) until the tracker has
-finished with it. Moving that camera any other way takes it back at once,
-from anywhere: a jog (a zoom too, which stops the pan and tilt) from a phone,
-the PC app, a hub display or OSC; a stored position; a look-at subject; a
+finished with it. Moving that camera any other way takes it back at once, from
+anywhere: a jog (a zoom too, which stops the pan and tilt) from a phone, the PC
+app, a hub display or OSC; a recall of a stored position; a look-at subject; a
 slide; a run started or stopped; E-STOP; homing. The tracker's tile then says
 **Released** and why, "sent to a position from the web app" say, and nothing
 more of the tracker's reaches that mount until someone picks a person on it
-again. A speed change, a stored position, a camera setting: none of these
-takes it back. The mount moves at the speed preset it is on, as the hub knows
-it, so a speed changed anywhere applies to the tracker's moves at once.
+again. Changing its speed, storing a position, a camera setting: none of these
+takes it back. Each move is worked out for the speed preset the mount is on and
+runs at that one, so when someone changes the preset the head goes on at the
+speed it had, and the tracker works with the new one within about a second.
+
+**Two trackers at once**, in two windows or on two computers, each opened from
+a hub's page of its own: a camera belongs to the one that took it. The other's
+pick is refused, "another tracker has it", until the first releases the person,
+switches Move mounts off or closes. Closing one lets go of its own cameras and
+leaves the other's alone, and one whose page has gone without a word (the
+computer lost power, say) does not keep them: once the hub notices, the next
+pick takes the camera.
 
 **CV Track on the PC app.** The PC app's CV Track tells the hub when it starts
 on a camera, and keeps telling it every second while it runs. The tracker loses
@@ -155,14 +170,17 @@ older hub ignores what it says, so the camera goes to whichever tracker moved
 it last.
 
 What stops it: **Release**, **Release all**, **Move mounts** off, **Esc**,
-**Stop all** on the hub's page; someone else moving the camera; the person
-lost for 0.35 s; the tracker's window hidden (covered, minimised), until it is
-in view again; the hub's page not answering for a second; either page
-closing. A move that takes more than a quarter of a second to get from the
-tracker to the hub's page (the computer stalled) is dropped, not sent late; a
-stop is sent however late. And whatever happens to the pages, the computer or
-the network, a mount stops by itself half a second after the last move it was
-sent.
+**Stop all** on the hub's page; someone else moving the camera; the person lost
+for 0.35 s, or their window's picture frozen for half a second; no picture
+arriving from the capture device; another picture chosen; fewer than 4
+detection rounds a second, too few to steer by (the badge at the top says so,
+and moves start again when there are enough); the tracker's window hidden
+(covered, minimised), until it is in view again; the hub's page not answering
+for a second; either page closing. A move that takes more than a quarter of a
+second to get from the tracker to the hub's page (the computer stalled) is
+dropped, not sent late; a stop is sent however late. And whatever happens to
+the pages, the computer or the network, a mount stops by itself half a second
+after the last move it was sent.
 
 When the tracker's window closes, and on Stop all, every camera goes back to
 the hub. While the tracker is only hidden, or the hub's page cannot reach the

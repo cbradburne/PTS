@@ -13,7 +13,7 @@ import { Config } from './layout.js';
 import { Engine } from './engine.js';
 import { Detector, MODELS, DEFAULT_MODEL } from './detect.js';
 import { keepPage, openedFromCopy } from './offline.js';
-import { Mover, GAIN_MIN, GAIN_MAX } from './drive.js';
+import { Mover, blindness, GAIN_MIN, GAIN_MAX, MIN_ROUNDS_PER_S } from './drive.js';
 import { Link, BEAT_MS } from './link.js';
 
 const $ = (s, el = document) => el.querySelector(s);
@@ -61,7 +61,7 @@ const link = new Link({
   log,
 });
 const mover = new Mover({
-  send: (cam, jog) => link.jog(cam, jog),
+  send: (cam, jog, pt) => link.jog(cam, jog, pt),
   take: cam => link.take(cam),
   letGo: cam => link.letGo(cam),
   log,
@@ -72,9 +72,16 @@ try {
 } catch (e) { /* none kept */ }
 
 const linkView = () => ({ ok: link.ok(), hub: link.hub, mounts: link.mounts });
-const visible = () => document.visibilityState !== 'hidden';
-function settle() { mover.settle(engine.followers, linkView(), visible(), engine.now()); }
-engine.afterRound = now => mover.round(engine.followers, linkView(), visible(), now);
+const hidden = () => document.visibilityState === 'hidden';
+engine.watching = () => !hidden();
+// Why this page cannot see well enough to move a mount, or '' (drive.js).
+function blind() {
+  const track = src.stream && src.stream.getVideoTracks()[0];
+  return blindness({ hidden: hidden(), kind: src.kind, slow: engine.slow,
+                     live: !!track && track.readyState === 'live' && !track.muted && video.readyState >= 2 });
+}
+function settle() { mover.settle(engine.followers, linkView(), blind(), engine.now()); }
+engine.afterRound = now => mover.round(engine.followers, linkView(), blind(), now);
 
 function arm(on) {
   mover.arm(on, engine.now());
@@ -121,6 +128,9 @@ function showSource(open) {
 }
 
 function stopSource() {
+  // Whoever was being followed was in the old picture: in the new one the same
+  // place is somebody else, and nobody picked them.
+  if (src.kind) engine.release(null, 'the picture was changed');
   if (src.stream) for (const t of src.stream.getTracks()) t.stop();
   src.stream = null;
   if (src.objectUrl) URL.revokeObjectURL(src.objectUrl);
@@ -194,8 +204,11 @@ async function useCamera(deviceId) {
       if (src.stream !== stream) return;
       src.error = src.name + ' stopped sending pictures. Is it still plugged in?';
       showSource(true);
+      settle();
       renderStatus();
     });
+    for (const ev of ['mute', 'unmute'])       // the browser says none are coming, or are again
+      track.addEventListener(ev, () => { if (src.stream === stream) { settle(); renderStatus(); } });
     video.srcObject = stream;
     await video.play();
     store.set(KEY_CAMERA, JSON.stringify({ id: track.getSettings().deviceId || deviceId, label: src.name }));
@@ -310,7 +323,15 @@ function mode() {
   if (!link.ok()) return ['bad', 'Hub link not answering', 'The hub’s page that opened this one is not answering: is it still open?'];
   if (!link.hub) return ['bad', 'Hub not connected', 'The hub’s page is open but not connected to the hub.'];
   if (!mover.armed) return ['ok', 'Linked · mounts still', 'Linked to the hub. Switch Move mounts on to let the cameras that are following someone move.'];
-  if (!visible()) return ['watch', 'Mounts paused', 'This page is hidden, so it moves nothing until it is in view again.'];
+  switch (blind()) {
+    case 'hidden': return ['watch', 'Mounts paused', 'This page is hidden, so it moves nothing until it is in view again.'];
+    case 'recording': return ['watch', 'Recording · mounts still',
+      'The people in a recording are not in the room, so nothing moves. Choose the capture device under Picture.'];
+    case 'picture': return ['bad', 'No picture · mounts still', 'No picture is arriving, so nothing moves. See Picture.'];
+    case 'slow': return ['bad', 'Too slow · mounts still',
+      `Steering a mount takes at least ${MIN_ROUNDS_PER_S} detection rounds a second, and this page is managing ${engine.pace.toFixed(1)}. ` +
+      'In Layout, raise Rounds or choose the smaller detector.'];
+  }
   return ['go', 'Moving mounts', 'The cameras following someone move. Esc, or Move mounts, stops them.'];
 }
 
@@ -421,8 +442,8 @@ function renderTiles(s) {
 
 function stateText(c) {
   if (c.state === 'following') return 'Following';
-  if (c.state === 'searching') return 'Searching ' + c.lost_for.toFixed(1) + ' s';
-  if (c.state === 'lost') return 'Lost · given up';
+  if (c.state === 'searching') return (c.frozen ? 'Picture frozen ' : 'Searching ') + c.lost_for.toFixed(1) + ' s';
+  if (c.state === 'lost') return c.frozen ? 'Picture frozen · given up' : 'Lost · given up';
   return c.note ? 'Released' : 'Not following';
 }
 

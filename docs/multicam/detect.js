@@ -125,6 +125,17 @@ export function unpack(picture, dets, kps, n, minScore = BOX_MIN_SCORE) {
   return out.map(onePerPerson);
 }
 
+// Which windows of a packed picture show exactly what they did the round
+// before. `now` and `was` are the two rounds' pixels, one number each, S to a
+// row. A live window differs within a few pixels, so this costs next to nothing.
+export function unchanged(picture, now, was, S) {
+  return picture.members.map(m => {
+    for (let y = m.dy; y < m.dy + m.dh; y++)
+      for (let i = y * S, end = i + m.dw; i < end; i++) if (now[i] !== was[i]) return false;
+    return true;
+  });
+}
+
 // Strongest first; a box overlapping one already kept by more than NMS_IOU is
 // the same person again.
 function onePerPerson(people) {
@@ -272,16 +283,19 @@ export class Detector {
       ? new OffscreenCanvas(S, S) : Object.assign(document.createElement('canvas'), { width: S, height: S });
     this.g = this.canvas.getContext('2d', { willReadFrequently: true });
     this.input = new Float32Array(3 * S * S);
+    this.last = [];                    // the last round's pixels, each packed picture's
+    this.same = [];                    // for each of the last round's rects: exactly as the round before
   }
 
   get name() { return this.model.name; }
 
   // People in each of `rects` ([x, y, w, h] in the frame) of `frame` (any
-  // image the canvas can draw), in each rect's own pixels.
+  // image the canvas can draw), in each rect's own pixels. Then `same` says
+  // which of them showed exactly the last round's picture (follow.js, FROZEN_S).
   async detect(frame, rects) {
     const S = this.model.size, g = this.g, f = this.input, n = S * S;
-    const out = rects.map(() => []);
-    for (const picture of packPlan(rects.map(r => [r[2], r[3]]), S, S)) {
+    const out = rects.map(() => []), same = rects.map(() => false), last = [];
+    for (const [k, picture] of packPlan(rects.map(r => [r[2], r[3]]), S, S).entries()) {
       g.fillStyle = `rgb(${PAD_GREY},${PAD_GREY},${PAD_GREY})`;
       g.fillRect(0, 0, S, S);
       for (const m of picture.members) {
@@ -289,6 +303,11 @@ export class Detector {
         g.drawImage(frame, x, y, w, h, 0, m.dy, m.dw, m.dh);
       }
       const d = g.getImageData(0, 0, S, S).data;
+      const pixels = new Uint32Array(d.buffer), was = this.last[k];
+      const where = JSON.stringify(picture.members.map(m => rects[m.i]));
+      if (was && was.where === where)
+        unchanged(picture, pixels, was.pixels, S).forEach((v, j) => { same[picture.members[j].i] = v; });
+      last.push({ where, pixels });
       for (let i = 0; i < n; i++) {          // BGR planes, 0-255: as RTMO was trained
         f[i] = d[4 * i + 2]; f[n + i] = d[4 * i + 1]; f[2 * n + i] = d[4 * i];
       }
@@ -298,6 +317,8 @@ export class Detector {
         out[picture.members[j].i] = people;
       });
     }
+    this.last = last;
+    this.same = same;
     return out;
   }
 }

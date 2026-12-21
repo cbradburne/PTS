@@ -21,6 +21,12 @@ WHAT THIS TEST IS PROTECTING.
                             someone far away
   gone                      searching at once; given up after the PC tracker's
                             time; found again before that, and it carries on
+  a frozen picture          exactly the same for FROZEN_S, and the person in it
+                            counts as gone since it last changed: the mount is
+                            stopped the same round (it would run on towards
+                            someone it can never reach), given up at the usual
+                            time, followed again if it moves before; two new
+                            pictures a second are enough
   hold or move              each axis for itself, as the PC tracker: hold until
                             the head leaves the box, then move until it is back
                             within the arrival margin; a hold box of 0 always
@@ -126,13 +132,37 @@ out.hold.err = f.err.slice();
 f.hold = 0;
 out.hold.zero = [0, 1, 2].map(i => at(f, 1, 1, 6 + i));
 out.hold.snap = f.snapshot();
+
+// 6. a frozen picture: the last thing it showed, over and over
+const D = await import(process.argv[4]);
+const right = person(TX + 200, TY);                       // someone to pan towards
+const show = (f, t, same) => { f.update([right], W, H, THIRD, F.HOLD_FRACTION, t, same); return [f.state, f.frozen]; };
+out.FROZEN_S = F.FROZEN_S;
+f = new F.Follower();
+out.frozen = { first: show(f, 100, true) };               // nothing before it to be the same as
+f.pickAt(TX + 200, TY + 50);
+let d = new D.Drive();
+out.frozen.rounds = [];
+for (let i = 1; i <= 24; i++) {                           // 10 rounds a second, all of them that first picture
+  const t = 100 + i / 10, st = show(f, t, true), jog = d.round(f, [5, 5], t);
+  out.frozen.rounds.push([i, ...st, Math.round(f.lostFor * 10) / 10, jog && Math.sign(jog[0]), f.moving.some(Boolean)]);
+}
+out.frozen.snap = f.snapshot().frozen;
+out.frozen.after = show(f, 103, false);                   // moving again, too late
+f = follower([right], F.HOLD_FRACTION, 200); f.pickAt(TX + 200, TY + 50);
+out.frozen.back = [show(f, 200.6, true), show(f, 200.7, false), f.lostFor];
+f = follower([right], F.HOLD_FRACTION, 300); f.pickAt(TX + 200, TY + 50);
+let ever = false;                                         // two new pictures a second, 12 rounds of them
+for (let i = 1; i <= 60; i++) ever = show(f, 300 + i / 12, i % 6 !== 0)[1] || ever;
+out.frozen.slow = [ever, f.state];
 console.log(JSON.stringify(out));
 """
 
 with tempfile.TemporaryDirectory() as d:
     h = pathlib.Path(d) / "h.mjs"
     h.write_text(HARNESS)
-    r = subprocess.run(["node", str(h), (WEB / "follow.js").as_uri(), (WEB / "layout.js").as_uri()],
+    r = subprocess.run(["node", str(h), (WEB / "follow.js").as_uri(), (WEB / "layout.js").as_uri(),
+                        (WEB / "drive.js").as_uri()],
                        capture_output=True, text=True, timeout=60)
 assert r.returncode == 0, f"node failed:\n{r.stderr[:1500]}"
 J = json.loads(r.stdout)
@@ -207,5 +237,25 @@ snap = O["snap"]
 assert snap["state"] == "following" and snap["picked"] == 0 and snap["hold"] == 0, snap
 print("   each axis for itself; holds in the box, moves out of it until within the\n"
       "   arrival margin; 0 follows everything   OK")
+
+# ---- 6. a frozen picture ----------------------------------------------------------------
+print("\n6. a frozen picture:")
+Z = J["frozen"]
+assert J["FROZEN_S"] == 0.5 and Z["first"] == ["idle", False], (J["FROZEN_S"], Z["first"])
+for i, state, frozen, lost_for, jog, moving in Z["rounds"]:
+    if i < 5:
+        assert (state, frozen, jog, moving) == ("following", False, 1, True), Z["rounds"][i - 1]
+    elif i == 5:
+        assert (state, frozen, lost_for, jog, moving) == ("searching", True, 0.5, 0, False), \
+            f"the round that finds it frozen should stop the mount: {Z['rounds'][4]}"
+    else:
+        assert (state, frozen, jog, moving) == ("searching" if i < 20 else "lost", True, None, False), Z["rounds"][i - 1]
+assert Z["snap"] is True, "the page is not told"
+assert Z["after"] == ["lost", False], f"given up, it took whoever was there when the picture moved again: {Z['after']}"
+assert Z["back"] == [["searching", True], ["following", False], 0], f"moving again in time, it carries on: {Z['back']}"
+assert Z["slow"] == [False, "following"], f"two new pictures a second were called frozen: {Z['slow']}"
+print("   half a second of exactly the same picture: the mount stopped that round, the\n"
+      "   person given up at the usual time, followed again if it moves before; two new\n"
+      "   pictures a second are enough   OK")
 
 print("\nALL CHECKS PASSED")

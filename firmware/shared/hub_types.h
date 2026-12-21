@@ -29,4 +29,5 @@ struct RelayMsg {
 struct WsRxMsg {
     uint8_t  data[PKT_BUF_SIZE];
     uint16_t len;
+    uint32_t client;    // whose it is: AsyncWebSocketClient::id()
 };

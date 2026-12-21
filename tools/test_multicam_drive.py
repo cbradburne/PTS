@@ -26,17 +26,23 @@ WHAT THIS TEST IS PROTECTING.
                            jog, a zero one too, drops a look-at subject chosen
                            since); a link that has gone forgets, so no stop
                            arrives late when it comes back
-  when nothing moves       Move mounts off, no link, the hub not connected, the
-                           page hidden, a mount whose preset the hub has not
-                           said, a camera with no window: never a move, and a
-                           stop for a mount that was moving; between rounds
-                           (settle) only ever stops
+  when nothing moves       Move mounts off, no link, the hub not connected, a
+                           mount whose preset the hub has not said, a camera with
+                           no window, or a page that cannot see well enough
+                           (blindness(): hidden, playing a recording, no picture
+                           arriving, fewer than MIN_ROUNDS_PER_S rounds a
+                           second): never a move, and a stop for a mount that was
+                           moving; between rounds (settle) only ever stops
+  the preset               each jog goes with the pan/tilt preset it was worked
+                           out for: at another one its size means another speed
   the hub's hold           the hub moves a camera only while it holds it for
                            this page: taken before the first jog after a pick
                            (or Move mounts switched on), let go after the last
                            stop once finished with (released, given up, its
-                           window gone, Move mounts off), kept through a pause
-                           (hidden, no hub, no preset, no link); let go by the
+                           window gone, Move mounts off), at once whatever the
+                           page can see, but only once the hub can hear it: one
+                           left held is refused to another tracker; kept through
+                           a pause (hidden, no hub, no preset, no link); let go by the
                            hub, nothing more goes to it, a stop neither, until
                            someone picks again; a take that cannot go sends no
                            jog
@@ -116,6 +122,10 @@ for build in ("teensy41_mount", "teensy41_mount_ts3"):
     m = re.search(r"JOG_WATCHDOG_MS = (\d+);", mm)
     assert m and 0.5 < js_const("STOP_WORTH_S") <= 1.0 and int(m.group(1)) == 500, \
         f"{build}: a stop is worth sending only a little past the jog watchdog"
+    # Fewest rounds a second that steer: at a fifth more than its gap (engine.js,
+    # _pace) the page stops, well before the mounts would by themselves.
+    assert 1.2 / js_const("MIN_ROUNDS_PER_S") <= 0.7 * int(m.group(1)) / 1000, \
+        f"{build}: at MIN_ROUNDS_PER_S a mount stops by itself between one jog and the next"
     # The reason stops are rationed: a pan/tilt jog drops a held subject.
     ino = (REPO / "firmware" / build / f"{build}.ino").read_text()
     assert re.search(r"axis_mask == 0x03\)\s*\{.*?clearLaSubject\(\)", ino, re.S), \
@@ -258,74 +268,119 @@ const fol = (state, ex = 200, ey = 0, moving = [true, true], lostFor = 0, picks 
   ({ state, err: [ex, ey], moving, size: [W, 270], lostFor, picks });
 const mounts = { 1: { pt: 2, presets: null }, 2: { pt: 2, presets: null }, 3: { pt: 0, presets: null } };
 const LINK = { ok: true, hub: true, mounts };
-// What the hub's page is handed, in order: [cam, jog], [cam, 'take'], [cam, 'let-go']
+// What the hub's page is handed, in order: [cam, jog], [cam, 'take'], [cam, 'let-go'];
+// and the preset with each jog
 function rig({ take = () => true } = {}) {
-  const sent = [];
-  const m = new D.Mover({ send: (cam, jog) => { sent.push([cam, jog]); return true; },
+  const sent = [], pts = [], logs = [];
+  const m = new D.Mover({ send: (cam, jog, pt) => { sent.push([cam, jog]); pts.push(pt); return true; },
                           take: cam => { if (!take(cam)) return false; sent.push([cam, 'take']); return true; },
-                          letGo: cam => { sent.push([cam, 'let-go']); return true; } });
-  return { m, sent };
+                          letGo: cam => { sent.push([cam, 'let-go']); return true; }, log: t => logs.push(t) });
+  return { m, sent, pts, logs };
 }
 const o = {};
+// why the page cannot see well enough: the worst first
+const sees = { hidden: false, kind: 'camera', live: true, slow: false };
+o.blind = [{}, { slow: true }, { live: false }, { live: false, slow: true }, { kind: '' }, { kind: 'recording' },
+           { kind: 'recording', live: false, slow: true }, { hidden: true, kind: 'recording' }].map(x => D.blindness({ ...sees, ...x }));
+// each of those: the mount stopped, once, and kept; nothing moved until it is
+// over, then on with no new take; released meanwhile, given back at once,
+// though no round comes
+o.each = {};
+for (const why of ['hidden', 'recording', 'picture', 'slow']) {
+  const a = rig(), f1 = new Map([[1, fol('following')]]), got = [];
+  const step = () => { got.push(a.sent.slice()); a.sent.length = 0; };
+  a.m.arm(true, 0);
+  a.m.round(f1, LINK, '', 0); step();
+  a.m.settle(f1, LINK, why, 0.05); a.m.round(f1, LINK, why, 0.1); a.m.round(f1, LINK, why, 0.2); step();
+  a.m.round(f1, LINK, '', 0.3); step();
+  f1.set(1, fol('idle')); a.m.settle(f1, LINK, why, 0.35); a.m.settle(f1, LINK, why, 0.4); step();
+  o.each[why] = [got, a.logs.filter(l => /still|again/.test(l)), a.m.doing(1, 0.35)];
+}
+// released with the hub not connected: given back when it can be told, once
+{
+  const a = rig(), f1 = new Map([[1, fol('following')]]);
+  a.m.arm(true, 0); a.m.round(f1, LINK, '', 0); a.sent.length = 0;
+  f1.set(1, fol('idle'));
+  a.m.settle(f1, { ...LINK, hub: false }, '', 0.05); a.m.round(f1, { ...LINK, hub: false }, '', 0.1);
+  o.releasedNoHub = [a.sent.slice()]; a.sent.length = 0;
+  a.m.settle(f1, LINK, '', 5); a.m.round(f1, LINK, '', 5.1);
+  o.releasedNoHub.push(a.sent.slice(), a.logs.filter(l => l.includes('let go')).length);
+  // ... picked again before it came back: taken, and not given back under them
+  const b = rig(), f2 = new Map([[1, fol('following')]]);
+  b.m.arm(true, 0); b.m.round(f2, LINK, '', 0);
+  f2.set(1, fol('idle')); b.m.settle(f2, { ...LINK, hub: false }, '', 0.05); b.sent.length = 0;
+  f2.set(1, fol('following', 200, 0, [true, true], 0, 2)); b.m.round(f2, LINK, '', 5);
+  o.releasedNoHub.push(b.sent.slice());
+}
+// the preset each jog is worked out for goes with it, and its stop
+{
+  const a = rig(), f1 = new Map([[1, fol('following')]]);
+  const at = pt => ({ ok: true, hub: true, mounts: { 1: { pt, presets: null } } });
+  a.m.arm(true, 0);
+  a.m.round(f1, at(2), '', 0); a.m.round(f1, at(4), '', 0.1);
+  f1.set(1, fol('idle')); a.m.settle(f1, at(4), '', 0.15);
+  o.presets = [a.pts, a.sent.filter(x => Array.isArray(x[1])).map(x => x[1][0]),
+               [2, 4].map(pt => D.axisJog(200, D.DEFAULT_GAIN, W, ...D.DEFAULT_PT_PRESETS[pt - 1]))];
+}
 // off: nothing, ever
 let { m, sent } = rig();
 let fs = new Map([[1, fol('following')], [2, fol('idle')]]);
-m.round(fs, LINK, true, 0); m.settle(fs, LINK, true, 0.01); m.round(fs, LINK, true, 0.1);
+m.round(fs, LINK, '', 0); m.settle(fs, LINK, '', 0.01); m.round(fs, LINK, '', 0.1);
 o.off = sent.slice();
 // on: the following camera is taken and moves, the idle one is left alone, the silent mount too
 ({ m, sent } = rig());
 m.arm(true, 0);
 fs = new Map([[1, fol('following')], [2, fol('idle')], [3, fol('following')]]);
-m.round(fs, LINK, true, 0);
+m.round(fs, LINK, '', 0);
 o.on = sent.slice();
 // hidden: a stop, then nothing, and still held; in view again, moves on the next round, not before
 sent.length = 0;
-m.settle(fs, LINK, false, 0.05); m.round(fs, LINK, false, 0.1); m.round(fs, LINK, false, 0.2);
+m.settle(fs, LINK, 'hidden', 0.05); m.round(fs, LINK, 'hidden', 0.1); m.round(fs, LINK, 'hidden', 0.2);
 o.hidden = sent.slice(); sent.length = 0;
-m.settle(fs, LINK, true, 0.25);
+m.settle(fs, LINK, '', 0.25);
 o.backSettle = sent.slice();
-m.round(fs, LINK, true, 0.3);
+m.round(fs, LINK, '', 0.3);
 o.back = sent.slice(); sent.length = 0;
 // the hub not connected: a stop
-m.settle(fs, { ...LINK, hub: false }, true, 0.35);
+m.settle(fs, { ...LINK, hub: false }, '', 0.35);
 o.noHub = sent.slice(); sent.length = 0;
-m.round(fs, LINK, true, 0.4);                 // moving again
+m.round(fs, LINK, '', 0.4);                 // moving again
 sent.length = 0;
 // the link gone: nothing at all, and no stop when it comes back; released then: let go
-m.round(fs, { ...LINK, ok: false }, true, 0.45);
-m.settle(fs, { ...LINK, ok: false }, true, 0.5);
+m.round(fs, { ...LINK, ok: false }, '', 0.45);
+m.settle(fs, { ...LINK, ok: false }, '', 0.5);
 o.noLink = sent.slice();
-m.settle(fs, LINK, true, 0.55);
+m.settle(fs, LINK, '', 0.55);
 fs.set(1, fol('idle'));
-m.settle(fs, LINK, true, 0.6);
+m.settle(fs, LINK, '', 0.6);
 o.linkBack = sent.slice(); sent.length = 0;
 // released between rounds: a stop at once, then let go
 fs.set(1, fol('following', 200, 0, [true, true], 0, 2));
-m.round(fs, LINK, true, 1.0);
+m.round(fs, LINK, '', 1.0);
 sent.length = 0;
 fs.set(1, fol('idle', 0, 0, [false, false], 0, 2));
-m.settle(fs, LINK, true, 1.02);
+m.settle(fs, LINK, '', 1.02);
 o.release = sent.slice(); sent.length = 0;
 // off while one moves and one holds: a stop for the moving one only, both let go
 fs = new Map([[1, fol('following', 200, 0, [true, true], 0, 3)], [2, fol('following', 1, 1, [false, false], 0, 1)]]);
-m.round(fs, LINK, true, 2.0);
+m.round(fs, LINK, '', 2.0);
 sent.length = 0;
-m.arm(false, 2.02); m.settle(fs, LINK, true, 2.02);
+m.arm(false, 2.02); m.settle(fs, LINK, '', 2.02);
 o.disarm = sent.slice(); sent.length = 0;
 // on again: both taken; the holding camera's first round takes the head (a zero)
-m.arm(true, 3); m.round(fs, LINK, true, 3);
+m.arm(true, 3); m.round(fs, LINK, '', 3);
 o.rearm = sent.slice(); sent.length = 0;
 // a camera whose window has gone: stopped, let go
-m.round(new Map([[2, fs.get(2)]]), LINK, true, 3.05);
+m.round(new Map([[2, fs.get(2)]]), LINK, '', 3.05);
 o.gone = sent.slice(); sent.length = 0;
 // ... and back, still following: taken again, with no new pick
-m.round(fs, LINK, true, 3.1);
+m.round(fs, LINK, '', 3.1);
 o.windowBack = sent.slice(); sent.length = 0;
 // a mount whose preset is not known any more: stopped, then nothing, and still held
 fs = new Map([[1, fol('following', 200, 0, [true, true], 0, 4)]]);
-m.round(fs, LINK, true, 4.0); sent.length = 0;
+m.round(fs, LINK, '', 4.0); sent.length = 0;
 const mute = { ok: true, hub: true, mounts: { 1: { pt: 0, presets: null } } };
-m.round(fs, mute, true, 4.08); m.round(fs, mute, true, 4.16);
+m.round(fs, mute, '', 4.08); m.round(fs, mute, '', 4.16);
 o.noPreset = sent.slice(); sent.length = 0;
 // the link refusing a jog: forgotten, so no stop later; still given back
 ({ m, sent } = rig());
@@ -333,10 +388,10 @@ let refuse = true;
 m.send = (cam, jog) => { sent.push([cam, jog]); return !refuse; };
 m.arm(true, 0);
 fs = new Map([[1, fol('following')]]);
-m.round(fs, LINK, true, 5.0);
+m.round(fs, LINK, '', 5.0);
 refuse = false;
 fs.set(1, fol('idle'));
-m.settle(fs, LINK, true, 5.05);
+m.settle(fs, LINK, '', 5.05);
 o.refused = sent.slice();
 // a take that cannot go: no jog, and asked again next round
 let takeOk = false;
@@ -344,47 +399,47 @@ let takeOk = false;
 m.arm(true, 0);
 fs = new Map([[1, fol('following')]]);
 o.takeRefused = [];
-for (const t of [7.0, 7.1]) { m.round(fs, LINK, true, t); o.takeRefused.push(sent.slice()); sent.length = 0; }
-takeOk = true; m.round(fs, LINK, true, 7.2); o.takeRefused.push(sent.slice());
+for (const t of [7.0, 7.1]) { m.round(fs, LINK, '', t); o.takeRefused.push(sent.slice()); sent.length = 0; }
+takeOk = true; m.round(fs, LINK, '', 7.2); o.takeRefused.push(sent.slice());
 // let go by the hub: nothing more to it, a stop neither, until someone picks again
 ({ m, sent } = rig());
 m.arm(true, 0);
 fs = new Map([[1, fol('following')]]);
-m.round(fs, LINK, true, 8.0); sent.length = 0;
+m.round(fs, LINK, '', 8.0); sent.length = 0;
 m.released(1);
 o.doingReleased = m.doing(1, 8.05);
-m.settle(fs, LINK, false, 8.05);
-m.round(fs, LINK, true, 8.1); m.settle(fs, LINK, false, 8.15); m.round(fs, LINK, true, 8.2);
-fs.set(1, fol('idle')); m.round(fs, LINK, true, 8.25); m.settle(fs, LINK, true, 8.3);
-m.arm(false, 8.35); m.settle(fs, LINK, true, 8.35);
+m.settle(fs, LINK, 'hidden', 8.05);
+m.round(fs, LINK, '', 8.1); m.settle(fs, LINK, 'hidden', 8.15); m.round(fs, LINK, '', 8.2);
+fs.set(1, fol('idle')); m.round(fs, LINK, '', 8.25); m.settle(fs, LINK, '', 8.3);
+m.arm(false, 8.35); m.settle(fs, LINK, '', 8.35);
 o.hubReleased = sent.slice(); sent.length = 0;
-m.arm(true, 8.4); fs.set(1, fol('following', 200, 0, [true, true], 0, 2)); m.round(fs, LINK, true, 8.4);
+m.arm(true, 8.4); fs.set(1, fol('following', 200, 0, [true, true], 0, 2)); m.round(fs, LINK, '', 8.4);
 o.repicked = sent.slice();
 // let go by the hub between a pick and its take: not taken
 ({ m, sent } = rig());
 m.arm(true, 0);
 fs = new Map([[1, fol('following')]]);
-m.round(fs, { ...LINK, ok: false }, true, 8.5);      // picked; no link, so not taken yet
+m.round(fs, { ...LINK, ok: false }, '', 8.5);      // picked; no link, so not taken yet
 m.released(1);
-m.round(fs, LINK, true, 8.6);
+m.round(fs, LINK, '', 8.6);
 o.releasedBeforeTake = sent.slice();
 // given up: a stop, then let go
 ({ m, sent } = rig());
 m.arm(true, 0);
 fs = new Map([[1, fol('following')]]);
-m.round(fs, LINK, true, 9.0); sent.length = 0;
+m.round(fs, LINK, '', 9.0); sent.length = 0;
 fs.set(1, fol('lost', 0, 0, [false, false], 2));
-m.round(fs, LINK, true, 9.1); m.round(fs, LINK, true, 9.2);
+m.round(fs, LINK, '', 9.1); m.round(fs, LINK, '', 9.2);
 o.gaveUp = sent.slice();
 // the link found gone by a round, before any settle: forgotten there too, still given back
 ({ m, sent } = rig());
 m.arm(true, 0);
 fs = new Map([[1, fol('following', 200, 0, [true, true], 0, 2)]]);
-m.round(fs, LINK, true, 6.0);
-m.round(fs, { ...LINK, ok: false }, true, 6.05);
+m.round(fs, LINK, '', 6.0);
+m.round(fs, { ...LINK, ok: false }, '', 6.05);
 sent.length = 0;
 fs.set(1, fol('idle'));
-m.settle(fs, LINK, true, 6.1);
+m.settle(fs, LINK, '', 6.1);
 o.roundForgets = sent.slice();
 // random states, links, views, times, switches and releases by the hub: settle
 // never moves anything; every jog goes to a camera taken and not let go since;
@@ -394,7 +449,7 @@ o.roundForgets = sent.slice();
 m.arm(true, 0);
 let seed = 7; const rnd = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
 const STATES = ['idle', 'following', 'searching', 'lost'];
-let moves = 0, settleMoves = 0, takes = 0, letGos = 0, hubReleases = 0;
+let moves = 0, settleMoves = 0, blindMoves = 0, takes = 0, letGos = 0, hubReleases = 0;
 const held = new Map(), mayTake = new Map(), seenPicks = new Map(), bad = [];
 for (let i = 0; i < 6000; i++) {
   const now = 10 + i * 0.03;
@@ -409,20 +464,21 @@ for (let i = 0; i < 6000; i++) {
   }
   if (rnd() < 0.03) { const c = 1 + Math.floor(rnd() * 5); m.released(c); held.set(c, false); mayTake.set(c, false); hubReleases++; }
   const before = sent.length, isRound = rnd() < 0.5;
+  const blind = rnd() < 0.85 ? '' : ['hidden', 'recording', 'picture', 'slow'][Math.floor(rnd() * 4)];
   if (isRound) {
     for (const [c, f] of f2) if (f.picks !== seenPicks.get(c)) { seenPicks.set(c, f.picks); mayTake.set(c, true); }
-    m.round(f2, L, rnd() < 0.9, now);
-  } else m.settle(f2, L, rnd() < 0.9, now);
+    m.round(f2, L, blind, now);
+  } else m.settle(f2, L, blind, now);
   for (const [c, what] of sent.slice(before)) {
     if (what === 'take') { if (!mayTake.get(c)) bad.push(['taken after the hub let it go, with no pick', c, i]); held.set(c, true); takes++; }
     else if (what === 'let-go') { if (!held.get(c)) bad.push(['let go, not held', c, i]); held.set(c, false); letGos++; }
     else {
       if (!held.get(c)) bad.push(['a jog for a camera not held', c, what, i]);
-      if (what[0] || what[1]) { moves++; if (!isRound) settleMoves++; }
+      if (what[0] || what[1]) { moves++; if (!isRound) settleMoves++; if (blind || !L.hub || !L.ok || !m.armed) blindMoves++; }
     }
   }
 }
-o.fuzz = { moves, settleMoves, takes, letGos, hubReleases, bad: bad.slice(0, 5), nbad: bad.length };
+o.fuzz = { moves, settleMoves, blindMoves, takes, letGos, hubReleases, bad: bad.slice(0, 5), nbad: bad.length };
 console.log(JSON.stringify(o));
 """, DRIVE.as_uri())
 
@@ -431,6 +487,20 @@ def shape(seq):
     return [[c, j if isinstance(j, str) else ("move" if j[0] or j[1] else "stop")] for c, j in seq]
 
 
+assert out["blind"] == ["", "slow", "picture", "picture", "picture", "recording", "recording", "hidden"], out["blind"]
+WORDS = {"hidden": "this page is hidden", "recording": "the picture is a recording",
+         "picture": "no picture is arriving", "slow": "too few detection rounds a second to steer by"}
+for why, (got, logs, doing) in out["each"].items():
+    assert [shape(x) for x in got] == [[[1, "take"], [1, "move"]], [[1, "stop"]], [[1, "move"]], [[1, "stop"], [1, "let-go"]]], \
+        f"{why}: one stop and kept, then on; released meanwhile, a stop and given back at once: {got}"
+    assert logs == [f"Mounts still: {WORDS[why]}", "Mounts may move again", f"Mounts still: {WORDS[why]}"] and doing == "", (why, logs, doing)
+stop, back, logged, again = out["releasedNoHub"]
+assert shape(stop) == [[1, "stop"]] and shape(back) == [[1, "let-go"]] and logged == 1, \
+    f"released with the hub not connected: the let-go goes when it can, once, or the camera stays held: {out['releasedNoHub']}"
+assert shape(again) == [[1, "take"], [1, "move"]], f"picked again before the hub was back: {again}"
+pts, pans, want = out["presets"]
+assert pts == [2, 4, 4] and pans == want + [0] and want[0] > want[1] > 0, \
+    f"each jog goes with the preset it was worked out for, or it runs at another speed: {out['presets']}"
 assert out["off"] == [], f"Move mounts off sends nothing: {out['off']}"
 assert shape(out["on"]) == [[1, "take"], [1, "move"]] and out["on"][1][1][0] > 0, \
     f"only the following camera with a known preset, taken before it moves: {out['on']}"
@@ -461,10 +531,12 @@ assert shape(out["roundForgets"]) == [[1, "let-go"]], \
     f"a round that finds the link gone forgets the move: no stop for it later, still given back: {out['roundForgets']}"
 fz = out["fuzz"]
 assert fz["settleMoves"] == 0, f"a settle moved a mount: {fz}"
+assert fz["blindMoves"] == 0, f"a mount moved with Move mounts off, no link or hub, or the page unable to see: {fz}"
 assert fz["nbad"] == 0, fz["bad"]
 assert fz["moves"] > 100 and fz["takes"] > 20 and fz["letGos"] > 20 and fz["hubReleases"] > 50, fz
 print("   off: nothing; on: only cameras following someone, on mounts the hub has heard,\n"
-      "   each taken from the hub before its first jog; hidden, the hub not connected,\n"
+      "   each taken from the hub before its first jog, at the preset it was worked out\n"
+      "   for; hidden, a recording, no picture, too few rounds, the hub not connected,\n"
       "   no preset: a stop for a moving mount, and the camera kept; switched off,\n"
       "   released, given up, no window: a stop, then the camera given back; its window\n"
       "   back, taken again; no link: nothing, and no late stop; a take that cannot go,\n"

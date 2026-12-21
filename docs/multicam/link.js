@@ -6,18 +6,21 @@
 // (firmware/shared/multicam_link.h), which opens this one in a window of its
 // own and passes each jog this page gives it to the hub. The hub turns it into
 // a pan/tilt jog (the axis mask 0x03, like the PC tracker's) at the speed
-// preset the mount is on, but only for a camera it holds for this page: one
-// this page has taken (a person picked with Move mounts on, or Move mounts
+// preset it was worked out for, but only for a camera it holds for this page:
+// one this page has taken (a person picked with Move mounts on, or Move mounts
 // switched on) and nobody else has moved since. Any other move of that camera,
-// from anywhere, releases it (firmware/shared/multicam_hold.h).
+// from anywhere, releases it (firmware/shared/multicam_hold.h). A second
+// tracker cannot take it either, until this one lets it go.
 //
 // The two pages talk with postMessage, and only to each other:
 //   this page -> the hub's page
 //     hello   every BEAT_MS: this page is here, and what each camera is doing
 //     take    { cam }: hold this camera for this page
-//     jog     { cam, pan, tilt, at }: one jog for one mount; at is when it was
-//             sent (Date.now(): both pages read the same clock), and the hub's
-//             page drops a move that arrives late (a stop, never)
+//     jog     { cam, pan, tilt, pt, at }: one jog for one mount; pt is the
+//             pan/tilt preset it was worked out for (1-4, or 0 for the mount's
+//             own); at is when it was sent (Date.now(): both pages read the
+//             same clock), and the hub's page drops a move that arrives late
+//             (a stop, never)
 //     let-go  { cam }: this page has finished with the camera
 //     bye     this page is closing
 //   the hub's page -> this page
@@ -99,9 +102,9 @@ export class Link {
     return this._post({ type: 'take', cam });
   }
 
-  jog(cam, jog) {
+  jog(cam, jog, pt = 0) {
     if (!this.ok()) return false;
-    return this._post({ type: 'jog', cam, pan: jog[0], tilt: jog[1], at: this.wall() });
+    return this._post({ type: 'jog', cam, pan: jog[0], tilt: jog[1], pt, at: this.wall() });
   }
 
   letGo(cam) {

@@ -105,6 +105,8 @@
 #include "../shared/web_app.h"
 #include "../shared/multicam_link.h"   // /multicam: the multicam tracker's link to the hub
 #include "../shared/multicam_hold.h"   // which cameras the hub moves for the tracker
+#include "../shared/recall_guard.h"    // no two-axis jog reaches a mount on its way to a position
+#include "../shared/tx_queue.h"        // the frames waiting for our own radio, and their order
 #include "../shared/hub_types.h"
 #include "../shared/names.h"      // camera and position names, shared by every client
 #include <ESPmDNS.h>
@@ -591,7 +593,7 @@ static inline uint32_t espnow_in_flight() {
 // same for a broadcast. Five sends in microseconds, which is what the bench
 // called the fault condition.
 //
-// Bounding it needs a ring, because unlike the mount there is nothing else
+// Bounding it needs a queue, because unlike the mount there is nothing else
 // holding the frame: the packet is consumed by the time it reaches the radio,
 // so a caller cannot be asked to try again. Nothing is dropped — the rest wait
 // for the next loop pass, microseconds later.
@@ -623,16 +625,15 @@ static inline uint32_t espnow_in_flight() {
 // it goes regardless of how many are outstanding.
 #define ESPNOW_TX_DEFER_MS    400UL
 
-struct EspNowTxFrame {
-    uint32_t queued_ms;
-    uint16_t len;
-    uint8_t  idx;
-    uint8_t  data[PKT_BUF_SIZE + 4];
-};
-static EspNowTxFrame _entx_q[ESPNOW_TX_QUEUE_DEPTH];
-static uint8_t  _entx_head = 0, _entx_tail = 0;
-static uint32_t _entx_deferred = 0;   // held back THIS health window (see send_own_health)
-static uint32_t _entx_dropped  = 0;   // ring full — see enqueue
+// Which goes next, and what a full queue gives up: shared/tx_queue.h.  The loop
+// task's alone, so nothing outside loop() may send to a mount.
+static TxQueue<ESPNOW_TX_QUEUE_DEPTH, PKT_BUF_SIZE + 4> _entx;
+// The mounts the radio refused a frame for in this pass, a bit each.  Asked
+// again microseconds later it says the same, so their frames wait for the next.
+static_assert(NUM_MOUNTS <= 8, "_entx_refused is a uint8_t bitmask");
+static uint8_t  _entx_refused  = 0;
+static uint32_t _entx_deferred = 0;   // housekeeping held back THIS health window (see send_own_health)
+static uint32_t _entx_dropped  = 0;   // lost because the queue was full
 
 // Saturation is measured on live sends only.
 //
@@ -958,6 +959,8 @@ static uint8_t  _mount_la_subject[NUM_MOUNTS] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 static uint16_t _mount_slot_occ[NUM_MOUNTS] = {};
 static uint16_t _mount_slot_at[NUM_MOUNTS]  = {};
 static uint8_t  _mount_target[NUM_MOUNTS]   = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+// Which mounts may be on their way to a position (shared/recall_guard.h).
+static RecallGuard _recall;
 
 // ---------------------------------------------------------------------------
 // Pairing rules  (called from loop() for the first parsed packet per message)
@@ -1285,6 +1288,17 @@ static PacketParser _serial_parser;
 // restart dropped the satellite link and took that mount down for real.
 static void send_to_mount_routed(int idx, const uint8_t *raw, uint16_t len) {
     if (idx < 0 || idx >= NUM_MOUNTS) return;
+    // A tracker's jog, pan and tilt only, for a mount on its way to a position:
+    // it goes as an all-axis one, or the mount's slider runs on past the end of
+    // its rail (shared/recall_guard.h).  Here, where every frame to a mount
+    // passes, so no sender can miss it.
+    uint8_t jog[RG_JOG_LEN], whole[9 + RG_JOG_LEN];
+    if (txq_cmd(raw) == CMD_JOG &&
+        rg_jog(&_recall, idx, txq_payload(raw), txq_payload_len(raw), jog)) {
+        len = build_packet(whole, raw[3], (uint16_t)((raw[4] << 8) | raw[5]),
+                           CMD_JOG, jog, RG_JOG_LEN);
+        raw = whole;
+    }
     if (_mount_sat[idx] >= 0) {
         SatSlot &sl = _sat[_mount_sat[idx]];
         if (sl.active && sl.client.connected()) {
@@ -1386,16 +1400,22 @@ static bool espnow_send_now(int idx, const uint8_t *raw, uint16_t len) {
     return false;
 }
 
-// Drain the ring, stopping as soon as enough sends are already outstanding.
-// Called from loop() and from the enqueue below, so a frame arriving on a quiet
-// radio still goes out in the same pass and pays nothing for the ring.
+// Send what is waiting, stopping as soon as enough sends are already
+// outstanding.  Called from loop() and from the enqueue below, so a frame
+// arriving on a quiet radio still goes out in the same pass and pays nothing
+// for the queue.
 static void espnow_tx_pump(uint32_t now) {
-    while (_entx_head != _entx_tail) {
-        EspNowTxFrame &f = _entx_q[_entx_tail];
+    int i;
+    while ((i = _entx.next(_entx_refused)) >= 0) {
+        const auto &f = _entx.f[i];
         // Overdue frames go regardless — see ESPNOW_TX_DEFER_MS.
-        if (espnow_tx_saturated() && (now - f.queued_ms) < ESPNOW_TX_DEFER_MS) break;
-        _entx_tail = (uint8_t)((_entx_tail + 1) % ESPNOW_TX_QUEUE_DEPTH);
-        espnow_send_now(f.idx, f.data, f.len);
+        if (espnow_tx_saturated() && clock_age_ms(now, f.since) < ESPNOW_TX_DEFER_MS) break;
+        if (espnow_send_now(f.idx, f.data, f.len)) {
+            _entx.sent(i);
+        } else {
+            _entx_refused |= (uint8_t)(1u << f.idx);
+            _entx.refused(i);
+        }
     }
 }
 
@@ -1404,90 +1424,45 @@ static void espnow_send_if_present(int idx, const uint8_t *raw, uint16_t len) {
     if (!mount_mac_valid(idx)) return;
     uint32_t heard = _mount_heard_ms[idx];       // any frame — see MOUNT_PRESENT_MS
     if (heard == 0 || (millis() - heard) > MOUNT_PRESENT_MS) return;   // not here
-    if (len > sizeof(_entx_q[0].data)) return;
 
     uint32_t now = millis();
 
     // An operator action never queues behind housekeeping.
     //
-    // The ring is FIFO, so without this a JOG sits behind whatever is already
-    // in it — and what is in it is almost entirely keepalive. Fifty PINGs and
-    // a dozen GET_CONFIGs reach each satellite every 10 s; the mount has no
-    // handler for PING at all and answers it from the generic ACK path. Making
-    // a move wait on that is the one latency the rig can actually feel, and it
-    // is indefensible when the traffic ahead of it is read-only polling.
+    // What waits here is almost entirely keepalive. Fifty PINGs and a dozen
+    // GET_CONFIGs reach each satellite every 10 s; the mount has no handler for
+    // PING at all and answers it from the generic ACK path. Making a move wait
+    // on that is the one latency the rig can actually feel, and it is
+    // indefensible when the traffic ahead of it is read-only polling.
     //
     // cmd_is_client_activity() already draws exactly this line for the
     // maintenance restart: read-only polls are not activity, everything else
-    // is, and an unlisted command defaults to activity. Byte 6 is CMD —
-    // AA 55 LEN MOUNT SEQ_HI SEQ_LO CMD ...
+    // is, and an unlisted command defaults to activity.
     //
-    // It jumps the QUEUE. It no longer jumps the CAP.
+    // It jumps the housekeeping. It does not jump the CAP, and it does not
+    // jump another operator command.
     //
-    // This used to go straight out, bypassing the in-flight limit entirely, on
+    // It used to go straight out, bypassing the in-flight limit entirely, on
     // the reasoning that operator commands are sparse. That left the pacing with
     // a hole exactly where traffic is burstiest — a jog stream is the one thing
     // on this rig that fires repeatedly in consecutive loop passes, and it was
     // the one thing allowed past the bound. A cap with an exception for the
-    // busiest case is not a cap.
+    // busiest case is not a cap. What it waits for is one callback.
     //
-    // The latency that exception was protecting is preserved by the
-    // front-insertion below, which is what actually stops a jog waiting behind
-    // fifty PINGs. What it waits for now is one callback, not a queue.
-    bool urgent = (len > 6) && cmd_is_client_activity(raw[6]);
-    if (urgent) {
-        if (!espnow_tx_saturated() && espnow_send_now(idx, raw, len)) return;
-        // Held, for one of two reasons, and both end here. Either the cap is
-        // engaged — a send is in flight and this waits one callback, which is
-        // the normal case — or the stack refused it outright, which means the
-        // pool is empty and the stall detector is already escalating.
-        //
-        // Either way it goes to the FRONT of the queue rather than being lost:
-        // next pass, ahead of the housekeeping it was never meant to wait for.
-        uint8_t prev = (uint8_t)((_entx_tail + ESPNOW_TX_QUEUE_DEPTH - 1)
-                                 % ESPNOW_TX_QUEUE_DEPTH);
-        if (prev == _entx_head) {          // full — the oldest gives way
-            _entx_head = (uint8_t)((_entx_head + ESPNOW_TX_QUEUE_DEPTH - 1)
-                                   % ESPNOW_TX_QUEUE_DEPTH);
-            _entx_dropped++;
-        }
-        EspNowTxFrame &uf = _entx_q[prev];
-        uf.queued_ms = now;
-        uf.idx       = (uint8_t)idx;
-        uf.len       = len;
-        memcpy(uf.data, raw, len);
-        _entx_tail   = prev;
-        return;
-    }
-
-    // The common case is an idle radio: pump first, and if nothing is waiting
-    // and nothing is outstanding this sends immediately, exactly as before.
+    // Then it was put at the FRONT of a ring, which sent two waiting operator
+    // commands newest first: a recall went ahead of the tracker's last jog, and
+    // the jog cancelled it (2026-12-21).  tx_queue.h keeps them in order.
+    const uint8_t cmd  = txq_cmd(raw);
+    const uint8_t kind = cmd == CMD_E_STOP           ? TXQ_STOP
+                       : cmd_is_client_activity(cmd) ? TXQ_OPERATOR
+                                                     : TXQ_HOUSEKEEPING;
+    if (kind == TXQ_HOUSEKEEPING && (espnow_tx_saturated() || _entx.next() >= 0))
+        _entx_deferred++;                        // it will wait
+    if (_entx.push((uint8_t)idx, kind, raw, len, now)) _entx_dropped++;
     espnow_tx_pump(now);
-    if (_entx_head == _entx_tail && !espnow_tx_saturated()) {
-        espnow_send_now(idx, raw, len);
-        return;
-    }
-
-    uint8_t next = (uint8_t)((_entx_head + 1) % ESPNOW_TX_QUEUE_DEPTH);
-    if (next == _entx_tail) {
-        // Full. Drop the OLDEST rather than this one: these are control
-        // commands and the newest is the operator's latest intention — a stale
-        // jog is worth less than the stop that followed it. Sixteen deep behind
-        // a 400 ms escape means this needs the radio to have stopped entirely,
-        // which the stall detector is already escalating on.
-        _entx_tail = (uint8_t)((_entx_tail + 1) % ESPNOW_TX_QUEUE_DEPTH);
-        _entx_dropped++;
-    }
-    EspNowTxFrame &f = _entx_q[_entx_head];
-    f.queued_ms = now;
-    f.idx       = (uint8_t)idx;
-    f.len       = len;
-    memcpy(f.data, raw, len);
-    _entx_head  = next;
-    _entx_deferred++;
 }
 
-static void forward_to_mounts(const ParsedPacket &pkt, uint8_t src);
+static void forward_to_mounts(const ParsedPacket &pkt, uint8_t src, uint32_t ws_client = 0);
 #if DEMO_MODE
 // Defined further down (needs _relay_queue); ui_send_to_mount() calls it above.
 static bool demo_consume_cmd(uint8_t mount_id, uint8_t cmd,
@@ -1512,6 +1487,7 @@ static void names_note_mount_cmd(uint8_t mount_id, uint8_t cmd,
 static void ui_send_to_mount(uint8_t mount_id, CmdType cmd,
                               const uint8_t *payload, uint8_t plen, uint8_t src) {
     multicam_note_cmd(mount_id, cmd, payload, plen, src);   // a display or OSC move
+    rg_command(&_recall, mount_id, cmd, payload, plen, millis());
     names_note_mount_cmd(mount_id, cmd, payload, plen);   // a display CLEAR too
 #if DEMO_MODE
     if (demo_consume_cmd(mount_id, cmd, payload, plen)) return;   // display presses
@@ -2475,14 +2451,18 @@ static inline bool cmd_is_client_activity(uint8_t cmd) {
 // the WebSocket, TCP, USB, display and OSC are all read there.
 static McHold _mc;     // all zeros: nothing held, nothing moved since the hub started
 
-// The hub let mount_id's camera go: to the WebSocket clients, where the
-// tracker's page is.  The web app ignores it.
-static void mc_tell(uint8_t mount_id) {
-    const int i = mount_id - 1;
-    uint8_t  pl[2] = { _mc.why[i], _mc.src[i] };
+// The hub let mount_id's camera go, or will not move it for the tracker that
+// asked: to the WebSocket clients, where the trackers' pages are.  The web app
+// ignores it.  tracker: which one it is for, 0 for all of them.  A camera
+// moved by someone else is news to every tracker.  A refusal is for the one
+// that asked: told to all, it would make the other let go of its own camera.
+// It is sent to all with the number in it, because the library's send to one
+// client uses that client after giving up the lock that keeps it alive.
+static void mc_tell(uint8_t mount_id, uint8_t why, uint8_t src, uint16_t tracker = 0) {
+    uint8_t  pl[4] = { why, src, (uint8_t)(tracker >> 8), (uint8_t)tracker };
     static uint16_t seq = 0;
     uint8_t  b[PKT_BUF_SIZE + 4];
-    uint16_t n = build_packet(b, mount_id, ++seq, CMD_MC_RELEASED, pl, 2);
+    uint16_t n = build_packet(b, mount_id, ++seq, CMD_MC_RELEASED, pl, sizeof(pl));
     _ws.binaryAll(b, (size_t)n);
 }
 
@@ -2493,7 +2473,7 @@ static void multicam_note_cmd(uint8_t mount_id, uint8_t cmd, const uint8_t *payl
         if (!(gone & (1u << i))) continue;
         Serial.printf("[MULTICAM] PTS %d released: %s from %s\n", i + 1,
                       mc_why_text(_mc.why[i]), mc_src_text(src));
-        mc_tell((uint8_t)(i + 1));
+        mc_tell((uint8_t)(i + 1), _mc.why[i], _mc.src[i]);
     }
 }
 
@@ -2502,15 +2482,16 @@ static void multicam_note_cmd(uint8_t mount_id, uint8_t cmd, const uint8_t *payl
 // would put every one of up to five cameras' 20 jogs a second on the display's
 // UART for presets that have not changed.  CMD_MC_PC_TRACK is the PC app's
 // CV Track claiming a camera; src, where a command came from (MC_SRC_), keeps
-// anyone else from claiming one for it.
-static bool handle_multicam_cmd(const ParsedPacket &pkt, uint8_t src) {
+// anyone else from claiming one for it.  client: the WebSocket client a
+// tracker's command came through, 0 for none.
+static bool handle_multicam_cmd(const ParsedPacket &pkt, uint8_t src, uint32_t client) {
     if (pkt.cmd == CMD_MC_PC_TRACK) {
         uint8_t cam = 0;
         const uint8_t act = mc_from_pc_track(&_mc, src, pkt.payload, pkt.payload_len, millis(), &cam);
         if (act == MC_CV_TOOK) {
             Serial.printf("[MULTICAM] PTS %u released: %s from %s\n", cam,
                           mc_why_text(MC_WHY_CV), mc_src_text(MC_SRC_PC));
-            mc_tell(cam);
+            mc_tell(cam, MC_WHY_CV, MC_SRC_PC);
         } else if (act == MC_CV_ON) {
             Serial.printf("[MULTICAM] PTS %u: CV Track on the PC app has it; the tracker cannot"
                           " take it until CV Track stops\n", cam);
@@ -2521,26 +2502,37 @@ static bool handle_multicam_cmd(const ParsedPacket &pkt, uint8_t src) {
         return true;
     }
     const bool    cam = pkt.mount_id >= 1 && pkt.mount_id <= NUM_MOUNTS;
-    const uint8_t pt  = cam ? _mount_pt_preset[pkt.mount_id - 1] : 0;
-    const uint8_t sl  = cam ? _mount_sl_preset[pkt.mount_id - 1] : 0;
+    const int     i   = cam ? pkt.mount_id - 1 : 0;
+    const uint8_t pt  = cam ? _mount_pt_preset[i] : 0;
+    const uint8_t sl  = cam ? _mount_sl_preset[i] : 0;
+    const bool    holder_here = cam && _mc.held[i] && _ws.hasClient(_mc.via[i]);
     uint8_t jog[MC_JOG_LEN];
     const uint8_t act = mc_from_tracker(&_mc, pkt.mount_id, pkt.cmd, pkt.payload,
-                                        pkt.payload_len, pt, sl, millis(), jog);
+                                        pkt.payload_len, pt, sl, client, holder_here,
+                                        millis(), jog);
     if (act == MC_NOT_OURS) return false;
+    const uint16_t who = mc_tracker(pkt.cmd, pkt.payload, pkt.payload_len);
     if (act == MC_TAKEN) {
         Serial.printf("[MULTICAM] PTS %u: taken by the tracker\n", pkt.mount_id);
     } else if (act == MC_LET_GO) {
         Serial.printf("[MULTICAM] PTS %u: let go by the tracker\n", pkt.mount_id);
     } else if (act == MC_TELL) {
-        mc_tell(pkt.mount_id);
+        mc_tell(pkt.mount_id, _mc.why[i], _mc.src[i], who);
     } else if (act == MC_REFUSED) {
         Serial.printf("[MULTICAM] PTS %u: not taken by the tracker: CV Track on the PC app has it\n",
                       pkt.mount_id);
-        mc_tell(pkt.mount_id);
-    } else if (act == MC_SEND || act == MC_RETAKEN) {
+        mc_tell(pkt.mount_id, _mc.why[i], _mc.src[i], who);
+    } else if (act == MC_ANOTHERS) {
+        Serial.printf("[MULTICAM] PTS %u: a second tracker asked for it: refused, the first still"
+                      " has it\n", pkt.mount_id);
+        mc_tell(pkt.mount_id, MC_WHY_TRACKER, MC_SRC_HUB, who);
+    } else if (act == MC_SEND || act == MC_RETAKEN || act == MC_TAKEN_OVER) {
         if (act == MC_RETAKEN)
             Serial.printf("[MULTICAM] PTS %u: taken back by the tracker after a hub restart\n",
                           pkt.mount_id);
+        else if (act == MC_TAKEN_OVER)
+            Serial.printf("[MULTICAM] PTS %u: taken over by the tracker: the page that had it has"
+                          " gone\n", pkt.mount_id);
         uint8_t  raw[PKT_BUF_SIZE + 4];
         uint16_t raw_len = build_packet(raw, pkt.mount_id, pkt.seq, CMD_JOG, jog, MC_JOG_LEN);
         send_to_mount_routed(pkt.mount_id - 1, raw, raw_len);
@@ -2548,13 +2540,15 @@ static bool handle_multicam_cmd(const ParsedPacket &pkt, uint8_t src) {
     return true;
 }
 
-// src: where it came from, MC_SRC_ (shared/multicam_hold.h).
-static void forward_to_mounts(const ParsedPacket &pkt, uint8_t src) {
+// src: where it came from, MC_SRC_ (shared/multicam_hold.h); ws_client: which
+// WebSocket client, 0 for none.
+static void forward_to_mounts(const ParsedPacket &pkt, uint8_t src, uint32_t ws_client) {
     if (cmd_is_client_activity(pkt.cmd)) _last_client_cmd_ms = millis();
     if (handle_pairing_cmd(pkt)) return;   // hub-scoped pairing — handled here, not sent to mounts
     if (handle_names_cmd(pkt)) return;     // hub-scoped names — likewise
-    if (handle_multicam_cmd(pkt, src)) return;  // the multicam tracker's own — likewise
+    if (handle_multicam_cmd(pkt, src, ws_client)) return;  // the multicam tracker's own — likewise
     multicam_note_cmd(pkt.mount_id, pkt.cmd, pkt.payload, pkt.payload_len, src);
+    rg_command(&_recall, pkt.mount_id, pkt.cmd, pkt.payload, pkt.payload_len, millis());
     names_note_mount_cmd(pkt.mount_id, pkt.cmd, pkt.payload, pkt.payload_len);
 #if DEMO_MODE
     if (demo_consume_cmd(pkt.mount_id, pkt.cmd, pkt.payload, pkt.payload_len)) return;
@@ -2749,6 +2743,10 @@ static void process_status_for_display(const RelayMsg &msg, const ParsedPacket &
     uint8_t state = pkt.payload[0];
     uint8_t flags = pkt.payload[1];
 
+    rg_status(&_recall, msg.src_idx, state,
+              pkt.payload_len > STATUS_RUN_BYTE &&
+                  (pkt.payload[STATUS_RUN_BYTE] & STATUS_RUN_POSITIONS),
+              millis());
     _mount_last_state[msg.src_idx] = state;   // read by the maintenance-restart idle check
     _mount_flags[msg.src_idx]      = flags;   // FLAG_HAS_SLIDER, for the OSC surface
 
@@ -2971,18 +2969,12 @@ static void on_ws_event(AsyncWebSocket *server, AsyncWebSocketClient *client,
         // the phone UI only needs ~10 Hz updates so dropped frames are fine.
         client->setCloseClientOnQueueFull(false);
         // The camera reports go again for this newcomer — see cam_ws_due() —
-        // and the main loop replays each mount's camera link state.
+        // and the main loop asks every mount for its state and replays each
+        // mount's camera link.  Asked for from here until 2026-12-21, on the
+        // AsyncTCP task, with the loop using the same radio queue.
         _ws_connects = _ws_connects + 1;
         Serial.printf("WS client %u connected from %s\n",
                       client->id(), client->remoteIP().toString().c_str());
-        // Trigger all known-online mounts to resend STATUS + full state so
-        // the new WS client gets up-to-date data immediately (same as TCP connect).
-        for (int i = 0; i < NUM_MOUNTS; i++) {
-            if (_mount_last_seen[i] > 0) {
-                ui_send_to_mount(i + 1, CMD_GET_STATUS, nullptr, 0);
-                ui_send_to_mount(i + 1, CMD_GET_STATE,  nullptr, 0);
-            }
-        }
     } else if (type == WS_EVT_DISCONNECT) {
         // Say whether jogs had the radio: phones dropping under them is why
         // STATUS is slowed during jogs, and this says whether that came back.
@@ -2999,7 +2991,8 @@ static void on_ws_event(AsyncWebSocket *server, AsyncWebSocketClient *client,
             // Enqueue raw bytes; main loop drains and forwards, keeping all WS
             // state access (binaryAll sends + this receive) on one task.
             WsRxMsg msg;
-            msg.len = (uint16_t)len;
+            msg.len    = (uint16_t)len;
+            msg.client = client->id();
             memcpy(msg.data, data, len);
             xQueueSend(_ws_rx_queue, &msg, 0);   // non-blocking; drop if full
         }
@@ -4687,6 +4680,7 @@ void loop() {
     // Anything the TX bound held back last pass, before anything else runs and
     // above every early return below.  A held frame is worth microseconds, and
     // this is the path that carries commands to the mounts.
+    _entx_refused = 0;           // a new pass: the radio may be asked again
     espnow_tx_pump(now);
     // Measures only, and above every early return below — the floor is what
     // keeps the bound from reading leaked buffers as live traffic.
@@ -5120,7 +5114,7 @@ void loop() {
             PacketParser p; pkt_parser_init(&p); ParsedPacket pkt;
             for (uint16_t i = 0; i < ws_msg.len; i++) {
                 if (pkt_feed(&p, ws_msg.data[i], &pkt)) {
-                    forward_to_mounts(pkt, MC_SRC_WEB);
+                    forward_to_mounts(pkt, MC_SRC_WEB, ws_msg.client);
                     // Track jog activity so STATUS broadcasts can be slowed
                     // while the radio is busy with concurrent ESP-NOW traffic.
                     // The tracker's jogs load the radio the same way.
@@ -5372,11 +5366,17 @@ void loop() {
     // Rather than when each mount next reports its health, up to 10 s away —
     // long enough to read "checking…" as a fault.  Only for mounts still being
     // heard; a stale record would claim a camera on a mount that has gone.
+    // And their STATUS and full state, asked for so that the newcomer is up to
+    // date at once (same as a TCP connect).
     if (_ws_connects != _ws_connects_seen) {
         _ws_connects_seen = _ws_connects;
-        for (int i = 0; i < NUM_MOUNTS; i++)
-            if (_cam_health_len[i] && _mount_last_seen[i] > 0)
+        for (int i = 0; i < NUM_MOUNTS; i++) {
+            if (_mount_last_seen[i] == 0) continue;
+            if (_cam_health_len[i])
                 _ws.binaryAll(_cam_health_pkt[i], (size_t)_cam_health_len[i]);
+            ui_send_to_mount(i + 1, CMD_GET_STATUS, nullptr, 0);
+            ui_send_to_mount(i + 1, CMD_GET_STATE,  nullptr, 0);
+        }
     }
 
     // ---- WebSocket housekeeping (every loop — required by mathieucarbou fork) ----

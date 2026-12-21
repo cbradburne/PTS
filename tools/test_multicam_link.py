@@ -13,14 +13,18 @@ WHAT THIS TEST IS PROTECTING.
                            /multicam, streamed from flash like the web app
   the bytes                the hub's page sends the tracker's own commands:
                            CMD_MC_TAKE, CMD_MC_LET_GO and CMD_MC_JOG (pan and
-                           tilt, clamped to the stick's range), byte for byte as
+                           tilt, clamped to the stick's range, and the pan/tilt
+                           preset they were worked out for), byte for byte as
                            comms/protocol.py builds them, which the hub turns
-                           into the PC tracker's CMD_JOG; it asks each mount for
+                           into the PC tracker's CMD_JOG; each ends with the
+                           number the page picked when it opened, so the hub can
+                           tell two apart; it asks each mount for
                            its presets once (GET_CONFIG) and reads them from its
                            CONFIG_REPORT
   told when it is let go   the hub's CMD_MC_RELEASED reaches the tracker as a
                            release, with the hub's reason and where the move
-                           came from in words; the hub's page says it once
+                           came from in words; the hub's page says it once; one
+                           meant for another page is not for this one's tracker
   nothing else goes        random messages, from the tracker or anyone: the hub
                            page sends nothing but those and GET_CONFIG, never a
                            slider, zoom, goto or stop of anything else, and never
@@ -115,8 +119,12 @@ def node(harness: str, *args) -> dict:
     return json.loads(r.stdout.strip().splitlines()[-1])
 
 
-def mc_jog(mount, pan, tilt, seq):
-    return build_packet(mount, Cmd.MC_JOG, struct.pack(">hh", pan, tilt), seq=seq)
+PAGE_NO = 0xA17E                                  # the number the hub's page under test picked
+NO = struct.pack(">H", PAGE_NO)
+
+
+def mc_jog(mount, pan, tilt, pt, seq):
+    return build_packet(mount, Cmd.MC_JOG, struct.pack(">hhB", pan, tilt, pt) + NO, seq=seq)
 
 
 # The hub page's script, loaded with no document (so it does not start itself),
@@ -126,7 +134,7 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 const ctx = vm.createContext({ console, URL, DataView, Uint8Array, ArrayBuffer, Math, Number, Object, String, JSON });
 vm.runInContext(fs.readFileSync(process.argv[2], 'utf8') +
-  '\n;globalThis.P = { createLink, buildPkt, packets, mcJogPayload, trackerOrigin, crc16, PROTOCOL, VERSION,' +
+  '\n;globalThis.P = { createLink, buildPkt, packets, mcJogPayload, mcIdPayload, trackerOrigin, crc16, PROTOCOL, VERSION,' +
   ' STOP_WORTH_MS, TRACKER_SILENT_MS, RECONNECT_MS, LATE_MS, CMD_GET_CONFIG, CMD_MC_TAKE, CMD_MC_LET_GO,' +
   ' CMD_MC_JOG, CMD_MC_RELEASED, KEY_ADDR };', ctx);
 const P = ctx.P;
@@ -134,6 +142,7 @@ let T = 1000;
 const now = () => T;
 const wall = () => 1.7e12 + T;          // Date.now(): the clock both pages read
 const O = 'https://tracker.example';
+const NO = 0xA17E;                      // the number this page picked
 function rig({ addr = 'https://tracker.example/multicam/', open = true } = {}) {
   const sent = [], logs = [], sockets = [], windows = [];
   const kept = new Map(addr ? [[P.KEY_ADDR, addr]] : []);
@@ -149,7 +158,7 @@ function rig({ addr = 'https://tracker.example/multicam/', open = true } = {}) {
     windows.push(w);
     return w;
   };
-  const L = P.createLink({ openSocket, openWindow, store, now, wall, log: t => logs.push(t) });
+  const L = P.createLink({ openSocket, openWindow, store, now, wall, log: t => logs.push(t), id: NO });
   L.connect();
   if (open) { sockets[0].readyState = 1; sockets[0].onopen(); }
   return { L, sent, logs, sockets, windows, kept };
@@ -163,13 +172,13 @@ const cmdOf = b => [b[3], b[6]];
 
 # ---- 2. the bytes -----------------------------------------------------------------------------
 print("\n2. the bytes the hub's page sends, and the releases it passes on:")
-CASES = [(1, 0, 0), (2, 1000, -1000), (5, -1, 1), (3, 345, -999), (4, -700, 12)]
+CASES = [(1, 0, 0, 0), (2, 1000, -1000, 1), (5, -1, 1, 2), (3, 345, -999, 3), (4, -700, 12, 4)]
 out = node(PRELUDE + r"""
 const cases = JSON.parse(process.argv[3]);
 const o = {};
-o.jogs = cases.map(([id, pan, tilt]) => Array.from(P.buildPkt(7, id, P.CMD_MC_JOG, P.mcJogPayload(pan, tilt))));
-o.take = Array.from(P.buildPkt(7, 4, P.CMD_MC_TAKE, null));
-o.letGo = Array.from(P.buildPkt(7, 5, P.CMD_MC_LET_GO, null));
+o.jogs = cases.map(([id, pan, tilt, pt]) => Array.from(P.buildPkt(7, id, P.CMD_MC_JOG, P.mcJogPayload(pan, tilt, pt, NO))));
+o.take = Array.from(P.buildPkt(7, 4, P.CMD_MC_TAKE, P.mcIdPayload(NO)));
+o.letGo = Array.from(P.buildPkt(7, 5, P.CMD_MC_LET_GO, P.mcIdPayload(NO)));
 o.getConfig = Array.from(P.buildPkt(7, 3, P.CMD_GET_CONFIG, null));
 // STATUS -> preset; a second STATUS asks nothing more; CONFIG_REPORT -> presets
 let r = rig();
@@ -187,8 +196,20 @@ r.L.frame(bad);
 o.damaged = r.L.mounts[5].pt;
 // through the page: a jog, clamped; a take and a let-go
 r.sent.length = 0;
-r.L.jog(2, 4000.4, -2.6); r.L.take(3); r.L.letGo(3);
+r.L.jog(2, 4000.4, -2.6, 3); r.L.take(3); r.L.letGo(3);
 o.viaPage = r.sent.slice();
+// its preset: 1-4 as said, anything else none
+r.sent.length = 0;
+for (const pt of [1, 4, 0, 5, -1, 2.5, '2', null, undefined, NaN]) r.L.jog(2, 1, 1, pt);
+o.pts = r.sent.map(b => b[11]);
+// the number a page picks for itself: 1-65535, never 0 (a page from before there was one)
+const real = Math.random, picks = [];
+for (const v of [0, 0.5, 1 - 2 ** -53]) {
+  Math.random = () => v;
+  picks.push(P.createLink({ openSocket: () => ({}), openWindow: () => null, store: { get: () => null, set() {} }, now }).id);
+}
+Math.random = real;
+o.picks = picks;
 // after a reconnect, it asks again
 r.sockets[0].onclose(); r.sockets[0].readyState = 3;
 T += 1000; r.L.connect(); r.sockets[1].readyState = 1; r.sockets[1].onopen();
@@ -206,13 +227,20 @@ o.release = { got: w.got.map(([m, origin]) => [m.type, m.cam, m.why, origin]),
               logs: r.logs.filter(l => l.includes('released')),
               kept: [1, 2, 3, 4, 5].map(i => r.L.mounts[i].released) };
 r.L.take(2); o.retaken = r.L.mounts[2].released;
+// two pages open: a refusal names the one it is for, a camera moved by someone
+// else names none and is for all
+w.got.length = 0; r.logs.length = 0;
+r.L.frame(released(1, 10, 0, 0x12, 0x34));
+o.anothers = [w.got.length, r.logs.length, r.L.mounts[1].released];
+r.L.frame(released(2, 10, 0, NO >> 8, NO & 0xFF)); r.L.frame(released(3, 2, 1, 0, 0));
+o.mine = w.got.map(([m]) => [m.cam, m.why]);
 console.log(JSON.stringify(o));
 """, json.dumps(CASES))
-for (mid, pan, tilt), got in zip(CASES, out["jogs"]):
-    want = mc_jog(mid, pan, tilt, 7)
+for (mid, pan, tilt, pt), got in zip(CASES, out["jogs"]):
+    want = mc_jog(mid, pan, tilt, pt, 7)
     assert bytes(got) == want, f"the page's CMD_MC_JOG for {mid} {pan} {tilt}: {bytes(got).hex()} vs {want.hex()}"
-assert bytes(out["take"]) == build_packet(4, Cmd.MC_TAKE, b"", seq=7), bytes(out["take"]).hex()
-assert bytes(out["letGo"]) == build_packet(5, Cmd.MC_LET_GO, b"", seq=7), bytes(out["letGo"]).hex()
+assert bytes(out["take"]) == build_packet(4, Cmd.MC_TAKE, NO, seq=7), bytes(out["take"]).hex()
+assert bytes(out["letGo"]) == build_packet(5, Cmd.MC_LET_GO, NO, seq=7), bytes(out["letGo"]).hex()
 assert bytes(out["getConfig"]) == build_packet(3, Cmd.GET_CONFIG, b"", seq=7)
 a = out["afterStatus"]
 assert (a["pt2"], a["sl2"], a["pt4"]) == (3, 2, 1), a
@@ -221,9 +249,14 @@ assert out["presets"] == [[3, 4], [8, 9], [20, 30], [45, 50]], out["presets"]
 assert out["damaged"] == 0, "a packet with a bad CRC changed a mount"
 jog, take, let_go = (bytes(b) for b in out["viaPage"])
 seq = lambda b: (b[4] << 8) | b[5]
-assert jog == mc_jog(2, 1000, -3, seq(jog)), f"a jog through the page, clamped to the stick's range: {jog.hex()}"
-assert take == build_packet(3, Cmd.MC_TAKE, b"", seq=seq(take)) and seq(take) == seq(jog) + 1, take.hex()
-assert let_go == build_packet(3, Cmd.MC_LET_GO, b"", seq=seq(let_go)), let_go.hex()
+assert jog == mc_jog(2, 1000, -3, 3, seq(jog)), f"a jog through the page, clamped to the stick's range, its preset with it: {jog.hex()}"
+assert take == build_packet(3, Cmd.MC_TAKE, NO, seq=seq(take)) and seq(take) == seq(jog) + 1, take.hex()
+assert let_go == build_packet(3, Cmd.MC_LET_GO, NO, seq=seq(let_go)), let_go.hex()
+assert out["pts"] == [1, 4] + [0] * 8, f"a jog's preset: 1-4, or 0 for the mount's own: {out['pts']}"
+assert out["picks"] == [1, 32768, 65535], f"a page's own number is 1-65535: {out['picks']}"
+assert out["anothers"] == [0, 0, "jogged from the PC app"], \
+    f"a refusal meant for another page's tracker made this one let go of its own camera: {out['anothers']}"
+assert out["mine"] == [[2, "another tracker has it"], [3, "sent to a position from the web app"]], out["mine"]
 assert out["reask"] == [[2, 0x12]], f"a new connection asks for the presets again: {out['reask']}"
 rel = out["release"]
 T = "https://tracker.example"
@@ -235,10 +268,11 @@ assert rel["logs"] == ["PTS 2 released: sent to a position from the web app", "P
 assert rel["kept"] == ["jogged from the PC app", "sent to a position from the web app", "",
                        "E-STOP from a hub display", "moved"], rel["kept"]
 assert out["retaken"] == "", "taken again, a camera is no longer shown released"
-print("   CMD_MC_JOG (pan and tilt, clamped to the stick's range), CMD_MC_TAKE and\n"
-      "   CMD_MC_LET_GO, byte for byte as the PC app builds them; presets asked once per\n"
-      "   connection and read from the report; a damaged packet changes nothing; each\n"
-      "   CMD_MC_RELEASED told to the tracker in the hub's words, logged once   OK")
+print("   CMD_MC_JOG (pan and tilt, clamped to the stick's range, and their preset),\n"
+      "   CMD_MC_TAKE and CMD_MC_LET_GO, each with the page's own number, byte for byte\n"
+      "   as the PC app builds them; presets asked once per connection and read from the\n"
+      "   report; a damaged packet changes nothing; each CMD_MC_RELEASED told to the\n"
+      "   tracker in the hub's words, logged once, and not when it is another page's   OK")
 
 # ---- 3. who may talk, and stops ----------------------------------------------------------------
 print("\n3. the hub's page: who may talk, its stops, late moves:")
@@ -275,6 +309,7 @@ r.sent.length = 0;
 // (holding); then every camera back to the hub
 r.L.message(msg(w, { type: 'bye' }));
 o.bye = r.sent.map(b => b[6] === P.CMD_MC_JOG ? [b[3], b[6], b[7] << 8 | b[8], b[9] << 8 | b[10]] : cmdOf(b));
+o.byeNo = r.sent.map(b => b[6] === P.CMD_MC_JOG ? [b[11], b[12] << 8 | b[13]] : [b[7] << 8 | b[8]]);
 o.byeLog = r.logs.filter(l => l.startsWith('Stopped')).slice(-1)[0];
 // it comes back (reloaded); then its window closes, seen by the tick
 hello(w); jog(w, 1, 200, 0); r.sent.length = 0;
@@ -350,6 +385,8 @@ assert st["type"] == "state" and st["hub"] is True and st["mounts"]["1"]["pt"] =
 assert out["takeLetGo"] == [[[2, TAKE], [2, LET_GO]], ["PTS 2: taken by the tracker", "PTS 2: let go by the tracker"]], \
     f"the tracker's take and let-go, passed on and said: {out['takeLetGo']}"
 assert out["bye"] == [[1, JOG, 0, 0]] + ALL_BACK, f"bye: a stop for the mount moving now, then every camera back: {out['bye']}"
+assert out["byeNo"] == [[0, PAGE_NO]] + [[PAGE_NO]] * 5, \
+    f"closing, it lets go of its own cameras, by its number, and not another page's: {out['byeNo']}"
 assert out["byeLog"] == "Stopped PTS 1: the tracker's window closed", out["byeLog"]
 assert out["closed"] == [[1, JOG]] + ALL_BACK, out["closed"]
 assert out["quiet900"] == 0 and out["quiet1100"] == [True, []], \
@@ -394,6 +431,7 @@ for (let i = 0; i < 20000; i++) {
   const data = { pts: rnd() < 0.95 ? P.PROTOCOL : 'x', v: rnd() < 0.95 ? P.VERSION : 2,
                  type: pick(['hello', 'jog', 'jog', 'jog', 'jog', 'take', 'let-go', 'bye', 'state', 'release', 'stop-all', 'goto', 'slider', 'estop']),
                  cam: pick([1, 2, 3, 4, 5, 0, 6, -1, 2.5, '2', null]), pan: pick(values), tilt: pick(values), at,
+                 pt: pick([1, 2, 3, 4, ...values]), id: pick([0, 0x1234]),
                  slider: pick(values), zoom: pick(values), cmd: pick([2, 8, 0x10, 0x2B]) };
   const n0 = r.sent.length;
   r.L.message({ source: rnd() < 0.9 ? w : { closed: false, postMessage() {} }, origin: rnd() < 0.9 ? O : 'https://x.example', data });
@@ -406,8 +444,9 @@ for (let i = 0; i < 20000; i++) {
 const i16 = (b, at) => new DataView(Uint8Array.from(b).buffer).getInt16(at);
 const ok = b => b[3] >= 1 && b[3] <= 5 && (
   (b[6] === P.CMD_GET_CONFIG && b.length === 9) ||
-  ((b[6] === P.CMD_MC_TAKE || b[6] === P.CMD_MC_LET_GO) && b.length === 9) ||
-  (b[6] === P.CMD_MC_JOG && b.length === 13 && Math.abs(i16(b, 7)) <= 1000 && Math.abs(i16(b, 9)) <= 1000));
+  ((b[6] === P.CMD_MC_TAKE || b[6] === P.CMD_MC_LET_GO) && b.length === 11 && (b[7] << 8 | b[8]) === NO) ||
+  (b[6] === P.CMD_MC_JOG && b.length === 16 && Math.abs(i16(b, 7)) <= 1000 && Math.abs(i16(b, 9)) <= 1000 &&
+   b[11] <= 4 && (b[12] << 8 | b[13]) === NO));
 const bad = r.sent.filter(b => !ok(b));
 const count = c => r.sent.filter(b => b[6] === c).length;
 console.log(JSON.stringify({ jogs: count(P.CMD_MC_JOG), takes: count(P.CMD_MC_TAKE), letGos: count(P.CMD_MC_LET_GO),
@@ -416,8 +455,8 @@ console.log(JSON.stringify({ jogs: count(P.CMD_MC_JOG), takes: count(P.CMD_MC_TA
 assert out["nbad"] == 0 and out["jogs"] > 500 and out["takes"] > 100 and out["letGos"] > 100, out
 assert out["lateSent"] == 0 and out["lateMoves"] > 500, out
 print(f"   20000 random messages, {out['jogs']} jogs, {out['takes']} takes and {out['letGos']} let-gos sent:\n"
-      f"   every jog pan and tilt only, in range, to mounts 1-5; nothing else but\n"
-      f"   GET_CONFIG; none of {out['lateMoves']} late moves sent   OK")
+      f"   every jog pan and tilt only, in range, at a preset there is, to mounts 1-5, all\n"
+      f"   with this page's number; nothing else but GET_CONFIG; none of {out['lateMoves']} late moves sent   OK")
 
 # ---- 5. the tracker's side ------------------------------------------------------------------------
 print("\n5. the tracker's side (link.js):")
@@ -446,10 +485,10 @@ o.mounts = L.mounts;
 o.ok = L.ok();
 hub.got.length = 0;
 T = 40;
-o.sends = [L.take(3), L.jog(3, [120, -40]), L.letGo(3), hub.got.slice()];
+o.sends = [L.take(3), L.jog(3, [120, -40], 4), L.jog(3, [0, 0]), L.letGo(3), hub.got.slice()];
 state();                                   // the hub's page answers again, at 40 ms
 L.beat({ armed: true, cams: {} });
-o.hello = hub.got[3];
+o.hello = hub.got[4];
 o.otherSite = [state({ hub: false }, 'https://evil.example'), L.hub];
 o.stopAll = [L.receive({ source: hub, origin: H, data: { pts: K.PROTOCOL, v: K.VERSION, type: 'stop-all' } }), stops];
 // releases: well-formed ones from the hub's page only
@@ -480,11 +519,12 @@ assert out["mounts"] == {"1": {"pt": 2, "presets": [[1, 1], [5, 5], [10, 10], [1
                          "2": {"pt": 0, "presets": None, "heard": None}}, out["mounts"]
 *oks, got = out["sends"]
 P_ = {"pts": "pts-multicam-link", "v": 1}
-assert oks == [True] * 3 and got == [
+assert oks == [True] * 4 and got == [
     [{**P_, "type": "take", "cam": 3}, "http://192.168.4.1"],
-    [{**P_, "type": "jog", "cam": 3, "pan": 120, "tilt": -40, "at": 1.7e12 + 40}, "http://192.168.4.1"],
+    [{**P_, "type": "jog", "cam": 3, "pan": 120, "tilt": -40, "pt": 4, "at": 1.7e12 + 40}, "http://192.168.4.1"],
+    [{**P_, "type": "jog", "cam": 3, "pan": 0, "tilt": 0, "pt": 0, "at": 1.7e12 + 40}, "http://192.168.4.1"],
     [{**P_, "type": "let-go", "cam": 3}, "http://192.168.4.1"]], \
-    f"take, jog and let-go to the hub page's site, each jog stamped with the clock both pages read: {got}"
+    f"take, jog and let-go to the hub page's site, each jog with its preset, stamped with the clock both pages read: {got}"
 assert out["hello"][1] == "http://192.168.4.1", "once answered, hellos go to the hub page's site only"
 assert out["otherSite"] == [False, True], "a message from another site is ignored"
 assert out["stopAll"] == [True, 1]
@@ -499,7 +539,7 @@ assert out["version"][0] is False and out["version"][1] == 2 and out["versionFir
 print("   no opener, no link; the first hello names no site, later ones the hub page's;\n"
       "   only the opener is heard, and then only from its site; no take, jog or let-go\n"
       "   until it has answered, nor after a second's silence or its window closing;\n"
-      "   each jog stamped with the clock both pages read; a release only for cameras\n"
+      "   each jog with its preset and the clock both pages read; a release only for cameras\n"
       "   1-5, its reason kept short; Stop all from it; another version refused; the\n"
       "   mounts it describes kept only where sound   OK")
 

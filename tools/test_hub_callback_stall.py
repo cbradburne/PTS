@@ -191,7 +191,7 @@ assert "static_assert(MAINT_RESTART_HOURS <= 1193UL" in HUB, \
     "the firmware no longer refuses an interval that overflows"
 print(f"   interval {hours} h, and 0 genuinely disables it     OK")
 
-fwd = block("static void forward_to_mounts(const ParsedPacket &pkt, uint8_t src)")
+fwd = block("static void forward_to_mounts(const ParsedPacket &pkt, uint8_t src, uint32_t ws_client)")
 assert "if (cmd_is_client_activity(pkt.cmd)) _last_client_cmd_ms = millis();" in fwd, \
     "forward_to_mounts still stamps the activity clock unconditionally, so the\n" \
     "    keepalive poll keeps the 20-minute quiet window permanently shut and the\n" \
@@ -341,43 +341,38 @@ assert "_espnow_leak_worst" in hh, \
     "    that leaked and recovered reads 0 and the evidence is gone"
 print("   rebuild reconciles, high-water kept and reported    OK")
 
-# An operator action must never queue behind housekeeping. The ring is FIFO and
-# is almost entirely keepalive — 50 PINGs and a dozen GET_CONFIGs reach each
+# An operator action must never queue behind housekeeping. What waits here is
+# almost entirely keepalive — 50 PINGs and a dozen GET_CONFIGs reach each
 # satellite every 10 s, and the mount has no CMD_PING handler at all. A JOG
-# waiting on that is the one latency the rig can feel.
-print("\n4c. operator commands jump the queue:")
+# waiting on that is the one latency the rig can feel. The order itself is
+# shared/tx_queue.h's, and tools/test_hub_tx_queue.py runs it and this code.
+print("\n4c. operator commands jump the queue, not the cap:")
 enq2 = block("static void espnow_send_if_present(")
-assert "cmd_is_client_activity(raw[6])" in enq2, \
+assert "cmd_is_client_activity(cmd)" in enq2 and "CMD_E_STOP" in enq2, \
     "frames are not classified, so a jog queues behind every keepalive ahead of it"
-assert enq2.index("cmd_is_client_activity") < enq2.index("espnow_tx_pump"), \
-    "the classification happens after the queue is consulted, so an urgent frame\n" \
-    "    has already been put behind the housekeeping"
-urg = enq2[enq2.index("bool urgent"):enq2.index("// The common case")]
-assert "espnow_send_now(idx, raw, len)" in urg, "an urgent frame is not sent directly"
-# It must consult the cap. This assertion is the REVERSE of what it said when
-# the priority path was written, and the reversal is deliberate.
+assert enq2.index("cmd_is_client_activity(cmd)") < enq2.index("_entx.push(") < enq2.index("espnow_tx_pump(now);"), \
+    "the classification happens after the frame is queued, so an operator's has\n" \
+    "    already been put behind the housekeeping"
+# Every kind consults the cap, in the pump and nowhere else. This is the REVERSE
+# of what this test said when the priority path was written, deliberately.
 #
 # The original reasoning was that consulting the cap could hold a jog for the
 # full 400 ms escape. That is true only when callbacks have stopped — which is
-# the wedge, where the old code's direct send was refused and front-inserted
-# anyway, so the outcome is identical. In the normal case the cap clears on the
-# next callback, about a millisecond, and that millisecond is the entire cost.
+# the wedge, where a direct send was refused anyway, so the outcome is the same.
+# In the normal case the cap clears on the next callback, about a millisecond,
+# and that millisecond is the entire cost.
 #
 # Against it: a jog stream is the one thing on this rig that fires repeatedly in
 # consecutive loop passes, and the exception sat exactly there. A cap with an
 # exception for the busiest case is not a cap, and a resolved field report on
 # this IDF family puts unpaced bursts at the centre of the same failure.
-assert "espnow_tx_saturated" in urg, \
-    "the operator path sends without consulting the cap. A jog stream can then\n" \
+assert "espnow_send_now(" not in enq2, \
+    "a frame is sent past the pump and so past the cap. A jog stream can then\n" \
     "    put any number of frames in flight at once, which is the one case the\n" \
     "    bound exists for — see the note above it in the firmware."
-# On refusal it goes to the FRONT, which means moving tail backwards. Moving
-# head instead would append it — the exact bug this path exists to avoid.
-assert "_entx_tail   = prev;" in urg, \
-    "a refused urgent frame is not placed at the front of the queue"
-assert "_entx_tail + ESPNOW_TX_QUEUE_DEPTH - 1" in urg, \
-    "the front-insert does not step the tail BACK, so the frame is appended"
-print("   classified first, sent direct, front on refusal     OK")
+code = re.sub(r"//.*", "", HUB)
+assert len(re.findall(r"\bespnow_send_now\(", code)) == 2, "something besides the pump sends to the radio"
+print("   classified first, and only the pump sends           OK")
 
 # ---- 5. the PC app makes the same distinction ------------------------------
 # The hub learned in its own firmware that a satellite-relayed mount is not

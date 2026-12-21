@@ -12,9 +12,14 @@
  *
  * What it passes on: the tracker's pan/tilt jogs, and its taking and letting
  * go of cameras (CMD_MC_TAKE, CMD_MC_JOG, CMD_MC_LET_GO). The hub sends a jog
- * on as the PC tracker's CMD_JOG, at the presets the mount is on, only for a
- * camera it holds for the tracker, and any other move of that camera releases
- * it (multicam_hold.h): this page tells the tracker so, and why.
+ * on as the PC tracker's CMD_JOG, at the speed preset the tracker worked it
+ * out for, only for a camera it holds for the tracker, and any other move of
+ * that camera releases it (multicam_hold.h): this page tells the tracker so,
+ * and why.
+ *
+ * Each command says which page it comes from, by a number the page picks when
+ * it opens. With two of these pages open, each with its own tracker, a camera
+ * belongs to the one that took it, and one closing leaves the other's alone.
  *
  * Nothing is kept for later: a jog that cannot go now (no hub, a backed-up
  * socket) is dropped, and so is a move that took longer than LATE_MS to get
@@ -156,19 +161,27 @@ function buildPkt(seq, mountId, cmd, payload) {
   return buf;
 }
 
-// The tracker's jog: pan, tilt (int16, big-endian). The hub adds the rest.
-function mcJogPayload(pan, tilt) {
-  const p = new Uint8Array(4), v = new DataView(p.buffer);
+// The tracker's jog: pan, tilt (int16, big-endian), the pan/tilt preset they
+// were worked out for (0: it did not say), and this page's number. The hub adds
+// the rest.
+function mcJogPayload(pan, tilt, pt, id) {
+  const p = new Uint8Array(7), v = new DataView(p.buffer);
   v.setInt16(0, pan, false);
   v.setInt16(2, tilt, false);
+  p[4] = pt;
+  v.setUint16(5, id, false);
   return p;
 }
+
+// Taking a camera or letting it go: this page's number.
+function mcIdPayload(id) { return new Uint8Array([id >> 8, id & 0xFF]); }
 
 // Why the hub let a camera go, and from where: CMD_MC_RELEASED, in the hub's
 // own words (shared/multicam_hold.h, mc_why_text and mc_src_text).
 const MC_WHY = { 1: 'jogged', 2: 'sent to a position', 3: 'given a look-at subject',
                  4: 'slid along its rail', 5: 'a run started or stopped', 6: 'E-STOP',
-                 7: 'homed', 8: 'let go by the tracker', 9: 'taken by CV Track' };
+                 7: 'homed', 8: 'let go by the tracker', 9: 'taken by CV Track',
+                 10: 'another tracker has it' };
 const MC_SRC = { 1: 'the web app', 2: 'the PC app', 3: 'a hub display', 4: 'OSC' };
 function releaseText(why, src) {
   return (MC_WHY[why] || 'moved') + (MC_SRC[src] ? ' from ' + MC_SRC[src] : '');
@@ -209,13 +222,15 @@ function trackerOrigin(addr) {
 //   wall()             ms, Date.now(): the clock the tracker stamps its jogs with
 //   log(text)          one line for the page's Recent list
 //   changed()          redraw
-function createLink({ openSocket, openWindow, store, now, wall = () => Date.now(), log = () => {}, changed = () => {} }) {
+//   id                 this page's number, 1-65535, for the hub to tell two apart
+function createLink({ openSocket, openWindow, store, now, wall = () => Date.now(), log = () => {}, changed = () => {},
+                      id = 1 + Math.floor(Math.random() * 0xFFFF) }) {
   const mounts = {};
   for (let i = 1; i <= NUM_MOUNTS; i++)
     mounts[i] = { pt: 0, sl: 0, heardAt: null, presets: null, asked: false, movedAt: null,
                   jogs: 0, dropped: 0, late: 0, lateSaidAt: -Infinity, released: '' };
   const L = {
-    mounts,
+    mounts, id,
     ws: null, wsOpen: false, lastTry: -Infinity, seq: 0,
     address: (store.get(KEY_ADDR) || ''),
     tracker: null,          // the tracker's window
@@ -273,8 +288,12 @@ function createLink({ openSocket, openWindow, store, now, wall = () => Date.now(
         m.presets = [0, 1, 2, 3].map(i => [v.getUint32(1 + i * 8, false), v.getUint32(5 + i * 8, false)]);
         m.heardAt = now();
       } else if (p.cmd === CMD_MC_RELEASED && p.payload.length >= 2) {
-        // The hub let the camera go: someone else moved it. Said once here; the
-        // tracker is told every time (it ignores a camera it is not following).
+        // The hub let the camera go: someone else moved it. Or it will not move
+        // it for one page, which it names: another page's tracker has it, say.
+        // Said once here; the tracker is told every time (it ignores a camera
+        // it is not following).
+        const only = p.payload.length >= 4 ? (p.payload[2] << 8) | p.payload[3] : 0;
+        if (only && only !== L.id) continue;
         const why = releaseText(p.payload[0], p.payload[1]);
         if (m.released !== why) log(`PTS ${p.mount} released: ${why}`);
         m.released = why;
@@ -311,8 +330,8 @@ function createLink({ openSocket, openWindow, store, now, wall = () => Date.now(
 
   L.state = () => {
     const t = now(), out = {};
-    for (const [id, m] of Object.entries(mounts))
-      out[id] = { pt: m.pt, presets: m.presets, heard: m.heardAt === null ? null : Math.round(t - m.heardAt) / 1000 };
+    for (const [cam, m] of Object.entries(mounts))
+      out[cam] = { pt: m.pt, presets: m.presets, heard: m.heardAt === null ? null : Math.round(t - m.heardAt) / 1000 };
     return { pts: PROTOCOL, v: VERSION, type: 'state', hub: L.wsOpen, mounts: out };
   };
 
@@ -352,7 +371,7 @@ function createLink({ openSocket, openWindow, store, now, wall = () => Date.now(
       // A late move is out of date: this page stalled and they queued behind
       // it. A stop never is, so it goes however late.
       const age = typeof d.at === 'number' ? wall() - d.at : NaN;
-      if (Math.abs(age) <= LATE_MS || (d.pan === 0 && d.tilt === 0)) L.jog(d.cam, d.pan, d.tilt);
+      if (Math.abs(age) <= LATE_MS || (d.pan === 0 && d.tilt === 0)) L.jog(d.cam, d.pan, d.tilt, d.pt);
       else L.late(d.cam, age);
     } else if (d.type === 'take') {
       L.take(d.cam);
@@ -371,12 +390,15 @@ function createLink({ openSocket, openWindow, store, now, wall = () => Date.now(
   const isCam = cam => Number.isInteger(cam) && !!mounts[cam];
 
   // One jog for mount `cam`, now or never. '' when it went, else why not.
-  L.jog = (cam, pan, tilt) => {
+  // pt: the preset it was worked out for, if the tracker said (one from before
+  // it did says nothing, and the hub uses the mount's own).
+  L.jog = (cam, pan, tilt, pt) => {
     if (!isCam(cam)) return 'no such camera';
     if (!Number.isFinite(pan) || !Number.isFinite(tilt)) return 'not a jog';
     const m = mounts[cam];
     pan = clamp(pan); tilt = clamp(tilt);
-    if (!L.sendBytes(buildPkt(nextSeq(), cam, CMD_MC_JOG, mcJogPayload(pan, tilt)))) {
+    if (!(Number.isInteger(pt) && pt >= 1 && pt <= 4)) pt = 0;
+    if (!L.sendBytes(buildPkt(nextSeq(), cam, CMD_MC_JOG, mcJogPayload(pan, tilt, pt, id)))) {
       m.dropped++;
       return 'the hub is not connected';
     }
@@ -397,7 +419,7 @@ function createLink({ openSocket, openWindow, store, now, wall = () => Date.now(
 
   L.take = cam => {
     if (!isCam(cam)) return 'no such camera';
-    if (!L.sendBytes(buildPkt(nextSeq(), cam, CMD_MC_TAKE, null))) return 'the hub is not connected';
+    if (!L.sendBytes(buildPkt(nextSeq(), cam, CMD_MC_TAKE, mcIdPayload(id)))) return 'the hub is not connected';
     mounts[cam].released = '';
     log(`PTS ${cam}: taken by the tracker`);
     return '';
@@ -405,23 +427,24 @@ function createLink({ openSocket, openWindow, store, now, wall = () => Date.now(
 
   L.letGo = cam => {
     if (!isCam(cam)) return 'no such camera';
-    if (!L.sendBytes(buildPkt(nextSeq(), cam, CMD_MC_LET_GO, null))) return 'the hub is not connected';
+    if (!L.sendBytes(buildPkt(nextSeq(), cam, CMD_MC_LET_GO, mcIdPayload(id)))) return 'the hub is not connected';
     log(`PTS ${cam}: let go by the tracker`);
     return '';
   };
 
-  // Every camera back to the hub (the tracker has closed, or Stop all).
+  // Every camera this page's tracker has, back to the hub (it has closed, or
+  // Stop all). Asked for all five: the hub lets go only of this page's own.
   L.letGoAll = () => {
-    for (const id of Object.keys(mounts))
-      L.sendBytes(buildPkt(nextSeq(), +id, CMD_MC_LET_GO, null));
+    for (const cam of Object.keys(mounts))
+      L.sendBytes(buildPkt(nextSeq(), +cam, CMD_MC_LET_GO, mcIdPayload(id)));
   };
 
   // Stops for every mount the tracker set moving and that may be moving still.
   L.stopMoving = why => {
     const t = now(), stopped = [];
-    for (const [id, m] of Object.entries(mounts)) {
+    for (const [cam, m] of Object.entries(mounts)) {
       if (m.movedAt === null) continue;
-      if (t - m.movedAt < STOP_WORTH_MS && L.jog(+id, 0, 0) === '') stopped.push('PTS ' + id);
+      if (t - m.movedAt < STOP_WORTH_MS && L.jog(+cam, 0, 0) === '') stopped.push('PTS ' + cam);
       m.movedAt = null;
     }
     if (stopped.length) log('Stopped ' + stopped.join(', ') + ': ' + why);

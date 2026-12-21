@@ -192,10 +192,10 @@ class Cmd(IntEnum):
     HUB_NET            = 0xAF   # hub→clients, 72B: what reached it over the wire, its TCP clients
     # The multicam tracker's hold on a camera (firmware/shared/multicam_hold.h).
     # Sent and answered over the hub's WebSocket only; listed so the two agree.
-    MC_TAKE            = 0xB0   # client→hub: hold mount_id's camera for the tracker
-    MC_LET_GO          = 0xB1   # client→hub: the tracker has finished with it
-    MC_JOG             = 0xB2   # client→hub, 4B: pan, tilt int16 BE; a CMD_JOG 0x03 if held
-    MC_RELEASED        = 0xB3   # hub→clients, 2B: why, from where — the hub let it go
+    MC_TAKE            = 0xB0   # client→hub, 2B tracker: hold mount_id's camera for it
+    MC_LET_GO          = 0xB1   # client→hub, 2B tracker: it has finished with the camera
+    MC_JOG             = 0xB2   # client→hub, 7B: pan, tilt int16 BE, preset, tracker; a CMD_JOG 0x03 if held
+    MC_RELEASED        = 0xB3   # hub→clients, 4B: why, from where, tracker (0: all) — the hub let it go
     MC_PC_TRACK        = 0xB4   # PC→hub (0xFE), 2B: camera, 1|0 — CV Track has it / is done
 
 

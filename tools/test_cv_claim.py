@@ -91,7 +91,7 @@ for cam, on in ((1, True), (3, False), (5, True)):
 # An older hub knows nothing of it: its routing sends a packet on only to every
 # mount (0) or to one (1-5), so one to the hub goes nowhere.  To the camera, it
 # would reach the mount and be refused (NACK_UNKNOWN_CMD) once a second.
-fwd = HUB[HUB.index("static void forward_to_mounts(const ParsedPacket &pkt, uint8_t src) {"):]
+fwd = HUB[HUB.index("static void forward_to_mounts(const ParsedPacket &pkt, uint8_t src, uint32_t ws_client) {"):]
 route = fwd[fwd.index("if (pkt.mount_id == MOUNT_BROADCAST) {"):fwd.index("// Intercept JOG")]
 assert re.fullmatch(r"if \(pkt\.mount_id == MOUNT_BROADCAST\) \{\s*broadcast_to_mounts_routed\(raw, raw_len, false\);\s*"
                     r"\} else if \(pkt\.mount_id >= 1 && pkt\.mount_id <= NUM_MOUNTS\) \{\s*"

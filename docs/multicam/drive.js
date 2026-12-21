@@ -97,6 +97,7 @@ export class Drive {
     this.lostStopped = false; // the stop for this loss has gone
     this.wantsTake = false;   // picked: the hub is asked for the camera before its next jog
     this.held = false;        // taken from the hub, and not let go or released since
+    this.pt = 0;              // the preset its jogs are worked out for (1-4); 0: not known yet
     this.jogs = 0;            // sent, for the page
     this.stops = 0;
   }
@@ -182,11 +183,34 @@ const STILL = {
   link: 'the hub’s page is not answering',
   hub: 'the hub’s page is not connected to the hub',
   hidden: 'this page is hidden',
+  recording: 'the picture is a recording',
+  picture: 'no picture is arriving',
+  slow: 'too few detection rounds a second to steer by',
 };
 
+// Rounds a second below which no mount is moved (engine.js measures them). A
+// mount stops by itself 0.5 s after its last jog, so with fewer it would go in
+// jerks; and the speed law above allows for a picture BRAKE_DELAY_S old, not
+// for one half a second old, so it would swing past the person and back.
+export const MIN_ROUNDS_PER_S = 4;
+
+// Why this page cannot see well enough to move a mount, a STILL key, or ''.
+//   hidden  the page is: its rounds slow to a crawl
+//   kind    the picture's source: 'camera', 'recording', or '' for none. The
+//           people in a recording are not in the room.
+//   live    the camera is sending pictures (its track neither ended nor muted)
+//   slow    fewer rounds than MIN_ROUNDS_PER_S
+export function blindness({ hidden, kind, live, slow }) {
+  if (hidden) return 'hidden';
+  if (kind === 'recording') return 'recording';
+  if (kind !== 'camera' || !live) return 'picture';
+  return slow ? 'slow' : '';
+}
+
 // Every camera's mount: when it may move, and the stops when it may not.
-//   send(cam, [pan, tilt]) -> true once handed to the hub's page
-//   take(cam), letGo(cam)  -> likewise
+//   send(cam, [pan, tilt], pt) -> true once handed to the hub's page. pt: the
+//                                 preset the jog was worked out for
+//   take(cam), letGo(cam)      -> likewise
 // The hub moves a camera only while it holds it for this page. This page takes
 // it before the first jog after a pick (or after Move mounts is switched on),
 // and lets it go when it has finished with it: released, given up, its window
@@ -195,9 +219,8 @@ const STILL = {
 // when it ends. Moved by anyone else, the hub lets it go itself (released()),
 // and nothing goes to it again until someone picks: a camera this page does
 // not hold is sent nothing at all.
-// link: { ok, hub, mounts: { cam: { pt, presets } } } (link.js); visible: the
-// page can be seen (a hidden page's rounds slow to a crawl, so it moves
-// nothing).
+// link: { ok, hub, mounts: { cam: { pt, presets } } } (link.js); blind: why the
+// page cannot see well enough to move anything, or '' (blindness()).
 export class Mover {
   constructor({ send = () => false, take = () => false, letGo = () => false, log = () => {} } = {}) {
     this.send = send;
@@ -239,12 +262,11 @@ export class Mover {
     this.log(on ? 'Move mounts: on' : 'Move mounts: off');
   }
 
-  _why(link, visible) {
+  _why(link, blind) {
     if (!this.armed) return 'off';
     if (!link || !link.ok) return 'link';
     if (!link.hub) return 'hub';
-    if (!visible) return 'hidden';
-    return '';
+    return blind;
   }
 
   _note(why) {
@@ -258,16 +280,18 @@ export class Mover {
   _send(cam, d, jog, why) {
     if (!jog) return;
     if (!d.held) { d.forget(); return; }      // the hub let it go: nothing until a pick
-    if (!this.send(cam, jog)) { d.forget(); return; }
+    if (!this.send(cam, jog, d.pt)) { d.forget(); return; }
     if (!jog[0] && !jog[1] && why) this.log(`PTS ${cam}: stopped — ${why}`);
   }
 
   // Finished with the camera: a stop if it may be moving, then the hub may
   // have it back. Let go by this page, not by the hub, it may be taken again
-  // without a pick (its window back in the layout, still following).
-  _finish(cam, d, now, why) {
+  // without a pick (its window back in the layout, still following). With the
+  // hub not connected it is kept until it can be told: a let-go that went
+  // nowhere would leave the camera held, and refused to another tracker.
+  _finish(cam, d, link, now, why) {
     this._send(cam, d, d.stop(now), why);
-    if (!d.held) return;
+    if (!d.held || !link.hub) return;
     d.held = false;
     d.wantsTake = true;
     this.letGo(cam);
@@ -286,21 +310,22 @@ export class Mover {
 
   // After every detection round: followers is the engine's (PTS camera ->
   // Follower). The only place a mount is set moving.
-  round(followers, link, visible, now) {
-    const why = this._why(link, visible);
+  round(followers, link, blind, now) {
+    const why = this._why(link, blind);
     this._note(why);
     for (const [cam, f] of followers) {
       const d = this.drive(cam);
       if (f.picks !== this.picks.get(cam)) { this.picks.set(cam, f.picks); d.pick(); }
       if (!link || !link.ok) { d.forget(); continue; }    // it stops by itself
-      if (why === 'off') { this._finish(cam, d, now, STILL.off); continue; }
+      if (why === 'off') { this._finish(cam, d, link, now, STILL.off); continue; }
       if (f.state === 'idle' || f.state === 'lost') {
-        this._finish(cam, d, now, f.state === 'idle' ? 'released' : 'given up');
+        this._finish(cam, d, link, now, f.state === 'idle' ? 'released' : 'given up');
         continue;
       }
       const m = link.mounts && link.mounts[cam];
       const preset = presetOf(m);
       if (why || !preset) { this._send(cam, d, d.stop(now), why ? STILL[why] : 'the hub has not said its speed'); continue; }
+      d.pt = m.pt;
       const jog = d.round(f, preset, now);
       if (jog && f.state === 'following' && d.wantsTake) {
         if (!this.take(cam)) { d.forget(); continue; }
@@ -315,16 +340,16 @@ export class Mover {
 
   // Between rounds (a release, switching off, the page hidden, the link
   // changing): stops only, never a move.
-  settle(followers, link, visible, now) {
-    const why = this._why(link, visible);
+  settle(followers, link, blind, now) {
+    const why = this._why(link, blind);
     this._note(why);
     for (const [cam, f] of followers) {
       const d = this.drive(cam);
       if (!link || !link.ok) { d.forget(); continue; }
-      if (why === 'off') this._finish(cam, d, now, STILL.off);
+      if (why === 'off') this._finish(cam, d, link, now, STILL.off);
+      else if (f.state === 'idle' || f.state === 'lost')      // whatever else: there may be no round to do it
+        this._finish(cam, d, link, now, f.state === 'idle' ? 'released' : 'given up');
       else if (why) this._send(cam, d, d.stop(now), STILL[why]);
-      else if (f.state === 'idle' || f.state === 'lost')
-        this._finish(cam, d, now, f.state === 'idle' ? 'released' : 'given up');
     }
     this._gone(followers, link, now);
   }
@@ -334,7 +359,7 @@ export class Mover {
     for (const [cam, d] of this.drives) {
       if (followers.has(cam)) continue;
       if (!link || !link.ok) d.forget();
-      else this._finish(cam, d, now, 'no window in the layout');
+      else this._finish(cam, d, link, now, 'no window in the layout');
     }
   }
 

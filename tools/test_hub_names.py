@@ -384,7 +384,7 @@ print("   a moved rev fetches again; a camera whose answer was lost is asked for
 
 # ---- 4. the hub's glue, and the web app's --------------------------------------
 # The definitions, not the forward declarations that come first.
-fwd = HUB[HUB.index("static void forward_to_mounts(const ParsedPacket &pkt, uint8_t src) {"):]
+fwd = HUB[HUB.index("static void forward_to_mounts(const ParsedPacket &pkt, uint8_t src, uint32_t ws_client) {"):]
 fwd = fwd[:fwd.index("\n}\n")]
 assert fwd.index("handle_names_cmd(pkt)") < fwd.index("demo_consume_cmd"), \
     "names must be handled before the demo or the mounts see them"

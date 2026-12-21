@@ -19,14 +19,22 @@ WHAT THIS TEST IS PROTECTING.
   the jog that goes         the tracker's jog leaves the hub as the PC tracker's
                             CMD_JOG, byte for byte: pan and tilt clamped to
                             ±1000, slider and zoom 0, the axis mask 0x03, at the
-                            presets the mount is on (a jog carries them, and
-                            other ones would change its speed under the operator)
+                            pan/tilt preset it was worked out for (its size is a
+                            share of that one's speed: at the mount's own, a
+                            preset changed under it made the head lurch), or at
+                            the mount's own when it names none
   the hold                  taken, it moves; moved by anyone else, it is let go
                             and said; the jogs already on their way are dropped,
                             and said again at most every MC_TELL_EVERY_MS (across
                             millis() wrapping); a stop for a camera not held is
                             dropped and never said; let go by the tracker, it is
                             not taken back by a jog
+  two trackers              a camera is the one's that took it: another's pick is
+                            refused and said, its jogs and its stops never reach
+                            the mount, and its closing lets go only of its own;
+                            a page that lost the hub and came back still has its
+                            cameras; one that has gone from the hub without a
+                            word does not keep them from the next
   a hub restart             a moving jog for a camera nobody has moved since the
                             hub started takes it back; one moved since does not
   CV Track's claim          the PC app's CV Track says it has a camera
@@ -43,7 +51,7 @@ WHAT THIS TEST IS PROTECTING.
                             the displays, OSC — each naming itself — before it
                             reaches a mount; the tracker's own commands are
                             handled before anything is forwarded; its jog goes
-                            straight to the mount at the mount's presets, past
+                            straight to the mount at the preset it names, past
                             the display intercept; CV Track's claim is taken
                             with where it came from, logged, said to the tracker
                             when it lets a hold go, and its lapse is looked for
@@ -53,6 +61,7 @@ Skips the compiled part cleanly when no C++ compiler is present.  Run directly,
 or via tools/run_tests.sh with the rest.
 """
 import pathlib
+import random
 import re
 import shutil
 import struct
@@ -87,7 +96,7 @@ COMMANDS = {m.group(1): int(m.group(2), 16)
             for m in re.finditer(r"^\s*(CMD_[A-Z0-9_]+)\s*=\s*0x([0-9A-Fa-f]+)", PROTO, re.M)}
 ACTS = re.search(r"enum : uint8_t \{(.*?)\};", HOLD, re.S).group(1)
 ACT = {name: i for i, name in enumerate(re.findall(r"^\s*(MC_[A-Z_]+)", ACTS, re.M))}
-assert ACT["MC_NOT_OURS"] == 0 and len(ACT) == 11, ACT
+assert ACT["MC_NOT_OURS"] == 0 and len(ACT) == 13, ACT
 
 # ---- 1. every command decided ----------------------------------------------------------------
 print("1. every command decided:")
@@ -127,7 +136,8 @@ undecided = sorted(set(COMMANDS) - listed)
 assert not undecided, (f"decide whether these take a camera back from the multicam tracker, in\n"
                        f"    shared/multicam_hold.h mc_move_why() and here: {undecided}")
 assert not listed - set(COMMANDS), f"listed here but not in protocol.h: {sorted(listed - set(COMMANDS))}"
-assert set(WHY) == {"MC_WHY_" + w for w in set(TAKES.values())} | {"MC_WHY_JOG", "MC_WHY_LET_GO", "MC_WHY_CV"}, \
+assert set(WHY) == {"MC_WHY_" + w for w in set(TAKES.values())} | {"MC_WHY_JOG", "MC_WHY_LET_GO", "MC_WHY_CV",
+                                                                      "MC_WHY_TRACKER"}, \
     sorted(WHY)
 print(f"   each of protocol.h's {len(COMMANDS)} commands is a move or is not, by name   OK")
 
@@ -164,11 +174,12 @@ int main() {
             printf("%u\n", mc_move_why((uint8_t)strtoul(c.c_str(), nullptr, 16), p, (uint16_t)n));
         } else if (op == "T") {
             unsigned m, pt, sl; unsigned long now; in >> m >> c >> ph >> pt >> sl >> now;
+            unsigned client = 1, here = 1; in >> client >> here;      // the page it came through; the holder's is there
             int n = bytes_of(ph, p); uint8_t jog[MC_JOG_LEN];
             uint8_t a = mc_from_tracker(&H, (uint8_t)m, (uint8_t)strtoul(c.c_str(), nullptr, 16), p, (uint16_t)n,
-                                        (uint8_t)pt, (uint8_t)sl, (uint32_t)now, jog);
+                                        (uint8_t)pt, (uint8_t)sl, client, here != 0, (uint32_t)now, jog);
             printf("%u ", a);
-            if (a == MC_SEND || a == MC_RETAKEN) hex(jog, MC_JOG_LEN); else printf("-");
+            if (a == MC_SEND || a == MC_RETAKEN || a == MC_TAKEN_OVER) hex(jog, MC_JOG_LEN); else printf("-");
             printf("\n");
         } else if (op == "O") {
             unsigned m, src; unsigned long now; in >> m >> c >> ph >> src >> now;
@@ -177,6 +188,10 @@ int main() {
                                             (uint16_t)n, (uint8_t)src, (uint32_t)now));
         } else if (op == "S") {
             for (int i = 0; i < NUM_MOUNTS; i++) printf("%d:%u:%u ", H.held[i] ? 1 : 0, H.why[i], H.src[i]);
+            printf("\n");
+        } else if (op == "B") {
+            for (int i = 0; i < NUM_MOUNTS; i++)
+                if (H.held[i]) printf("%04x/%u ", H.by[i], (unsigned)H.via[i]); else printf("- ");
             printf("\n");
         } else if (op == "C") {
             unsigned src; unsigned long now; in >> src >> ph >> now;
@@ -198,7 +213,7 @@ int main() {
             uint16_t len = build_packet(b, (uint8_t)m, (uint16_t)seq, (CmdType)strtoul(c.c_str(), nullptr, 16), p, (uint8_t)n);
             hex(b, len); printf("\n");
         } else if (op == "TXT") {
-            for (unsigned w = 0; w <= 10; w++) printf("%s|", mc_why_text((uint8_t)w));
+            for (unsigned w = 0; w <= 11; w++) printf("%s|", mc_why_text((uint8_t)w));
             printf("\n");
             for (unsigned s = 0; s <= 5; s++) printf("%s|", mc_src_text((uint8_t)s));
             printf("\n");
@@ -270,8 +285,18 @@ for i, (m, pan, tilt, pt, sl) in enumerate(CASES):
 got = run([f"PKT {m} {40 + i} 01 {pl}" for i, (m, pl, _) in enumerate(pkts)])
 for (m, _, want), g in zip(pkts, got):
     assert bytes.fromhex(g) == want, f"mount {m}: the hub's packet {g} vs the PC's {want.hex()}"
+# It names the pan/tilt preset it was worked out for, and goes at that one: 1000
+# is that preset's top speed.  The mount is on 4 and 2 here.
+lines, wants = ["RESET", "T 1 b0 - 4 2 0"], []
+for says, goes, what in [(b"\1", 1, "worked out for preset 1"), (b"\3", 3, "for 3"), (b"\4", 4, "for 4"),
+                         (b"\0", 4, "naming none"), (b"\5", 4, "naming one there is not"), (b"", 4, "from an older page")]:
+    lines.append(f"T 1 b2 {(struct.pack('>hh', 500, -250) + says).hex()} 4 2 10")
+    wants.append((encode_jog(500, -250, 0, 0, goes, 2, 0x03).hex(), what))
+for g, (want, what) in zip(run(lines)[2:], wants):
+    assert g.split() == [str(ACT["MC_SEND"]), want], f"a jog {what}, the mount on 4: {g}, not {want}"
 print("   the PC tracker's CMD_JOG, byte for byte, packet and all: pan and tilt clamped\n"
-      "   to ±1000, slider and zoom 0, the mask 0x03, the presets the mount is on   OK")
+      "   to ±1000, slider and zoom 0, the mask 0x03, at the pan/tilt preset it was\n"
+      "   worked out for, or the mount's own when it names none   OK")
 
 # ---- 3. the hold --------------------------------------------------------------------------------
 print("\n3. the hold:")
@@ -343,6 +368,132 @@ print("   taken, its jogs go; a speed, a stored position, a camera control keep 
       "   jogs on their way are dropped, said again at most every 0.5 s, across the\n"
       "   millis() wrap; stops never said; let go, a jog does not take it back; after a\n"
       "   hub restart a jog takes back a camera nobody has moved, not one moved since   OK")
+
+# Two trackers.  T <PTS> <cmd> <payload> <presets> <now> <the page it came through> <the holder's page is there>
+TA, TB, TC = 0x1234, 0xBEEF, 0x0007
+
+
+def take(cam, who, now, page, here=1):
+    return f"T {cam} b0 {who:04x} 2 2 {now} {page} {here}"
+
+
+def let_go(cam, who, now, page, here=1):
+    return f"T {cam} b1 {who:04x} 2 2 {now} {page} {here}"
+
+
+def move(cam, who, now, page, here=1, pan=300):
+    return f"T {cam} b2 {struct.pack('>hhBH', pan, 0, 2, who).hex()} 2 2 {now} {page} {here}"
+
+
+two = [
+    ("RESET", None, "a hub just started"),
+    (take(1, TA, 100, 71), A["taken"], "the first picks PTS 1"),
+    (take(2, TB, 110, 82), A["taken"], "the second PTS 2"),
+    (move(1, TA, 120, 71), A["send"], "each moves its own"),
+    (move(2, TB, 121, 82), A["send"], "each moves its own"),
+    (take(1, TB, 200, 82), A["anothers"], "the second picks PTS 1: refused, and told"),
+    (take(1, TB, 210, 82), A["anothers"], "and again: every pick is answered"),
+    ("B", "1234/71 beef/82 - - -", "each still has its own"),
+    (move(1, TB, 300, 82), A["nothing"], "its jogs for it go nowhere: the refusal said it"),
+    (move(1, TB, 710, 82), A["anothers"], "... said again after 500 ms"),
+    (move(1, TB, 5000, 82, pan=0), A["nothing"], "nor does its stop, which would stop the first's camera"),
+    (move(1, TA, 5001, 71), A["send"], "the first's go on"),
+    (let_go(1, TB, 5100, 82), A["nothing"], "the second closes, letting go of all five: not of PTS 1..."),
+    (let_go(2, TB, 5101, 82), A["let_go"], "... but of its own"),
+    (move(1, TA, 5110, 71), A["send"], "and the first still has PTS 1"),
+    ("B", "1234/71 - - - -", "the first's alone"),
+    (move(1, TA, 6000, 73, 0), A["send"], "the first loses the hub and comes back: still its own, through its new page"),
+    ("B", "1234/73 - - - -", "known by its number, not its connection"),
+    (take(1, TA, 6010, 74, 0), A["nothing"], "a pick after another such loss: nothing new..."),
+    ("B", "1234/74 - - - -", "... but where it speaks from is"),
+    (take(1, TB, 6100, 82), A["anothers"], "with its page there, the second is refused"),
+    (take(1, TB, 6200, 82, 0), A["taken"], "with it gone without a word, it may have it"),
+    ("B", "beef/82 - - - -", "the second's"),
+    (move(1, TC, 7000, 95, 0, pan=0), A["nothing"], "a third's stop takes nothing over"),
+    (move(1, TC, 7001, 95, 0), A["taken_over"], "its move does, from a page that has gone"),
+    ("B", "0007/95 - - - -", "the third's"),
+    (f"O 1 10 0302 {W} 7100", "1", "a recall from a phone: released, whoever's it was"),
+    (take(1, TA, 7200, 74), A["taken"], "and the first to pick it has it"),
+    (move(1, TC, 7601, 95), A["anothers"], "the third, still jogging, is told whose it is"),
+    (f"{'C'} {P} 0101 7700", f"{A['cv_took']} 1", "CV Track starts on it: let go"),
+    (take(1, TB, 7800, 82), A["refused"], "and neither tracker can pick it"),
+    ("RESET", None, "the hub restarts"),
+    (move(3, TB, 10, 11), A["retaken"], "the second's jog takes its own back"),
+    (move(3, TA, 20, 12), A["anothers"], "the first's does not take it from there"),
+    ("B", "- - beef/11 - -", "the second's"),
+    ("RESET", None, "a page from before there was a number"),
+    ("T 1 b0 - 2 2 10 5 1", A["taken"], "is number 0"),
+    ("T 1 b2 012c0000 2 2 20 5 1", A["send"], "and moves its camera"),
+    (take(1, TA, 30, 6), A["anothers"], "which is not the first's"),
+]
+out = run([c for c, _, _ in two])
+for (c, want, what), g in zip(two, out):
+    if want is None:
+        continue
+    got = g.split()[0] if c.startswith("T") else g.strip()
+    assert got == want, f"{what}: `{c}` gave {g!r}, not {want!r}"
+
+# Three trackers, their pages coming and going, and operators, at random.
+rng = random.Random(20261221)
+page = {w: 10 + k for k, w in enumerate((TA, TB, TC))}       # through which page each speaks now
+here, fresh = set(page.values()), 100
+script, checks, owner, now = ["RESET"], [None], [None] * 5, 0
+since = [False] * 5                                          # moved by an operator or let go since the hub started
+for _ in range(12000):
+    now += rng.randrange(120)
+    who, cam, r = rng.choice((TA, TB, TC)), rng.randrange(1, 6), rng.random()
+    if r < 0.04:                                             # its page goes, and maybe comes back as another
+        here.discard(page[who])
+        continue
+    if page[who] not in here:
+        fresh += 1
+        page[who] = fresh
+        here.add(fresh)
+    had = owner[cam - 1]                                     # (tracker, page) or None, by the rules above
+    there = int(had is not None and had[1] in here)
+    mine = had is not None and had[0] == who
+    if r < 0.30:
+        script.append(take(cam, who, now, page[who], there))
+        ok = had is None or mine or not there
+        checks.append((ok, "a pick"))
+    elif r < 0.40:
+        script.append(let_go(cam, who, now, page[who], there))
+        if mine:
+            owner[cam - 1], since[cam - 1] = None, True
+        checks.append((False, "a let-go"))
+        ok = False
+    elif r < 0.50:
+        script.append(f"O {cam} 10 0302 {W} {now}")
+        owner[cam - 1], since[cam - 1] = None, True
+        checks.append(None)
+        ok = False
+    else:
+        script.append(move(cam, who, now, page[who], there))
+        ok = mine or (not there if had else not since[cam - 1])
+        checks.append((ok, "a jog"))
+    if ok:
+        owner[cam - 1] = (who, page[who])
+    script.append("B")
+    checks.append(" ".join(f"{o[0]:04x}/{o[1]}" if o else "-" for o in owner))
+GOES = {A["send"], A["retaken"], A["taken_over"]}
+moved = refused = 0
+for c, want, g in zip(script, checks, run(script)):
+    if isinstance(want, str):
+        assert g.strip() == want, f"after `{last}`: {g!r}, not {want!r}"
+    elif want:
+        ok, what = want
+        act = g.split()[0]
+        if what == "a jog":
+            assert (act in GOES) == ok, f"`{c}`: {g!r}: a jog reached the mount from the wrong tracker, or not from the right one"
+            moved, refused = moved + ok, refused + (not ok)
+        elif what == "a pick":
+            assert (act in (A["taken"], A["nothing"])) == ok and (ok or act == A["anothers"]), f"`{c}`: {g!r}"
+    last = c
+assert moved > 500 and refused > 500, (moved, refused)
+print(f"   two trackers: each has the cameras it took, and only its own jogs reach them; a\n"
+      f"   pick on the other's is refused and said; closing lets go of its own alone; back\n"
+      f"   after losing the hub it still has them, gone without a word it does not keep\n"
+      f"   them; and three at random, their pages coming and going: the same   OK")
 
 # ---- 4. CV Track's claim ------------------------------------------------------------------------
 print("\n4. CV Track's claim (CMD_MC_PC_TRACK):")
@@ -454,7 +605,7 @@ for code, text in page_why.items():
 assert set(page_src) == set(SRC.values()) - {SRC["MC_SRC_HUB"]}, page_src
 for code, text in page_src.items():
     assert src_c[code] == text, f"source {code}: the hub says {src_c[code]!r}, its page {text!r}"
-assert src_c[SRC["MC_SRC_HUB"]] == "" and why_c[0] == "moved" and why_c[10] == "moved"
+assert src_c[SRC["MC_SRC_HUB"]] == "" and why_c[0] == "moved" and why_c[11] == "moved"
 for name, val in COMMANDS.items():
     if name.startswith("CMD_MC_") and name not in CLAIMS:     # CV Track's is the PC app's, not the page's
         m = re.search(rf"\b{name} = 0x([0-9A-F]+)", PAGE)
@@ -465,19 +616,21 @@ print("   the hub's log and its page say the same words for every reason and sou
 # ---- 6. where it is wired ---------------------------------------------------------------------------
 print("\n6. where it is wired (esp32_hub_eth.ino):")
 assert '#include "../shared/multicam_hold.h"' in HUB
-fwd = body(HUB, "static void forward_to_mounts(const ParsedPacket &pkt, uint8_t src) {")
-order = ["handle_names_cmd(pkt)", "if (handle_multicam_cmd(pkt, src)) return;",
+fwd = body(HUB, "static void forward_to_mounts(const ParsedPacket &pkt, uint8_t src, uint32_t ws_client) {")
+order = ["handle_names_cmd(pkt)", "if (handle_multicam_cmd(pkt, src, ws_client)) return;",
          "multicam_note_cmd(pkt.mount_id, pkt.cmd, pkt.payload, pkt.payload_len, src);", "send_to_mount_routed("]
 missing = [x for x in order if x not in fwd]
 assert not missing, f"forward_to_mounts lost {missing}"
 at = [fwd.index(x) for x in order]
 assert at == sorted(at), "forward_to_mounts: the tracker's commands, then the hold, before anything reaches a mount"
 assert fwd.index("multicam_note_cmd(") < fwd.index("broadcast_to_mounts_routed("), "a broadcast passes the hold too"
-calls = re.findall(r"forward_to_mounts\(pkt(?:, (\w+))?\);", HUB)
-assert sorted(calls) == ["MC_SRC_PC", "MC_SRC_PC", "MC_SRC_WEB"], \
+calls = re.findall(r"forward_to_mounts\(pkt(?:, ([\w.]+(?:, [\w.]+)?))?\);", HUB)
+assert sorted(calls) == ["MC_SRC_PC", "MC_SRC_PC", "MC_SRC_WEB, ws_msg.client"], \
     f"the WebSocket is the web app, USB and TCP the PC app: {calls}"
 ws = HUB[HUB.index("// ---- WebSocket RX → mounts"):]
-assert "forward_to_mounts(pkt, MC_SRC_WEB);" in ws[:ws.index("MARK(SEC_WS);")]
+assert "forward_to_mounts(pkt, MC_SRC_WEB, ws_msg.client);" in ws[:ws.index("MARK(SEC_WS);")]
+assert re.search(r"msg\.client\s*=\s*client->id\(\);", body(HUB, "static void on_ws_event(")), \
+    "a page's command no longer says which page: a camera's holder cannot be told from one that has gone"
 ui = body(HUB, "static void ui_send_to_mount(uint8_t mount_id, CmdType cmd,\n"
                "                              const uint8_t *payload, uint8_t plen, uint8_t src) {")
 assert ui.split("{", 1)[1].strip().startswith("multicam_note_cmd(mount_id, cmd, payload, plen, src);"), \
@@ -494,18 +647,24 @@ assert len(others) >= 5, others
 for c in others:
     cmd = c.split(",")[1].strip()
     assert cmd in kept, f"ui_send_to_mount({c}) sends {cmd}, a move, as the hub's own: name where it came from"
-mc = body(HUB, "static bool handle_multicam_cmd(const ParsedPacket &pkt, uint8_t src) {")
-for need in ("_mount_pt_preset[pkt.mount_id - 1]", "_mount_sl_preset[pkt.mount_id - 1]",
+mc = body(HUB, "static bool handle_multicam_cmd(const ParsedPacket &pkt, uint8_t src, uint32_t client) {")
+for need in ("cam ? pkt.mount_id - 1 : 0;", "cam ? _mount_pt_preset[i] : 0;", "cam ? _mount_sl_preset[i] : 0;",
              "build_packet(raw, pkt.mount_id, pkt.seq, CMD_JOG, jog, MC_JOG_LEN)",
-             "send_to_mount_routed(pkt.mount_id - 1, raw, raw_len)", "mc_tell(pkt.mount_id)"):
+             "send_to_mount_routed(pkt.mount_id - 1, raw, raw_len)",
+             "_mc.held[i] && _ws.hasClient(_mc.via[i])",
+             "const uint16_t who = mc_tracker(pkt.cmd, pkt.payload, pkt.payload_len);"):
     assert need in mc, f"handle_multicam_cmd: no {need}"
 assert "forward_to_mounts" not in mc and "disp_update_preset" not in mc, \
     "the tracker's jog must go straight to the mount: through the display intercept it puts 100 a second on its UART"
-tell = body(HUB, "static void mc_tell(uint8_t mount_id) {")
-assert "{ _mc.why[i], _mc.src[i] }" in tell and "CMD_MC_RELEASED, pl, 2)" in tell and "_ws.binaryAll(" in tell
+tell = body(HUB, "static void mc_tell(uint8_t mount_id, uint8_t why, uint8_t src, uint16_t tracker = 0) {")
+assert "{ why, src, (uint8_t)(tracker >> 8), (uint8_t)tracker }" in tell and "CMD_MC_RELEASED, pl, sizeof(pl))" in tell \
+    and "_ws.binaryAll(" in tell
+assert "_ws.client(" not in re.sub(r"//.*", "", HUB), \
+    "one WebSocket client by its pointer: the library gives up the lock that keeps it alive before handing it over"
 note = body(HUB, "static void multicam_note_cmd(uint8_t mount_id, uint8_t cmd, const uint8_t *payload,\n"
                  "                              uint8_t plen, uint8_t src) {")
-assert "mc_from_operator(&_mc, mount_id, cmd, payload, plen, src, millis())" in note and "mc_tell(" in note \
+assert "mc_from_operator(&_mc, mount_id, cmd, payload, plen, src, millis())" in note \
+    and "mc_tell((uint8_t)(i + 1), _mc.why[i], _mc.src[i]);" in note \
     and "[MULTICAM]" in note, "a release is logged and said"
 assert "if (pkt.cmd == CMD_JOG || pkt.cmd == CMD_MC_JOG) _ws_last_jog_ms = millis();" in ws, \
     "the tracker's jogs load the radio as a phone's do: they slow STATUS to the web app the same way\n" \
@@ -523,11 +682,18 @@ def branch(src, act):
     return src[i:j if j >= 0 else len(src)]
 
 
-for act, need in (("MC_CV_TOOK", "mc_tell(cam);"), ("MC_CV_ON", ""), ("MC_CV_OFF", "")):
+for act, need in (("MC_CV_TOOK", "mc_tell(cam, MC_WHY_CV, MC_SRC_PC);"), ("MC_CV_ON", ""), ("MC_CV_OFF", "")):
     b = branch(pc, act)
     assert "[MULTICAM]" in b and need in b, f"handle_multicam_cmd: {act} logged{' and said' if need else ''}"
-b = branch(mc, "MC_REFUSED")
-assert "[MULTICAM]" in b and "mc_tell(pkt.mount_id);" in b, "handle_multicam_cmd: a refused pick logged and said"
+for act, need in (("MC_REFUSED", "mc_tell(pkt.mount_id, _mc.why[i], _mc.src[i], who);"),
+                  ("MC_ANOTHERS", "mc_tell(pkt.mount_id, MC_WHY_TRACKER, MC_SRC_HUB, who);")):
+    b = branch(mc, act)
+    assert "[MULTICAM]" in b and need in b, \
+        f"handle_multicam_cmd: {act} logged, and said to the one that asked: told to all, the other would let go of its own"
+assert "mc_tell(pkt.mount_id, _mc.why[i], _mc.src[i], who);" in branch(mc, "MC_TELL"), "handle_multicam_cmd: said to the one that asked"
+m = re.search(r"else if \(([^{}]*)\) \{(?=[^\n]*\n)(?:(?!\n    \}).)*?send_to_mount_routed\(", mc, re.S)
+assert m and set(re.findall(r"act == (\w+)", m.group(1))) == {"MC_SEND", "MC_RETAKEN", "MC_TAKEN_OVER"}, \
+    f"handle_multicam_cmd: the jogs that go on to the mount: {m and m.group(1)}"
 loop = body(HUB, "void loop() {")
 assert "mc_cv_expire(&_mc, now)" in loop, "loop(): a lapsed CV Track claim is never looked for"
 at = loop.index("mc_cv_expire(&_mc, now)")
@@ -538,7 +704,7 @@ assert "[MULTICAM] PTS %d: no word from CV Track" in loop[at:at + 600] and "MC_P
     "a lapsed claim is logged"
 print("   the WebSocket, USB, TCP, the displays and OSC each name themselves and pass\n"
       "   the hold before a mount; the tracker's commands first; its jog straight to the\n"
-      "   mount at the mount's presets; a release logged and said; CV Track's claim\n"
+      "   mount at the preset it names; a release logged and said; CV Track's claim\n"
       "   judged by where it came from, logged, said; its lapse looked for every pass   OK")
 
 print("\nALL CHECKS PASSED")

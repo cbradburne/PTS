@@ -6,9 +6,10 @@
  * The tracker (docs/multicam) reaches the hub through the hub's page /multicam
  * (multicam_link.h). Its jogs arrive as CMD_MC_JOG, pan and tilt only, and the
  * hub sends each on as the PC tracker's CMD_JOG (the axis mask 0x03) at the
- * speed presets the mount is on — but only for a camera it holds for the
- * tracker: one the tracker took (CMD_MC_TAKE, when a person is picked with
- * Move mounts on, or Move mounts is switched on) and nobody has moved since.
+ * speed preset the tracker worked it out for — but only for a camera it holds
+ * for the tracker: one the tracker took (CMD_MC_TAKE, when a person is picked
+ * with Move mounts on, or Move mounts is switched on) and nobody has moved
+ * since.
  *
  * A move of that camera from anywhere else releases it: the web app, the PC
  * app, a hub display, OSC. The hub says so (CMD_MC_RELEASED: why, and from
@@ -42,6 +43,14 @@
  * hub. So tracking carries on across a hub restart. A camera that was moved, or
  * that the tracker let go, is not taken back: the hub tells the tracker again.
  *
+ * Two trackers can be open at once, in two windows or on two computers. Each
+ * hub page picks a number for itself when it opens and says it with every
+ * command, and a camera belongs to the one that took it: another's pick is
+ * refused, told why, and another closing lets go only of its own. A camera
+ * whose page has gone from the hub without a word may be taken over. The page
+ * is known by its number and not by its connection, so one that loses the hub
+ * and comes back still has its cameras.
+ *
  * Pure: tools/test_multicam_hold.py compiles it on this computer.
  */
 #include <stdint.h>
@@ -59,6 +68,7 @@
 #define MC_WHY_HOME       7   // homing, or finding limits
 #define MC_WHY_LET_GO     8   // the tracker let it go itself
 #define MC_WHY_CV         9   // the PC app's CV Track has it (CMD_MC_PC_TRACK)
+#define MC_WHY_TRACKER   10   // another tracker has it
 
 // Where the command came from: payload[1].
 #define MC_SRC_HUB        0   // the hub itself (none of the below)
@@ -82,7 +92,16 @@ struct McHold {
     uint32_t told_ms[NUM_MOUNTS];
     bool     cv[NUM_MOUNTS];      // the PC app's CV Track has claimed it...
     uint32_t cv_ms[NUM_MOUNTS];   // ...and said so last at this time
+    uint16_t by[NUM_MOUNTS];      // held: which tracker's (mc_tracker())...
+    uint32_t via[NUM_MOUNTS];     // ...and the WebSocket client it last spoke through
 };
+
+// Which tracker is speaking: the number its hub page picked when it opened,
+// after whatever the command itself says. 0: a page from before there was one.
+static inline uint16_t mc_tracker(uint8_t cmd, const uint8_t *p, uint16_t n) {
+    const uint16_t at = cmd == CMD_MC_JOG ? 5 : 0;
+    return n >= at + 2 ? (uint16_t)(((uint16_t)p[at] << 8) | p[at + 1]) : 0;
+}
 
 // Does the PC app's CV Track have mount i + 1's camera?  Only while its claim
 // is fresh: one not renewed for MC_PC_TRACK_LEASE_MS counts for nothing.
@@ -120,8 +139,10 @@ enum : uint8_t {
     MC_LET_GO,        // the tracker let it go
     MC_SEND,          // send jog[] to the mount as a CMD_JOG
     MC_RETAKEN,       // the same, and the jog took the camera back after a hub restart
+    MC_TAKEN_OVER,    // the same, and it took over a camera whose page has gone
     MC_TELL,          // not held: send CMD_MC_RELEASED with why[] and src[]
     MC_REFUSED,       // a take refused, CV Track has it: the same, and log it
+    MC_ANOTHERS,      // another tracker has it: send CMD_MC_RELEASED with MC_WHY_TRACKER
     MC_CV_ON,         // CV Track claimed a camera the tracker did not have
     MC_CV_TOOK,       // ...one the tracker had: let go, send CMD_MC_RELEASED
     MC_CV_OFF,        // CV Track finished with it
@@ -131,19 +152,40 @@ static inline int16_t mc_clamp(int16_t v) {
     return v > MC_JOG_MAX ? MC_JOG_MAX : v < -MC_JOG_MAX ? -MC_JOG_MAX : v;
 }
 
-// CMD_MC_TAKE, CMD_MC_LET_GO, CMD_MC_JOG, from the tracker's page. pt and sl
-// are the presets the mount is on, from its STATUS; a jog carries them, and
-// one carrying any others would change the mount's speed under the operator.
+// CMD_MC_TAKE, CMD_MC_LET_GO, CMD_MC_JOG, from a tracker's page.
+//
+// pt and sl are the presets the mount is on, from its STATUS. A jog says which
+// pan/tilt preset it was worked out for, and goes at that one: its size is a
+// share of that preset's top speed. It went at the mount's own until
+// 2026-12-21, and when an operator changed the preset, the jogs worked out
+// before the page had heard of it (up to a second's worth, while jogs keep the
+// radio busy) ran at the new one: three times too fast from the second preset
+// to the fourth. A jog's preset is for that jog alone: the mount stays on the
+// one the operator chose.
+//
+// client: the WebSocket client it came through. holder_here: whether the one
+// the camera's holder last spoke through is still connected.
 static inline uint8_t mc_from_tracker(McHold *h, uint8_t mount_id, uint8_t cmd,
                                       const uint8_t *p, uint16_t n,
-                                      uint8_t pt, uint8_t sl, uint32_t now,
-                                      uint8_t jog[MC_JOG_LEN]) {
+                                      uint8_t pt, uint8_t sl,
+                                      uint32_t client, bool holder_here,
+                                      uint32_t now, uint8_t jog[MC_JOG_LEN]) {
     if (cmd != CMD_MC_TAKE && cmd != CMD_MC_LET_GO && cmd != CMD_MC_JOG && cmd != CMD_MC_RELEASED)
         return MC_NOT_OURS;
     if (cmd == CMD_MC_RELEASED || mount_id < 1 || mount_id > NUM_MOUNTS) return MC_NOTHING;
-    const int i = mount_id - 1;
+    const int      i        = mount_id - 1;
+    const uint16_t who      = mc_tracker(cmd, p, n);
+    const bool     anothers = h->held[i] && h->by[i] != who;
     if (cmd == CMD_MC_TAKE) {
-        if (h->held[i]) return MC_NOTHING;
+        if (anothers && holder_here) {
+            h->told[i]    = true;
+            h->told_ms[i] = now;
+            return MC_ANOTHERS;
+        }
+        if (h->held[i] && !anothers) {
+            h->via[i] = client;
+            return MC_NOTHING;
+        }
         if (mc_cv_has(h, i, now)) {                // CV Track has it: say so, at once
             h->why[i]     = MC_WHY_CV;
             h->src[i]     = MC_SRC_PC;
@@ -152,10 +194,12 @@ static inline uint8_t mc_from_tracker(McHold *h, uint8_t mount_id, uint8_t cmd,
             return MC_REFUSED;
         }
         h->held[i] = true;
+        h->by[i]   = who;
+        h->via[i]  = client;
         return MC_TAKEN;
     }
     if (cmd == CMD_MC_LET_GO) {
-        if (!h->held[i]) return MC_NOTHING;
+        if (!h->held[i] || anothers) return MC_NOTHING;
         h->held[i] = false;
         h->why[i]  = MC_WHY_LET_GO;
         h->src[i]  = MC_SRC_HUB;
@@ -165,22 +209,25 @@ static inline uint8_t mc_from_tracker(McHold *h, uint8_t mount_id, uint8_t cmd,
     const int16_t pan  = mc_clamp((int16_t)(((uint16_t)p[0] << 8) | p[1]));
     const int16_t tilt = mc_clamp((int16_t)(((uint16_t)p[2] << 8) | p[3]));
     uint8_t act = MC_SEND;
-    if (!h->held[i]) {
+    if (!h->held[i] || anothers) {
         if (!pan && !tilt) return MC_NOTHING;      // a stop for a camera it does not have
-        if (h->why[i] == 0) {                      // nobody has moved it since the hub started
+        if (anothers ? !holder_here                // its page has gone: this one reloaded, say
+                     : h->why[i] == 0) {           // nobody has moved it since the hub started
             h->held[i] = true;
-            act = MC_RETAKEN;
+            act = anothers ? MC_TAKEN_OVER : MC_RETAKEN;
         } else {
             if (h->told[i] && now - h->told_ms[i] < MC_TELL_EVERY_MS) return MC_NOTHING;
             h->told[i]    = true;
             h->told_ms[i] = now;
-            return MC_TELL;
+            return anothers ? MC_ANOTHERS : MC_TELL;
         }
     }
+    h->by[i]  = who;
+    h->via[i] = client;
     jog[0] = (uint8_t)((uint16_t)pan >> 8);  jog[1] = (uint8_t)pan;
     jog[2] = (uint8_t)((uint16_t)tilt >> 8); jog[3] = (uint8_t)tilt;
     jog[4] = jog[5] = jog[6] = jog[7] = 0;     // slider and zoom: left alone by the mask
-    jog[8]  = pt;
+    jog[8]  = (n >= 5 && p[4] >= 1 && p[4] <= 4) ? p[4] : pt;
     jog[9]  = sl;
     jog[10] = MC_PAN_TILT;
     return act;
@@ -262,6 +309,7 @@ static inline const char *mc_why_text(uint8_t why) {
         case MC_WHY_HOME:    return "homed";
         case MC_WHY_LET_GO:  return "let go by the tracker";
         case MC_WHY_CV:      return "taken by CV Track";
+        case MC_WHY_TRACKER: return "another tracker has it";
         default:             return "moved";
     }
 }

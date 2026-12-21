@@ -9,7 +9,7 @@
 //     the same hysteresis (hold until the head leaves the box, then move until
 //     it is back near the target);
 //   - when the person is gone: searching, then lost, after the PC tracker's
-//     give-up time.
+//     give-up time. A picture that has frozen counts as gone.
 //
 // The numbers are the PC tracker's (pc_app/cv/tracking_loop.py), mirrored.
 // tools/test_multicam_follow.py reads them from its source, so the two cannot
@@ -32,6 +32,13 @@ export const ARRIVE_FRACTION = 0.015;  // once moving, until it is back within t
 export const IOU_REANCHOR = 0.30;      // boxes overlapping this much are the same person
 export const REACQUIRE_WIDTHS = 1.5;   // else the nearest head within this many box widths
 export const MAX_LOST_S = 2.0;         // unseen this long and the tracker gives up
+
+// A window whose picture has been exactly the same, to the last pixel, for
+// this long has frozen. A camera's picture never is: there is always noise in
+// it. The feed, the capture device or the browser has stopped and is showing
+// its last picture, and a mount steered by it would run on towards a person it
+// can never reach. Long enough for a slow source: two new pictures a second.
+export const FROZEN_S = 0.5;
 
 // A click within this share of the picture's width of someone's head picks
 // them even outside their box (a small figure in a wide shot).
@@ -74,6 +81,8 @@ export class Follower {
     this.switches = 0;            // times the followed person was found again
     this.picks = 0;               // people picked: a new one is a new person to follow
     this.note = '';               // why it was released, when not by this page's operator
+    this.changedAt = null;        // when this window last showed something new
+    this.frozen = false;          // nothing new for FROZEN_S
   }
 
   // ---- what the operator does ----------------------------------------------
@@ -138,14 +147,17 @@ export class Follower {
   }
 
   // ---- each detection round ------------------------------------------------
-  update(people, w, h, headHeight, hold, now) {
+  // same: this window's picture is exactly the last round's.
+  update(people, w, h, headHeight, hold, now, same = false) {
     this.people = people.slice();
     this.size = [w, h];
     this.target = [w / 2, headHeight * h];
     this.hold = hold;
     this.picked = null;
+    if (!same || this.changedAt === null) this.changedAt = now;
+    this.frozen = now - this.changedAt >= FROZEN_S;
     if (this.state === 'idle' || this.state === 'lost') return;
-    const match = this._match();
+    const match = this.frozen ? null : this._match();    // frozen: that is where they were
     if (match) {
       if (this.state === 'searching') this.switches += 1;
       this.state = 'following';
@@ -157,7 +169,7 @@ export class Follower {
       this._judge();
       return;
     }
-    if (this.lostSince === null) this.lostSince = now;
+    if (this.lostSince === null) this.lostSince = this.frozen ? this.changedAt : now;
     this.lostFor = now - this.lostSince;
     this.state = this.lostFor >= MAX_LOST_S ? 'lost' : 'searching';
     this.moving = [false, false];    // the PC tracker stops: nothing to aim at
@@ -210,6 +222,7 @@ export class Follower {
       err: this.err.slice(),
       lost_for: Math.round(this.lostFor * 10) / 10,
       note: this.note,
+      frozen: this.frozen,
     };
   }
 }

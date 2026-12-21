@@ -857,16 +857,20 @@ typedef enum : uint8_t {
     // The multicam tracker (docs/multicam), through the hub's page /multicam.
     // The hub moves a camera for it only while it holds the camera, and any
     // other move of that camera releases it: shared/multicam_hold.h.
-    // client → hub, no payload: hold mount_id's camera for the tracker.
+    // Each ends with the tracker's number (u16 BE, picked by its hub page when
+    // it opens), so that two open at once each have their own cameras.  Left
+    // out it is 0, as is the preset of a jog that does not say one.
+    // client → hub, 2B: tracker.  Hold mount_id's camera for it.
     CMD_MC_TAKE           = 0xB0,
-    // client → hub, no payload: the tracker has finished with mount_id's camera.
+    // client → hub, 2B: tracker.  It has finished with mount_id's camera.
     CMD_MC_LET_GO         = 0xB1,
-    // client → hub, 4B: pan, tilt (int16 BE, ±1000).  Sent on as a CMD_JOG with
-    // the axis mask 0x03 at the mount's own presets, if the hub holds it.
+    // client → hub, 7B: pan, tilt (int16 BE, ±1000), the pan/tilt preset they
+    // were worked out for (1-4, or 0: the mount's own), tracker.  Sent on as a
+    // CMD_JOG with the axis mask 0x03 at that preset, if the hub holds it.
     CMD_MC_JOG            = 0xB2,
-    // hub → clients, 2B: why (MC_WHY_), from where (MC_SRC_).  The hub let
-    // mount_id's camera go: someone else moved it, or a jog came for a camera
-    // it does not hold.
+    // hub → clients, 4B: why (MC_WHY_), from where (MC_SRC_), the tracker it is
+    // for (0: all of them).  The hub let mount_id's camera go, because someone
+    // else moved it; or it will not move the camera for this tracker.
     CMD_MC_RELEASED       = 0xB3,
     // PC app → hub, 2B: {camera, 1 | 0}, to the hub sentinel (0xFE), which a
     // hub too old to know this drops rather than pass to a mount.  The PC

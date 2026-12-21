@@ -15,9 +15,11 @@
 // can run rounds in node with fakes:
 //   grab()                 -> { image, width, height } or null (no picture yet)
 //   detector.detect(image, rects) -> people for each rect, in its own pixels
+//   detector.same          for each of those rects: exactly the last round's picture
 
 import { Follower } from './follow.js';
 import { Config, windows } from './layout.js';
+import { MIN_ROUNDS_PER_S } from './drive.js';
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
@@ -37,6 +39,10 @@ export class Engine {
     this.rate = 0;                    // rounds a second, smoothed
     this.detectMs = 0;
     this.lastRoundT = 0;
+    this.watching = () => true;       // false while the page is hidden: its rounds crawl then
+    this.times = [];                  // the last few rounds' times, for slow
+    this.pace = 0;                    // rounds a second over those, as slow judges it
+    this.slow = false;                // fewer rounds than it takes to steer a mount
     this.error = '';
     this.gen = 0;                     // bumped by every layout change
     this.listeners = new Set();
@@ -76,12 +82,27 @@ export class Engine {
     }
   }
 
+  // Enough rounds to steer by? Judged by the average gap between the last few:
+  // too few once it is a fifth over MIN_ROUNDS_PER_S's, enough again within a
+  // twelfth of it, so it does not flicker. (Timers run late: a page set to
+  // exactly that many a second never quite makes it.)
+  _pace(now) {
+    if (!this.watching()) { this.times = []; return; }
+    this.times.push(now);
+    if (this.times.length > MIN_ROUNDS_PER_S + 1) this.times.shift();
+    const gaps = this.times.length - 1;
+    if (!gaps) return;
+    const gap = (now - this.times[0]) / gaps;
+    this.pace = 1 / gap;
+    this.slow = gap * MIN_ROUNDS_PER_S > (this.slow ? 13 / 12 : 1.2);
+  }
+
   // ---- one round -------------------------------------------------------------
   // Detect in every camera's window of the newest frame and update the
   // followers. False if there was no frame to look at.
   async runRound() {
     const shot = this.grab ? await this.grab() : null;
-    if (!shot) return false;
+    if (!shot) { this.times = []; return false; }
     const { image, width: W, height: H } = shot;
     const cams = this.cfg.cameraWindows(W, H);
     const headHeight = this.cfg.head_height, hold = this.cfg.hold;
@@ -89,19 +110,21 @@ export class Engine {
     let people = cams.map(() => []);
     const t0 = this.now();
     if (this.detector && cams.length) people = await this.detector.detect(image, cams.map(c => c[2]));
+    const same = (this.detector && this.detector.same) || [];
     const detectMs = (this.now() - t0) * 1000;
     const now = this.now();
     if (gen !== this.gen) {             // the layout changed while it looked: the
       if (image !== this.frame && image.close) image.close();   // windows were the old ones
       return true;
     }
+    this._pace(now);
 
     const present = new Set();
     cams.forEach(([cam, , [, , w, h]], i) => {
       present.add(cam);
       if (!this.followers.has(cam)) this.followers.set(cam, new Follower());
       const f = this.followers.get(cam), before = f.state, lostFor = f.lostFor;
-      f.update(people[i] || [], w, h, headHeight, hold, now);
+      f.update(people[i] || [], w, h, headHeight, hold, now, same[i] === true);
       this._logChange(cam, before, f, lostFor);
     });
     for (const cam of [...this.followers.keys()]) if (!present.has(cam)) this.followers.delete(cam);
@@ -126,10 +149,13 @@ export class Engine {
   // One line for every change the page shows: what, how long, why.
   _logChange(cam, before, f, lostFor) {
     if (f.state === before) return;
-    if (f.state === 'searching') this.log(`PTS ${cam}: searching — no detection matched the person followed`);
+    if (f.state === 'searching')
+      this.log(`PTS ${cam}: searching — ` + (f.frozen ? 'its picture has frozen' : 'no detection matched the person followed'));
     else if (f.state === 'following' && before === 'searching')
       this.log(`PTS ${cam}: following again after ${lostFor.toFixed(1)} s searching`);
-    else if (f.state === 'lost') this.log(`PTS ${cam}: lost — not seen for ${f.lostFor.toFixed(1)} s; given up`);
+    else if (f.state === 'lost')
+      this.log(`PTS ${cam}: lost — ` + (f.frozen ? 'its picture has been frozen' : 'not seen') +
+               ` for ${f.lostFor.toFixed(1)} s; given up`);
   }
 
   // ---- for the page ------------------------------------------------------------
@@ -163,6 +189,7 @@ export class Engine {
   // The camera's follower, or why there is none.
   _follower(cam) {
     const f = this.followers.get(cam);
+    if (f && f.frozen) return [null, `PTS ${cam}'s picture has frozen`];
     if (f) return [f, ''];
     const placed = this.cfg.cameraWindows(...this.size).some(c => c[0] === cam);
     return [null, placed ? 'No picture yet' : `PTS ${cam} has no window in this layout`];

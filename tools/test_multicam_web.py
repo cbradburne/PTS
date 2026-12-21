@@ -34,7 +34,18 @@ WHAT THIS TEST IS PROTECTING.
                           that round's people away instead of giving them to
                           the wrong windows; each frame is let go once the
                           next one is shown
-  the page's wiring       every element the script looks up is on the page,
+  a frozen picture        the detector says which windows show exactly what
+                          they did the round before, to the last pixel; the
+                          engine tells the followers, says so in its log and
+                          refuses a pick there
+  enough rounds           the engine says when there are too few a second to
+                          steer a mount by: not for one hiccup, nor for a page
+                          set to exactly the least, nor while it is hidden or
+                          has no picture, and not flickering
+  the page's wiring       the mounts are told what the page can see each time,
+                          its picture changing lets every camera go, and the
+                          badge has words for each reason nothing moves;
+                          every element the script looks up is on the page,
                           every module it imports exists (nothing constructs
                           the page in a test otherwise)
   a copy of your own      the README lists every file a copy of the tracker
@@ -224,6 +235,35 @@ for name, src in JS.items():
 for q in range(4):
     assert f'data-q="{q}"' in HTML, f"no button for quadrant {q}"
 print(f"   {len(used)} elements, the tile's parts and every import are there   OK")
+# What the page can see, wherever the mounts are told what to do.
+APP = JS["app.js"]
+for need, why in (
+        ("mover.settle(engine.followers, linkView(), blind(), engine.now());", "between rounds"),
+        ("engine.afterRound = now => mover.round(engine.followers, linkView(), blind(), now);", "after each round"),
+        ("engine.watching = () => !hidden();", "the engine judging its pace only in view"),
+        ("detection rounds a second, and this page is managing ${engine.pace.toFixed(1)}. `", "the pace it is judged by, in the badge's note"),
+        ("send: (cam, jog, pt) => link.jog(cam, jog, pt),", "the preset with each jog")):
+    assert need in APP, f"app.js: {why}: {need}"
+assert len(re.findall(r"\bmover\.(?:round|settle)\(", APP)) == 2, "the mounts are told what to do in two places only"
+m = re.search(r"function blind\(\) \{(.*?)\n\}", APP, re.S)
+for need in ("hidden: hidden()", "kind: src.kind", "slow: engine.slow", "track.readyState === 'live'", "!track.muted",
+             "video.readyState >= 2"):
+    assert m and need in m.group(1), f"app.js blind(): no {need}"
+m = re.search(r"function stopSource\(\) \{(.*?)\n\}", APP, re.S)
+lets_go = "if (src.kind) engine.release(null, 'the picture was changed');"
+assert m and lets_go in m.group(1) and m.group(1).index(lets_go) < m.group(1).index("src.kind ="), \
+    "another picture, and the page goes on following whoever is in the same place in it"
+assert len(re.findall(r"\bstopSource\(\);", APP)) >= 3 and \
+    all("stopSource();" in re.search(rf"function {f}\(.*?\n\}}", APP, re.S).group(0) for f in ("useCamera", "playRecording")), \
+    "both ways of choosing a picture end the last one"
+for ev in ("track.addEventListener('ended', () => {", "for (const ev of ['mute', 'unmute'])"):
+    i = APP.index(ev)
+    assert "settle();" in APP[i:i + 420], f"app.js: the camera's pictures stopping ({ev}) should stop the mounts at once"
+reasons = set(re.findall(r"return (?:slow \? )?'(\w+)'", re.search(r"export function blindness\(.*?\n\}", JS["drive.js"], re.S).group(0)))
+badge = set(re.findall(r"case '(\w+)': return \[", re.search(r"function mode\(\) \{.*?\n\}", APP, re.S).group(0)))
+assert reasons == badge == {"hidden", "recording", "picture", "slow"}, f"the badge's words for each reason: {reasons}, {badge}"
+print("   the mounts told what the page can see, each time; its picture changing lets every\n"
+      "   camera go; the badge has words for each reason nothing moves   OK")
 
 # A copy of your own: the README's list of files (the first paragraph of the
 # section) is the folder's, and the page names no particular site, so a copy
@@ -375,6 +415,84 @@ out.e.unplaced = eng.pick(4, 10, 10);
 out.e.saves = saves.length;
 out.e.lastSaved = JSON.parse(saves.at(-1));
 out.e.logs = logs;
+
+// ---- the same picture again: the detector's own check, over a fake canvas -------
+// Each window is painted one colour, the frame's for it, with one pixel of its
+// own: the last, in the corner.
+const S = 64;
+class Canvas {
+  constructor(w, h) { this.px = new Uint32Array(w * h); }
+  getContext() {
+    const px = this.px;
+    return {
+      fillRect() { px.fill(0xff727272); },
+      drawImage(f, x, y, w, h, dx, dy, dw, dh) {
+        for (let r = dy; r < dy + dh; r++) px.fill(f.paint[x + ',' + y], r * S + dx, r * S + dx + dw);
+        px[(dy + dh - 1) * S + dx + dw - 1] = f.dot[x + ',' + y] || 0;
+      },
+      getImageData: () => ({ data: new Uint8ClampedArray(px.slice().buffer) }),
+    };
+  }
+}
+globalThis.OffscreenCanvas = Canvas;
+const nobody = { run: async () => ({ dets: { data: [], dims: [1, 0, 5] }, keypoints: { data: [] } }) };
+const five = [[0, 540, 472, 262], [480, 540, 472, 262], [0, 810, 472, 262], [480, 810, 472, 262], [960, 540, 472, 262]];
+const paint = v => Object.fromEntries(five.map(([x, y], i) => [x + ',' + y, v + i]));
+const D1 = new D.Detector({ Tensor: class {} }, nobody, { size: S, name: 'fake' }, 'wasm', false);
+out.same = [];
+const look = async (frame, rects = five) => { await D1.detect(frame, rects); out.same.push(D1.same.map(Number).join('')); };
+await look({ paint: paint(1), dot: {} });                        // the first round: nothing to compare with
+await look({ paint: paint(1), dot: {} });                        // the same again
+await look({ paint: paint(1), dot: { '480,810': 7 } });          // one pixel of the fourth, in its corner
+await look({ paint: paint(1), dot: { '480,810': 7 } });          // that one again
+await look({ paint: paint(9), dot: {} });                        // everything new
+const shifted = five.map(r => r.slice()); shifted[0][0] = 4;     // the first window moved: it and its pair start again
+await look({ paint: { ...paint(9), '4,540': 9 }, dot: {} }, shifted);
+await look({ paint: { ...paint(9), '4,540': 9 }, dot: {} }, shifted);
+await look({ paint: paint(9), dot: {} }, five.slice(0, 2));      // fewer windows
+
+// ---- ... and what the engine does with it -----------------------------------------
+const still = { name: 'fake', backend: 'webgpu', same: [], async detect(image, rects) { this.same = rects.map((_, i) => this.now.includes(i)); return rects.map(() => someone()); }, now: [] };
+const logs2 = [];
+let clock2 = 50;
+const eng2 = new E.Engine({ now: () => clock2, log: m => logs2.push(m) });
+eng2.setGrab(async () => ({ image: img('x'), width: 1920, height: 1080 }));
+eng2.setDetector(still);
+const step2 = async (dt, now = []) => { clock2 += dt; still.now = now; await eng2.runRound(); return eng2.state().cams.map(c => c.state + (c.frozen ? '*' : '')); };
+await step2(0.1); eng2.followCentral(1); eng2.followCentral(2);
+out.froze = [];
+for (let i = 0; i < 6; i++) out.froze.push((await step2(0.1, [1])).slice(0, 2).join(' '));      // PTS 2's window stands still
+out.refused = [eng2.pick(2, 240, 100), eng2.followCentral(2), eng2.pick(1, 240, 100).ok];
+out.froze.push((await step2(0.1)).slice(0, 2).join(' '));                                       // ... and moves again
+for (let i = 0; i < 21; i++) await step2(0.1, [0, 1, 2, 3, 4]);                                 // the whole feed stops
+out.froze.push(eng2.state().cams.map(c => c.state + (c.frozen ? '*' : '')).join(' '));
+out.frozeLogs = logs2.filter(l => /searching|again|lost/.test(l));
+
+// ---- enough rounds to steer by ------------------------------------------------------
+async function pace(gaps, { view = () => true, shots = () => true, told = null } = {}) {
+  let t = 10, i = 0;
+  const e = new E.Engine({ now: () => t, log() {} });
+  e.watching = () => view(i);
+  e.setGrab(async () => shots(i) ? { image: img('x'), width: 1920, height: 1080 } : null);
+  await e.runRound();
+  let s = '';
+  for (const g of gaps) { t += g; i++; await e.runRound(); s += e.slow ? 'S' : '.'; if (told) told.push([e.slow, e.pace]); }
+  return s;
+}
+const many = (g, n) => Array(n).fill(g);
+out.told = [];                                    // what the badge's note quotes, going slow and coming back
+await pace([...many(1 / 12, 20), ...many(0.4, 6), ...many(1 / 12, 6)], { told: out.told });
+out.pace = {
+  twelve: await pace(many(1 / 12, 20)),
+  four: await pace([0.25, 0.26, 0.255, 0.25, 0.27, 0.25, 0.26, 0.25, 0.265, 0.25]),      // timers run late
+  three: await pace(many(1 / 3, 6)),
+  recovers: await pace([...many(1 / 3, 5), ...many(1 / 12, 6)]),
+  between: await pace([...many(0.285, 6), ...many(0.4, 5), ...many(0.285, 6)]),
+  hiccup: await pace([...many(1 / 12, 5), 0.9, ...many(1 / 12, 5)]),
+  stall: await pace([...many(1 / 12, 5), 3, ...many(1 / 12, 6)]),
+  hidden: await pace([...many(1 / 12, 5), ...many(1, 5), ...many(1 / 12, 5)], { view: i => i < 6 || i > 10 }),
+  noPicture: await pace([...many(1 / 12, 5), ...many(0.5, 5), ...many(1 / 12, 5)], { shots: i => i < 6 || i > 10 }),
+};
 console.log(JSON.stringify(out));
 """
 
@@ -516,6 +634,32 @@ for want in ("PTS 1: following the person clicked at", "PTS 3: following the per
 print("   only the PTS cameras' windows are looked at; picks, Follow centre, Release and the\n"
       "   layout messages; a bad setting changes and keeps nothing; a round out during a\n"
       "   layout change is thrown away; each frame let go once the next is shown   OK")
+
+# Five windows go 2 + 2 + 1 to a picture; 1: exactly as the round before.
+assert J["same"] == ["00000", "11111", "11101", "11111", "00000", "00111", "11111", "00"], \
+    f"which windows show the last round's picture again, to the last pixel: {J['same']}"
+assert J["froze"] == ["following following"] * 4 + ["following searching*"] * 2 + ["following following", " ".join(["lost*"] * 2 + ["idle*"] * 3)], \
+    f"a window standing still for half a second has frozen; moving again, it carries on: {J['froze']}"
+assert J["refused"] == [{"ok": False, "message": "PTS 2's picture has frozen"}] * 2 + [True], J["refused"]
+assert J["frozeLogs"] == ["PTS 2: searching — its picture has frozen", "PTS 2: following again after 0.6 s searching",
+                          "PTS 1: searching — its picture has frozen", "PTS 2: searching — its picture has frozen",
+                          "PTS 1: lost — its picture has been frozen for 2.0 s; given up",
+                          "PTS 2: lost — its picture has been frozen for 2.0 s; given up"], J["frozeLogs"]
+P = J["pace"]
+assert P["twelve"] == "." * 20 and P["four"] == "." * 10, f"12 a second, or the least there is with timers running late: {P}"
+assert P["three"] == "S" * 6 and P["recovers"][:5] == "S" * 5 and P["recovers"].endswith("...") and "S." in P["recovers"] \
+    and ".S" not in P["recovers"], f"three a second is too few from the start, twelve soon enough again: {P}"
+assert P["between"][:6] == "......" and P["between"][-6:] == "SSSSSS", f"it flickers between the two: {P['between']}"
+assert P["hiccup"] == "." * 11, f"one round 0.9 s late stopped the mounts: {P['hiccup']}"
+assert P["stall"] == "....." + "SSSS" + "...", f"3 s with nothing: still until four rounds have come: {P['stall']}"
+assert P["hidden"] == "." * 15 and P["noPicture"] == "." * 15, f"hidden, or with no picture, it is not the rounds that are slow: {P}"
+said = [round(p, 1) for slow, p in J["told"] if slow]
+assert said == [3.1, 2.5, 2.5, 2.5, 3.1], \
+    f"too few rounds to steer by, at least 4 it says, and then it quotes a number that is enough: {said}"
+print("   a window showing exactly what it did, to the last pixel, for half a second has\n"
+      "   frozen: the person in it is gone until it moves again, and nobody is picked there;\n"
+      "   too few rounds a second to steer by: said at once at three, not at four, nor for\n"
+      "   one hiccup, nor hidden or with no picture   OK")
 
 # ---- 7. the offline copy ------------------------------------------------------------------
 # sw.js runs in node, in a context of its own, against a fake site, network and
