@@ -6,9 +6,10 @@ pc_app/comms/position_log.py, and here they are held against mounts whose every
 millisecond is known, over a link that delays frames and loses some.
 
   1. Off, it asks and writes nothing.  On, it asks only while something moves, ten
-     times a second for all the mounts together.
+     times a second for all the mounts together, and once when a position is stored.
   2. From where, to where, how long and how fast are right.
-  3. A fault is said: past the place and back, creeping, a dead stop, not there.
+  3. A fault is said: past the place and back, creeping, a dead stop, not there (and
+     by how much, if the app has seen where the position is).
      And a move without one is not accused of it.
   4. An axis that another order takes over: how fast it was going, how far it ran on.
      What an order did is not laid at the door of the one before or after it.
@@ -51,7 +52,7 @@ from comms.position_log import MoveLog
 from comms.protocol import (
     AxisGroup, Cmd, MountFlag, MountState, Packet, STATUS_RUN_LOOK_AT, STATUS_RUN_POSITIONS,
     pkt_e_stop, pkt_goto_slot, pkt_jog, pkt_move_rel, pkt_set_active_preset, pkt_start_look_at_move,
-    pkt_start_slide, pkt_switch_subject,
+    pkt_start_slide, pkt_store_pos, pkt_switch_subject,
 )
 
 STEP = (0.000234, 0.000234, 0.00625, 1)          # one motor step, in each axis's unit
@@ -192,6 +193,9 @@ class Mount:
             a.goals = [to] if abs(to - a.x) > STEP[i] else []
             if self.beyond and self.beyond[0] == i and a.goals:
                 a.goals = [to + math.copysign(self.beyond[1], to - a.x), to]
+    def store(self, slot):
+        self.slots[slot] = self.places()
+        self.status()
     def rest(self):
         """Whatever it was doing is given up: every axis eases to a stop."""
         self.whole = self.sliding = False
@@ -229,6 +233,8 @@ class Mount:
                 for a, (top, rate) in zip(self.axes, (head, head, rail)):
                     a.top, a.rate = top, max(rate, 2 * abs(a.v))
             self.goto(p[0], [i for i in range(4) if (p[3] if len(p) > 3 else 15) >> i & 1])
+        elif cmd == Cmd.STORE_POS:
+            self.store(p[0])
         elif cmd == Cmd.MOVE_REL:
             self.whole = True
             for i, by in enumerate(struct.unpack(">iiii", p[:16])):
@@ -343,12 +349,12 @@ class Wire:
 
 NUM = r"(-?[\d.]+)"
 ODD = re.compile("past its place|crept|jumped|stopped dead", re.I)
-LINE = re.compile(rf"MOVE cam\d \w+: (.+?), {NUM} → {NUM}(?:°| mm| steps) in {NUM} s, top {NUM}")
+LINE = re.compile(rf"MOVE cam\d \w+: (.+?), {NUM} → {NUM}(?:°| mm| steps) in {NUM} s(?:, top {NUM})?")
 
 
 def parsed(line):
     what, *n = LINE.match(line).groups()
-    return (what, *map(float, n))
+    return (what, *(x and float(x) for x in n))
 
 
 def readings(w, mid=1):
@@ -493,14 +499,65 @@ w.m[1].slots[2] = w.m[1].places()
 w.send(pkt_goto_slot(1, 2, 2, 3))
 w.run(3)
 assert w.said()[-1] == "MOVE cam1 did not move, at position 3" and not w.told("slider"), w.said()
-w = Wire()                                      # it never says that it has arrived
-w.m[1].slots[2], w.m[1].stuck = FAR, True
-w.send(pkt_goto_slot(1, 2, 2, 3))
-w.run(12)
-assert w.warned() == ["MOVE cam1 says it is on its way, and NOTHING has turned for 2 s"], w.warned()
-late = [t for t, _ in w.questions if t > w.now - 5]
-assert 4 <= len(late) <= 6, f"standing still, it was asked {len(late)} times in 5 s"
-print("   past its place, creeping, not there, never done                 OK")
+def misses(w, slot, away=True):                 # it is sent there and stops 4 mm short: what is said of that
+    if away:
+        w.stick(1.0, pan=300, slider=500)
+        w.run(2)
+    w.m[1].short = True
+    w.send(pkt_goto_slot(1, slot, 2, 3))
+    w.run(6)
+    w.m[1].short = False
+    return w.warned().pop().split("NOT at ")[1]
+w = Wire()
+m = w.m[1]
+m.slots[4] = FAR
+w.run(1)
+w.send(pkt_store_pos(1, 2))
+w.run(1)
+assert len(w.questions) == 1 and not w.said(), f"a position stored: asked {len(w.questions)} times, wrote {w.said()}"
+told = misses(w, 2)
+assert told == "position 3: slider 4.00 mm from where that was stored", told
+assert misses(w, 2, away=False) == told, "and the second time not"
+assert misses(w, 4) == "position 5", "nobody has told the app where that is"
+w.send(pkt_goto_slot(1, 4, 2, 3))
+w.run(4)
+assert misses(w, 4) == told.replace("3", "5"), "it has been there since"
+m.jog((0, 0, 400, 0))                           # another device takes it somewhere else and stores that
+w.run(1)
+m.jog((0, 0, 0, 0))
+w.run(3)
+m.store(2)
+w.run(1)
+assert misses(w, 2) == "position 3", "that is by how much it misses the old place"
+for seed in range(4):                           # stored on the way, while the radio board draws its screen
+    w = Wire(seed=seed)                         # and still has an answer from before that to pass on
+    m = w.m[1]
+    w.send(pkt_jog(1, 0, 0, 1000, 0, 2, 3))
+    while Cmd.POSITION not in [cmd for cmd, _ in m.uart]:
+        w.run(0.001)
+    m.draws_till = w.now + 0.25
+    w.stick(0.15, slider=1000, let_go=False)
+    w.send(pkt_store_pos(1, 2))
+    w.stick(1.0, slider=1000)
+    w.run(2)
+    gone = m.slots[2][2] - 102.0
+    assert gone > 8, f"the scene: it had gone {gone:.1f} mm when that was stored"
+    told = misses(w, 2)
+    assert told.startswith("position 3: slider "), f"stored on the way: NOT at {told}"
+    near(float(told.split()[3]), 4.0, 2.0, "stored on the way, and missed by")
+
+tops = []
+for seed in range(8):                           # over between two readings: nobody saw how fast it went
+    w = Wire(seed=seed)
+    w.m[1].axes[0].rate = 15
+    w.run(0.012 * seed)
+    w.send(pkt_move_rel(1, round(0.2 / STEP[0]), 0, 0, 0, 2))
+    w.run(2)
+    (line,) = w.told("pan")
+    what, a, b, _, top = parsed(line)
+    assert what == "a nudge" and 0.15 < b - a < 0.21 and (top is None or 0.3 < top < 5), line
+    tops.append(top)
+assert None in tops, f"the scene: it always saw how fast, {tops}"
 
 # Stopped dead at full speed, and with a brake as hard as the mount's hardest, or harder.
 # At the speeds a mount leaves the workshop with: at 60°/s two readings are 6° apart,

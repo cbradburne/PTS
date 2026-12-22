@@ -101,7 +101,8 @@ this is a change to the header, not an environment variable.
   the head is still turning to the last one, a slide by hand with a subject
   chosen, CV tracking at low speed.
 - **Limit finds and homing** (slider, zoom): StallGuard trips as before; the
-  `LIMIT FIND` lines in the PC log.
+  `LIMIT FIND` lines in the PC log.  Each ends just inside the limits: a position
+  stored right there, and recalled from the other end, comes back exactly.
 - **E-STOP.**
 - **A long session**: return to a stored position afterwards and compare, for
   lost steps.

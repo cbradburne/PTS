@@ -69,20 +69,26 @@ print(f"   = {steps} steps at {step_mm*1000:.2f} µm/step")
 # Asserted as a property rather than as source text: this section used to match
 # the exact setLimits() line, which made a deliberate behaviour change look like
 # a broken test and said nothing about what the limits actually became.
+# (test_limit_find_run.py runs a find and measures both.)
 print("\n2. which end it applies to:")
 seg = CPP[CPP.index("// Position was zeroed at the min/home stall"):]
-seg = seg[:seg.index("_lf_state = LimitFindState::IDLE;")]
-calls = re.findall(r"setLimits\(ax,\s*([^,]+?),\s*\n?\s*([^)]+?)\);", seg, re.S)
-assert calls, "setLimits is no longer called after the far stall"
-for lo, hi in calls:
+seg = seg[:seg.index("_lf_state = LimitFindState::BACKING_OFF_MAX;")]
+assert "const int32_t inset = _endInset(ax);" in seg, \
+    "the inset is not the one with the margin in it"
+found = re.findall(r"_lf_min\s*=\s*([^;]+);[^\n]*\n\s*_lf_max\s*=\s*([^;]+);", seg)
+assert len(found) == 2, f"the far stall gives limits in {len(found)} orientation(s), not 2"
+for lo, hi in found:
     lo, hi = re.sub(r"\s+", " ", lo).strip(), re.sub(r"\s+", " ", hi).strip()
     for end, expr in (("near", lo), ("far", hi)):
-        assert "inset" in expr or "LIMIT_SAFETY_MARGIN" in expr, \
-            f"the {end} limit takes no margin: setLimits(ax, {lo}, {hi}).\n" \
+        assert "inset" in expr, \
+            f"the {end} limit takes no margin: {lo} .. {hi}.\n" \
             "    An end left at the raw stall is an end a recall drives into."
     assert "max_found" in lo or "max_found" in hi, \
         f"neither limit comes from the stall that was found: ({lo}, {hi})"
-print(f"   both ends, in {len(calls)} orientation(s)                       OK")
+seg = CPP[CPP.index("case LimitFindState::BACKING_OFF_MAX:"):]
+assert "setLimits(ax, _lf_min, _lf_max);" in seg[:seg.index("break;")], \
+    "what was found is not what becomes the axis's limits"
+print(f"   both ends, in {len(found)} orientation(s)                       OK")
 
 # ---- 3. the margin must exceed the jog back-off ----------------------------
 # Otherwise the soft limit a JOG respects would sit further out than the limit

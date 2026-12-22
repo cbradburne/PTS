@@ -3,7 +3,8 @@
 Settings > "Log every move"; off unless it is ticked.  A mount volunteers no
 position (docs/link_traffic.md), so knowing one means asking, and asking is radio
 traffic.  While a mount moves it is asked where it is: ten questions a second for
-all the mounts together, and none while everything stands.
+all the mounts together, and none while everything stands, but for one when this
+app stores a position.
 
 Every line starts with MOVE and the camera:
 
@@ -16,6 +17,9 @@ What looks wrong is a warning, with the fault in capitals: PAST its place, CREPT
 STOPPED DEAD, its speed JUMPED, NOT at position 3, NOTHING has turned.  Capitals
 are for nothing else.  (A stick let go, or held to the end of the travel, stops
 its axis at once and is meant to: TS3_SOFT_STOP in ts4_on_ts3.h.)
+
+A recall that misses says by how much, if this app has seen where the position is:
+  MOVE cam1 stopped, and it is NOT at position 5: slider 11.88 mm from where that was stored
 
 A reading in the trace is: seconds since the move began, pan and tilt in degrees,
 the slider in mm, the zoom in steps, the axes that were turning, and after a j
@@ -281,8 +285,11 @@ class Leg:
                self.pts if self.stands is None else self.pts[:self.stands + 1])
         took = pts[-1][0] - self.t0
         v    = self._speeds(pts)
-        text = (f"{AXES[i]}: {self.what}, {PLACE[i] % pts[0][1]} → {PLACE[i] % pts[-1][1]}"
-                f"{unit} in {took:.1f} s, top {SPEED[i] % self._top(v)}{unit}/s")
+        text = f"{AXES[i]}: {self.what}, {PLACE[i] % pts[0][1]} → {PLACE[i] % pts[-1][1]}{unit} in {took:.1f} s"
+        # A short move can be over between two readings that say when: its speed is not known.
+        every, good = [x for _, x, _ in pts], [x for _, x, ok in pts if ok]
+        if good and max(good) - min(good) > 0.5 * (max(every) - min(every)):
+            text += f", top {SPEED[i] % self._top(v)}{unit}/s"
         jolt = self._jolt(pts, not taken_by and self.stands is not None)
         fault = self.aimed and jolt is not None
         if jolt:
@@ -347,6 +354,8 @@ class _Mount:
         self.own_t    = float("-inf")           # the last order of this app's
         self.going: Optional[int] = None        # the position, or arrow, it was last sent to
         self.verdict: Optional[tuple[int, float]] = None    # (position, since): is it there?
+        self.places: dict[int, tuple] = {}      # where the positions are, those it has seen
+        self.storing: Optional[tuple[int, int]] = None      # (question's number, position)
         self.deaf   = False                     # it did not answer: wait for the next move
         self.on     = False                     # a move is being recorded
 
@@ -471,6 +480,8 @@ class MoveLog:
                 self._note(m, t, f"{'pan/tilt' if p[0] == AxisGroup.PAN_TILT else 'slider'} speed {p[1]}")
         elif cmd == Cmd.STOP_RUN and m.on:
             self._note(m, t, "the run stopped")
+        elif cmd == Cmd.STORE_POS and p:
+            self._ask(m, t, p[0])
 
     def _slide(self, m: _Mount, t: float, right: bool, preset: int = 0, by: str = "") -> None:
         """◀ or ▶, with pan and tilt on m.subject if there is one."""
@@ -577,10 +588,13 @@ class MoveLog:
             m.own_t = t
         self._ask(m, t)
 
-    def _ask(self, m: _Mount, t: float) -> None:
+    def _ask(self, m: _Mount, t: float, storing: Optional[int] = None) -> None:
         if self._bridge.connected:
             m.asked_at = t
-            self._bridge.send(pkt_get_position(m.id))
+            frame = pkt_get_position(m.id)
+            if storing is not None:
+                m.storing = (frame[4] << 8) | frame[5], storing
+            self._bridge.send(frame)
 
     # ------------------------------------------------------------------
     # What comes back
@@ -613,11 +627,13 @@ class MoveLog:
         t, _ = m.asked.pop(seq if sure else next(iter(m.asked)))    # is to the oldest, probably
         good = now - t if sure and now - t <= LATE_S else 0.0
         m.answered = now
+        places = (pos.pan_deg, pos.tilt_deg, pos.slider_mm, pos.zoom_steps)
+        if sure and m.storing and m.storing[0] == seq:
+            m.places[m.storing[1]], m.storing = places, None
         if not m.on or (m.last and t <= m.last[0]) or (
                 not good and any(new and t < new[-1].t0 for new in m.next)):
             return                              # from before that order or after it: who can say
-        self._reading(m, t, (pos.pan_deg, pos.tilt_deg, pos.slider_mm, pos.zoom_steps),
-                      pos.moving_mask & 0x0F, good)
+        self._reading(m, t, places, pos.moving_mask & 0x0F, good)
         self._end_if_done(m, now)
 
     def _reading(self, m: _Mount, t: float, places: tuple, mask: int, good: float) -> None:
@@ -668,6 +684,9 @@ class MoveLog:
         return m.other
 
     def _status(self, m: _Mount, t: float, s) -> None:
+        for slot in [n for n in m.places if (s.slot_at_mask & ~m.at) >> n & 1 and n != m.going]:
+            del m.places[slot]                  # it was not sent there, so another device may
+                                                # have stored that position anew
         was, m.state, m.at = m.state, s.state, s.slot_at_mask
         m.dial = s.active_pt_preset
         if s.la_subject_present and t - m.own_t > OWN_S:
@@ -766,8 +785,12 @@ class MoveLog:
         how = "stopped" if m.told else "did not move"
         if m.at >> slot & 1:
             log.info("MOVE cam%d %s, at position %d", m.id, how, slot + 1)
+            m.places[slot] = m.last[1]
         elif now - since > OWN_S:
-            log.warning("MOVE cam%d %s, and it is NOT at position %d", m.id, how, slot + 1)
+            out = [f"{AXES[i]} {PLACE[i] % abs(x - y)}{UNIT[i]}" for i, (x, y) in
+                   enumerate(zip(m.last[1], m.places.get(slot, m.last[1]))) if abs(x - y) > FAULT[i]]
+            log.warning("MOVE cam%d %s, and it is NOT at position %d%s", m.id, how, slot + 1,
+                        f": {', '.join(out)} from where that was stored" if out else "")
         else:
             return
         m.verdict = None

@@ -160,7 +160,7 @@ for leg in ("MOVING_TO_MIN", "MOVING_TO_MAX"):
     assert re.search(r"if \(gave_up\) \{\s*_abandonLimitFind\(\);\s*\} else if \(stalled\) \{", b), \
         f"the {leg} leg does not abandon the find when it gave up — a timeout\n" \
         "    used to be recorded as the end, wherever the axis happened to be"
-    found = "setPosition(0)" if leg == "MOVING_TO_MIN" else "setLimits("
+    found = "setPosition(0)" if leg == "MOVING_TO_MIN" else "_lf_min ="
     assert b.index("_abandonLimitFind();") < b.index(found), \
         f"the {leg} leg records an end before deciding whether it found one"
 print("   no stall -> no end recorded, on either leg              OK")
@@ -251,9 +251,18 @@ class _Label:
     def setText(self, t): self.text = t
 
 
+class _MountState:
+    last_limit_find = None
+
+
+class _Mounts:
+    def state(self, m): return _MountState
+
+
 class _Win:
     _config = _Cfg()
     _status_label = _Label()
+    _mm = _Mounts()
 
 
 saved = []
@@ -266,6 +275,16 @@ assert "no end stop found" in win._status_label.text, \
     f"the status line reads {win._status_label.text!r}"
 assert "0 → 0" not in win._status_label.text
 assert saved, "the cleared range is not saved"
+assert "raise" in win._status_label.text, win._status_label.text
 print(f"   status line: {win._status_label.text[:52]}…   OK")
+
+# Both ends stalled, and no limits: it was called too soon, not never.
+from comms.protocol import LimitFindReport, LimitLegReport, LIMIT_LEG_STALL
+_MountState.last_limit_find = LimitFindReport(60, 6400, [LimitLegReport(LIMIT_LEG_STALL, 4000, None, 70, 120)] * 2)
+mw.MainWindow._on_limits_found(win, 1, int(Axis.SLIDER), 0, 0)
+assert "Lower" in win._status_label.text and "raise" not in win._status_label.text.lower(), \
+    f"stopped too soon, and the status line says {win._status_label.text!r}"
+assert win._config.mc.slider_min is None and win._config.mc.slider_max is None
+print(f"   and stopped too soon: {win._status_label.text[:44]}…   OK")
 
 print("\nALL CHECKS PASSED")

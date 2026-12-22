@@ -187,7 +187,8 @@ def describe_limit_find(mount_id: int, lf: LimitsFoundPayload) -> str:
                      f"after {leg.travelled / per_turn:.2f} turns (lowest SG "
                      f"{sg(leg.sg_lowest)}, last {sg(leg.sg_last)}, trips at {leg.trip})")
     if (lf.min_steps, lf.max_steps) == (0, 0):
-        result = "no end found, limits cleared"
+        result = ("no travel left between the end margins, limits cleared"
+                  if rep.both_stalled else "no end found, limits cleared")
     else:
         result = f"limits {lf.min_steps} to {lf.max_steps}"
     axis = "slider" if lf.axis == Axis.SLIDER else "zoom"

@@ -398,7 +398,8 @@ MountMotion::MountMotion()
     , _lf_state(LimitFindState::IDLE)
     , _lf_axis(AXIS_SLIDER)
     , _lf_cb(nullptr)
-    , _lf_min_found(0)
+    , _lf_min(0)
+    , _lf_max(0)
     , _homing_only(false)
     // v2 look-at
     , _la_subject_x(0.0f), _la_subject_y(0.0f), _la_subject_z(2000.0f)
@@ -1075,9 +1076,9 @@ void MountMotion::moveTo(int32_t pan, int32_t tilt, int32_t slider, int32_t zoom
 // for one that stands still that is the same thing, and one that is moving eases
 // off instead of being pulled back to where it was when the button was pressed.
 //
-// An axis it has no delta for is not brought inside its limits either.  Homing
-// leaves the slider and the zoom a little outside theirs, and a pan nudge then
-// moved the slider 10 mm.
+// An axis it has no delta for is not brought inside its limits either.  One can
+// stand a little outside them, after a find stopped half-way, and a pan nudge
+// then moved the slider 10 mm.
 
 void MountMotion::moveRel(int32_t d_pan, int32_t d_tilt, int32_t d_slider, int32_t d_zoom,
                            uint8_t pt_preset, uint8_t sl_preset) {
@@ -1410,15 +1411,15 @@ void MountMotion::_updateLimitFind() {
             if (gave_up) {
                 _abandonLimitFind();
             } else if (stalled) {
-                //_lf_min_found = _stepper[idx]->getPosition();
                 _stepper[idx]->setPosition(0);
-                _lf_min_found = 0;
 
                 // Back off from the end stop — direction is opposite to the
                 // initial move (negative for normal, positive for inverted zoom).
+                // A find goes on from there; homing stays, so it goes further.
                 bool go_positive = (ax == AXIS_ZOOM && _zoom_invert);
-                _stepper[idx]->setTargetAbs(go_positive ? -LIMIT_BACK_OFF[idx]
-                                                        :  LIMIT_BACK_OFF[idx]);
+                _stepper[idx]->setTargetAbs(_homing_only ? _homeRest(ax)
+                                            : go_positive ? -LIMIT_BACK_OFF[idx]
+                                                          :  LIMIT_BACK_OFF[idx]);
                 _stepper[idx]->moveAsync();
                 _lf_state    = LimitFindState::BACKING_OFF_MIN;
                 _lf_start_ms = millis();
@@ -1434,18 +1435,8 @@ void MountMotion::_updateLimitFind() {
                     _lf_state    = LimitFindState::IDLE;
                     _homing_only = false;
                     _state       = STATE_IDLE;
-                    // findLimits() stores limits as (min=0, max=travel) for normal
-                    // axes, or (min=-travel, max=0) for inverted zoom.  findHome()
-                    // re-zeroes at the same physical point, so valid limits remain
-                    // correct.
-                    // Guard: if stored limits are inverted (min >= max) they are stale
-                    // from a previous buggy findLimits run.  Clear them so the axis
-                    // moves freely and the user can run findLimits again to fix them.
-                    if (_limits_set[idx] && _min_limit[idx] >= _max_limit[idx]) {
-                        _limits_set[idx] = false;
-                        _min_limit[idx]  = 0;
-                        _max_limit[idx]  = 0;
-                    }
+                    // The limits still hold: it zeroed at the same end stop they
+                    // were measured from.  See _homeRest() for the two that do not.
                     if (_lf_cb) _lf_cb(_lf_axis, _min_limit[idx], _max_limit[idx]);
                 } else {
                     // findLimits() — continue to max end stop.
@@ -1504,27 +1495,40 @@ void MountMotion::_updateLimitFind() {
                 // (LIMIT_BACK_OFF 300 + margin 4800 steps, at 160 steps/mm) —
                 // measured on the rig as "about 32 mm".  Same inset both ends
                 // now, so the two ends of a rail move behave the same way.
-                // The slider's margin is a per-mount SETTING, not the compiled
-                // constant: the right value is found by trying one and
-                // listening, and as a constant every attempt cost a board
-                // removal, a re-home, a ref 0/0 and a recalibration. Every
-                // other axis keeps its constant — only the rail has an operator
-                // with a tape measure and a reason to tune it.
-                const int32_t margin = (ax == AXIS_SLIDER)
-                    ? (int32_t)(_slider_end_margin_mm / _slider_mm_per_step)
-                    : LIMIT_SAFETY_MARGIN[idx];
-                const int32_t inset = LIMIT_BACK_OFF[idx] + margin;
+                const int32_t inset = _endInset(ax);
                 if (ax == AXIS_ZOOM && _zoom_invert) {
-                    setLimits(ax, max_found + inset,   // negative end
-                                          0 - inset);  // home end
+                    _lf_min = max_found + inset;   // negative end
+                    _lf_max =         0 - inset;   // home end
                 } else {
-                    setLimits(ax,         0 + inset,   // home end
-                                  max_found - inset);
+                    _lf_min =         0 + inset;   // home end
+                    _lf_max = max_found - inset;
                 }
 
+                // Two ends with nothing left between their margins: a stall was
+                // called before the axis had got anywhere.  That is no travel
+                // found, and limits the wrong way round sent every move to one
+                // of them.
+                if (_lf_min >= _lf_max) {
+                    Serial.println("[LimitFind] Nothing left between the two ends' margins: no "
+                                   "limits.  It stalled too soon; lower the threshold.");
+                    _abandonLimitFind();
+                    break;
+                }
+
+                // Back inside, and only then is the find done.  It used to be
+                // done here, with the axis against its far stop: see _restInside().
+                _stepper[idx]->setTargetAbs(_restInside(ax, _lf_min, _lf_max));
+                _stepper[idx]->moveAsync();
+                _lf_state = LimitFindState::BACKING_OFF_MAX;
+            }
+            break;
+        }
+
+        case LimitFindState::BACKING_OFF_MAX: {
+            if (!_stepper[idx]->isMoving) {
+                setLimits(ax, _lf_min, _lf_max);
                 _lf_state = LimitFindState::IDLE;
                 _state    = STATE_IDLE;
-
                 if (_lf_cb) _lf_cb(ax, _min_limit[idx], _max_limit[idx]);
             }
             break;
@@ -1533,6 +1537,74 @@ void MountMotion::_updateLimitFind() {
         default:
             break;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Where the usable travel begins, and where a find or a homing leaves the axis
+// ---------------------------------------------------------------------------
+
+// How far the limits are held back from an end stop.
+//
+// The slider's margin is a per-mount SETTING, not the compiled constant: the
+// right value is found by trying one and listening, and as a constant every
+// attempt cost a board removal, a re-home, a ref 0/0 and a recalibration.  Every
+// other axis keeps its constant — only the rail has an operator with a tape
+// measure and a reason to tune it.
+int32_t MountMotion::_endInset(Axis axis) const {
+    const int idx = (int)axis;
+    const int32_t margin = (axis == AXIS_SLIDER)
+        ? (int32_t)(_slider_end_margin_mm / _slider_mm_per_step)
+        : LIMIT_SAFETY_MARGIN[idx];
+    return LIMIT_BACK_OFF[idx] + margin;
+}
+
+// From where it stands, to as near that end of its limits as a stick gets: a
+// stick held towards an end stops LIMIT_BACK_OFF short of it.
+//
+// A find used to end against the far stop and a homing LIMIT_BACK_OFF off the
+// near one, both OUTSIDE the axis's own limits.  A position stored there kept a
+// place no recall goes to, since a recall is held inside them: it stopped at the
+// limit, every time, a margin away from the shot (11.9 mm on the bench mount on
+// 2026-12-22, and 31.9 mm with the default margin).  And the app's run to an
+// end, a nudge as long as the usable travel, stopped as far short of the other.
+//
+// Not at the limit itself: the next find puts it a few steps nearer or further,
+// and a position stored right on it could be just outside the new one.
+int32_t MountMotion::_restInside(Axis axis, int32_t lo, int32_t hi) const {
+    const int32_t off = LIMIT_BACK_OFF[(int)axis];
+    if (hi - lo <= 2 * off) return lo + (hi - lo) / 2;
+    return constrain(_stepper[(int)axis]->getPosition(), lo + off, hi - off);
+}
+
+// Homing has just called its end stop 0: where to leave the axis.
+//
+// Two sets of limits do not survive this as they are:
+//
+//   the sketch restores the home end's as 0, the stop itself (on_limits_found).
+//   Until the axis is homed the count does not say where it is, so holding it
+//   off that end would only keep a recall from the place it was stored at.
+//   Homed, it does say, and the limit gets its margin back: without it a run to
+//   that end drove into the stop after every restart.
+//
+//   the wrong way round, from a find with no room between its ends.  They go, so
+//   the axis moves freely and the limits can be found again.
+int32_t MountMotion::_homeRest(Axis axis) {
+    const int     idx   = (int)axis;
+    const bool    inv   = (axis == AXIS_ZOOM && _zoom_invert);
+    const int32_t inset = _endInset(axis);
+    if (_limits_set[idx]) {
+        if (inv  && _max_limit[idx] == 0) _max_limit[idx] = -inset;
+        if (!inv && _min_limit[idx] == 0) _min_limit[idx] =  inset;
+        if (_min_limit[idx] < _max_limit[idx])
+            return _restInside(axis, _min_limit[idx], _max_limit[idx]);
+        _limits_set[idx] = false;
+        _min_limit[idx]  = 0;
+        _max_limit[idx]  = 0;
+    }
+    // None: where they would have it stand, so a position stored now is still
+    // inside them once they have been found.
+    const int32_t rest = inset + LIMIT_BACK_OFF[idx];
+    return inv ? -rest : rest;
 }
 
 // ---------------------------------------------------------------------------

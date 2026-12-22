@@ -87,7 +87,7 @@
     <table>
       <tr><th style="width:24%">Button</th><th>Action</th></tr>
       <tr><td><strong>Slider Home</strong></td><td>Drives the slider to its end
-      stop, zeroes it, then backs off.</td></tr>
+      stop, zeroes it, then comes back to just inside its usable travel.</td></tr>
       <tr><td><strong>Zoom Home</strong></td><td>Same for the zoom axis.</td></tr>
       <tr><td><strong>Ref</strong></td><td>Zeroes the look-at angular reference at
       the camera's current position — the once-per-session <strong>Set Ref</strong>
@@ -184,9 +184,10 @@
 
     <h3>StallGuard thresholds</h3>
     <p>How much load the axis must feel before the mount decides it's hit an end
-    stop, for the slider and zoom (<strong>0 = sensitive, 255 = coarse</strong>).
-    Tune these if homing stops early (too sensitive) or pushes into the stop (too
-    coarse). Used by <a href="mounts.html">homing</a> and Find Limits.</p>
+    stop, for the slider and zoom. <strong>Higher is more sensitive</strong>: it
+    stops at a lighter load. Lower it if homing stops before the end, raise it if
+    the axis pushes into the stop. Used by <a href="mounts.html">homing</a> and
+    Find Limits.</p>
 
     <div class="note"><b>On a climbing rail the threshold is adjusted for you</b>
     Gravity is load. Driving <em>up</em> a tilted rail the motor is already working
@@ -204,6 +205,10 @@
     <p>The seek runs at a deliberately gentle speed and ramp. A stall is detected
     from motor load, and a carriage arriving fast reads as a stall slightly late —
     so a slow approach finds the true end rather than a point past it.</p>
+
+    <p>When both ends are found the axis comes back to just inside the far one,
+    and then the find is done. A position stored there can be recalled like any
+    other.</p>
 
     <div class="note"><b>Both ends are inset by 30&nbsp;mm</b> A tilted rail needs
     more motor current and a less twitchy stall threshold to stop the carriage

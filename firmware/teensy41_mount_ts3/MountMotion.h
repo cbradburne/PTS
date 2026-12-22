@@ -421,6 +421,8 @@ public:
     // Only one axis can find limits at a time.
     void findLimits(Axis axis, LimitsFoundCb cb);
     void findHome  (Axis axis, LimitsFoundCb cb);  // move to min stop, zero, back off
+    // Both leave the axis inside its limits, so a position stored there can be
+    // recalled: see _restInside().
 
     bool hasLimits(Axis axis) const;
     int32_t getMinLimit(Axis axis) const;
@@ -596,7 +598,7 @@ private:
         MOVING_TO_MIN,
         BACKING_OFF_MIN,
         MOVING_TO_MAX,
-        DONE
+        BACKING_OFF_MAX         // off the far stop, to inside the limits just found
     };
 
     // -----------------------------------------------------------------------
@@ -637,7 +639,8 @@ private:
     LimitsFoundCb   _lf_cb;
     uint8_t         _stall_threshold[4];
     uint32_t        _lf_start_ms;
-    int32_t         _lf_min_found;
+    int32_t         _lf_min;        // the limits found, while the axis goes back
+    int32_t         _lf_max;        //   inside them; its own from then on
     bool            _homing_only;   // true → stop after BACKING_OFF_MIN (findHome)
     bool            _lf_failed = false;   // the last find ended with no stall
     // The tuning readout.  The SGTHRS value actually in the chip for this leg
@@ -846,6 +849,11 @@ private:
     int32_t  _applyOrientationPos(Axis axis, int32_t target) const;
     bool     _checkStall(Axis axis);
     void     _clampToLimits(int32_t &target, Axis axis) const;
+    // Where the usable travel begins, from an end stop, and where in it a find or
+    // a homing leaves the axis.
+    int32_t  _endInset(Axis axis) const;
+    int32_t  _restInside(Axis axis, int32_t lo, int32_t hi) const;
+    int32_t  _homeRest(Axis axis);
     // Write SGTHRS for one leg of a limit find, compensating for the rail's
     // slope.  Direction is the PHYSICAL sense the leg travels in.
     void     _applyStallThreshold(Axis axis, bool phys_positive);

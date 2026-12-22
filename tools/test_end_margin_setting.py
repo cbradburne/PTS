@@ -98,10 +98,12 @@ print("\n3. what the limit find does with it:")
 assert "void     setSliderEndMarginMm(uint16_t mm)" in HDR, \
     "MountMotion cannot be told the margin"
 lf = CPP[CPP.index("case LimitFindState::MOVING_TO_MAX:"):]
-lf = lf[:lf.index("break;")]
-assert "_slider_end_margin_mm" in lf and "AXIS_SLIDER" in lf, \
+lf = lf[:lf.index("BACKING_OFF_MAX")]
+inset = CPP[CPP.index("int32_t MountMotion::_endInset("):]
+inset = inset[:inset.index("\n}\n")]
+assert "_endInset(ax)" in lf and "_slider_end_margin_mm" in inset and "AXIS_SLIDER" in inset, \
     "the limit find still uses the compiled constant, so the setting does nothing"
-assert "LIMIT_SAFETY_MARGIN[idx]" in lf, \
+assert "LIMIT_SAFETY_MARGIN[idx]" in inset, \
     "the other axes lost their margin — this was a slider-only request"
 print("   slider from the setting, other axes unchanged     OK")
 

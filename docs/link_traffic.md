@@ -63,7 +63,7 @@ knowing exists before concluding the radio is quiet.
 | PC app | `PING` broadcast | **1 s** |
 | PC app | `GET_CONFIG` idle probe, per connected mount | after 3 s with no ack-tracked send |
 | PC app | `GET_SUBJECTS`, look-at mounts | ~4 s |
-| PC app | `GET_POSITION` | none, unless Settings > **Log every move** is ticked: then 10 a second while anything moves, shared by the mounts that do, and none at rest — see below |
+| PC app | `GET_POSITION` | none, unless Settings > **Log every move** is ticked: then 10 a second while anything moves, shared by the mounts that do, and one when the app stores a position — see below |
 | any client | `JOG` | **streamed while a stick is held** — the heaviest thing on the link |
 | any client | `MOVE_REL`, `GOTO`, `SET_*`, `GET_*` | user-driven |
 

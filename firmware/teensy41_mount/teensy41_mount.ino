@@ -778,6 +778,8 @@ static void on_limits_found(Axis axis, int32_t min_steps, int32_t max_steps) {
 
     // EEPROM always stores (0, +travel) regardless of inversion.
     // For inverted zoom the motor frame has (min=-travel, max=0); normalise.
+    // So the home end comes back from a restart without its margin, and homing
+    // puts that back: see MountMotion::_homeRest(), and why not sooner.
     int32_t eeprom_max = (axis == AXIS_ZOOM && _cfg.zoom_invert)
                          ? -min_steps   // travel = abs(min_steps)
                          : max_steps;

@@ -677,6 +677,13 @@ class LimitFindReport:
     usteps_per_turn: int
     legs:            list     # [home end, far end], LimitLegReport each
 
+    @property
+    def both_stalled(self) -> bool:
+        """Both ends were called.  With no limits to show for it they lay so
+        close together that nothing was left between the end margins: the find
+        stopped too soon, where any other find with no limits never stopped."""
+        return all(leg.outcome == LIMIT_LEG_STALL for leg in self.legs)
+
 
 @dataclass
 class LimitsFoundPayload:

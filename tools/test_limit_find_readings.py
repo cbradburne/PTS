@@ -186,6 +186,14 @@ want = ("LIMIT FIND cam2 zoom: threshold 80 — home end stalled after 1.42 turn
 assert lines.got == [want], f"the log line reads:\n    {lines.got}\nwant:\n    {[want]}"
 print(f"   comms.log: {want[:60]}…  OK")
 
+# Both ends called, and no limits: it stopped too soon, not never.
+SOON = [(P.LIMIT_LEG_STALL, 4000, P.LIMIT_SG_NONE, 70, 120), (P.LIMIT_LEG_STALL, 3900, 130, 110, 120)]
+lines.got = []
+link.cb(Packet(mount_id=2, seq=0, cmd=Cmd.LIMITS_FOUND, payload=payload(Axis.SLIDER, 0, 0, SOON, 60)))
+assert len(lines.got) == 1 and lines.got[0].endswith("no travel left between the end margins, limits cleared"), \
+    f"a find that stopped too soon is logged as {lines.got}"
+print("   and one that stopped too soon, as what it is               OK")
+
 # Older firmware: 9 bytes, no readings, no LIMIT FIND line, nothing stale kept.
 lines.got = []
 link.cb(Packet(mount_id=2, seq=1, cmd=Cmd.LIMITS_FOUND, payload=payload(Axis.ZOOM, 400, 9200)))
@@ -225,6 +233,7 @@ def run(axis, lo, hi, legs, threshold=80):
     dlg._running = True
     fmm.limits_found.emit(1, int(axis), lo, hi)
     app.processEvents()
+    run.said = f"{dlg._status.text()} {dlg._result.text()}"
     return dlg._readings.text()
 
 
@@ -235,7 +244,17 @@ for want in ("Home end: stalled after 1.42 turns — lowest SG while moving 61, 
              "Threshold 80. If it was pushing against its end, SG read about 40 there: "
              "raise the threshold until the trip point is above that."):
     assert want in text, f"missing {want!r} from:\n{text}"
+assert "raise the threshold" in run.said and "ower the threshold" not in run.said, run.said
 print("   a failed find: both legs, and the reading to beat at the end OK")
+
+# The opposite fault gets the opposite advice, in the result and in the hint.
+for axis in (Axis.SLIDER, Axis.ZOOM):
+    text = run(axis, 0, 0, SOON, threshold=60)
+    assert "Lower the threshold" in run.said and "raise" not in run.said, \
+        f"both ends stalled with no travel between them, and the popup says: {run.said}"
+    assert ("end margin" in run.said) == (axis == Axis.SLIDER), f"only the slider has a margin to set: {run.said}"
+    assert "lower it" in text and "raise" not in text, text
+print("   both ends stalled and no travel left: lower it, not raise    OK")
 
 FOUND = [(P.LIMIT_LEG_STALL, 9088, 61, 58, 32), (P.LIMIT_LEG_STALL, 8832, 55, 30, 32)]
 text = run(Axis.ZOOM, 400, 8432, FOUND)
@@ -277,6 +296,7 @@ for height in (800, 1080, 1440, 2160):                # the screen's, which sets
     for name, axis, lo, hi, legs, thr in (("the one seen", Axis.ZOOM, -17649, -400, SEEN, 20),
                                           ("a zoom with no end", Axis.ZOOM, 0, 0, FAILED, 80),
                                           ("a rail with no end", Axis.SLIDER, 0, 0, TIMED_OUT, 60),
+                                          ("a rail with no travel left", Axis.SLIDER, 0, 0, SOON, 60),
                                           ("older firmware", Axis.ZOOM, 0, 0, None, 80)):
         fmm = _MM()
         fmm.st.last_limit_find = None if legs is None else \

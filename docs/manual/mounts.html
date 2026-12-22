@@ -148,9 +148,11 @@
       homed.</li>
     </ul>
     <p>How firmly the axis has to push before the mount decides it's hit the end is
-    set by the <strong>StallGuard threshold</strong> (0 = sensitive, 255 = coarse),
+    set by the <strong>StallGuard threshold</strong> (higher = more sensitive),
     tuned per camera in <a href="config.html">Configuration</a>. The full travel
-    range is measured with <strong>Find Limits</strong>, also per camera.</p>
+    range is measured with <strong>Find Limits</strong>, also per camera. Either way
+    the axis finishes just inside its usable travel, so a position can be stored
+    straight away.</p>
 
     <div class="warn"><b>Give it room</b> Homing and Find Limits drive an axis to
     its physical limit. Make sure the mount is clear to move before you start.</div>

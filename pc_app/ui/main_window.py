@@ -1241,6 +1241,12 @@ class MainWindow(QMainWindow):
             elif axis == int(Axis.ZOOM):
                 mc.zoom_min = mc.zoom_max = None
             save_config(self._config)
+            rep = self._mm.state(mount_id).last_limit_find
+            if rep is not None and rep.both_stalled:
+                self._status_label.setText(
+                    f"Cam {mount_id} {name}: stopped too soon — limits cleared. "
+                    "Lower the StallGuard threshold.")
+                return
             self._status_label.setText(
                 f"Cam {mount_id} {name}: no end stop found — limits cleared. "
                 "If it ran into its end, raise the StallGuard threshold.")

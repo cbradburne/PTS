@@ -258,15 +258,30 @@ class FindLimitsDialog(QDialog):
             # mount stopped and cleared this axis's limits.  0/0 is what every
             # client already reads as "no limits"; a found range never has its
             # home end at 0.  It used to read "Done. Travel: 0 steps".
+            #
+            # Or both ends were called, so close together that the end margins
+            # left no travel between them: the opposite fault, and the opposite
+            # advice.
+            axis = _AXIS_NAME.get(self._axis, "axis").lower()
+            rep  = self._report()
+            soon = rep is not None and rep.both_stalled
             self._anim.park(at_far_end=False)
-            self._status.setText("Stopped — no end stop found.")
+            self._status.setText("Stopped too soon — no limits." if soon
+                                 else "Stopped — no end stop found.")
             self._status.setStyleSheet(qss("font-size:14px; color:#EF5350;"))
             self._result.setStyleSheet("color:#FFB74D;")
-            self._result.setText(
-                f"The threshold ({self._threshold}) never tripped, so the mount "
-                f"stopped and cleared the {_AXIS_NAME.get(self._axis, 'axis').lower()} "
-                "limits. If it ran into its end and kept going, raise the "
-                "threshold and try again.")
+            if soon:
+                also = (", or the end margin if it did reach both ends,"
+                        if self._axis == Axis.SLIDER else "")
+                self._result.setText(
+                    f"The threshold ({self._threshold}) tripped so early that no "
+                    f"travel is left between the two ends, and the mount cleared "
+                    f"the {axis} limits. Lower the threshold{also} and try again.")
+            else:
+                self._result.setText(
+                    f"The threshold ({self._threshold}) never tripped, so the mount "
+                    f"stopped and cleared the {axis} limits. If it ran into its end "
+                    "and kept going, raise the threshold and try again.")
             self._readings.setText(self._describe_readings())
             self._apply_state()
             return
@@ -278,18 +293,22 @@ class FindLimitsDialog(QDialog):
         self._readings.setText(self._describe_readings())
         self._apply_state()
 
-    def _describe_readings(self) -> str:
-        """The StallGuard readings the mount sent with this result, one line a
-        leg and then what to do with them.
+    def _report(self):
+        """What the mount measured in this find, or None from firmware that does
+        not say.
 
-        Read from the mount's state, where MountManager puts them before it
-        signals — the same route the end margin takes below.  Empty when the
-        firmware sends none.
+        Read from the mount's state, where MountManager puts it before it
+        signals — the same route the end margin takes below.
         """
         try:
-            rep = getattr(self._mm.state(self._mount_id), "last_limit_find", None)
+            return getattr(self._mm.state(self._mount_id), "last_limit_find", None)
         except Exception:
-            rep = None
+            return None
+
+    def _describe_readings(self) -> str:
+        """The StallGuard readings the mount sent with this result, one line a
+        leg and then what to do with them.  Empty when the firmware sends none."""
+        rep = self._report()
         if rep is None:
             return ""
         lines, hint = [], ""
