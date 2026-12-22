@@ -211,6 +211,7 @@ class _St:
 class _FakeMM:
     def __init__(self, conn): self._c = conn
     def state(self, m): return _St(self._c[m])
+    def set_log_moves(self, on): pass
 
 
 class _FakeBridge:

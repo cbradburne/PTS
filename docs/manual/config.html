@@ -70,6 +70,12 @@
       rig without Blackmagic cameras leave it off, and the rows keep their
       original layout. See <a href="camera.html#grid-focus">Blackmagic camera
       control</a>.</td></tr>
+      <tr><td><strong>Log every move</strong></td><td>Write in
+      <code>pc_app/logs/comms.log</code> where each axis goes: from where to where,
+      how long it took, its top speed, and anything that looks wrong, such as going
+      past its place, creeping, or a sudden change of speed. For checking a mount
+      after new firmware or new speeds. Off by default: a mount that moves is asked
+      where it is ten times a second, which is extra radio traffic.</td></tr>
       <tr><td><strong>Camera &amp; Position Names</strong></td><td>Save and Load
       whole sets of camera and position names; Load sends a set to the hub, and so to
       every device. Full detail on <a href="names.html">Camera &amp; position

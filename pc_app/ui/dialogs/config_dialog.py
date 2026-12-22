@@ -518,6 +518,12 @@ class ConfigDialog(QWidget):
         self._focus_check.setChecked(self._config.focus_buttons)
         form.addRow("Focus buttons:", self._focus_check)
 
+        # ---- Every move in the log (for checking how the mounts move) ----
+        self._moves_check = QCheckBox(
+            "Write where each axis goes in the log, to check a move afterwards")
+        self._moves_check.setChecked(self._config.log_moves)
+        form.addRow("Log every move:", self._moves_check)
+
         # ---- Camera & position names (save / load / defaults) ----
         names_box = QGroupBox("Camera && Position Names")
         names_vl  = QVBoxLayout(names_box)
@@ -1044,6 +1050,7 @@ class ConfigDialog(QWidget):
         self._config.numeric_keypad = self._keypad_check.isChecked()
         # Applied to the grid by the main window once this dialog is accepted.
         self._config.focus_buttons = self._focus_check.isChecked()
+        self._config.log_moves = self._moves_check.isChecked()
         kp = getattr(self, "_numeric_keypad", None)
         if self._config.numeric_keypad and kp is None:
             from ui.numeric_keypad import NumericKeypad

@@ -66,7 +66,8 @@ HUB_DEFAULT_PORT = 7777
 # look-at, etc.) stand out.  These are the only ones tracked for ACK round-trip.
 _TX_QUIET_CMDS = frozenset({
     int(Cmd.JOG), int(Cmd.GET_STATUS), int(Cmd.PING), int(Cmd.GET_STATE),
-    int(Cmd.GET_POSITION),   # replied with CMD_POSITION, never ACKed
+    int(Cmd.GET_POSITION),   # answered with CMD_POSITION; asked 10 times a second by
+                             # position_log.py, whose own log lines tell the rest
     # Hub-scoped, answered with a MOUNT_TABLE push rather than an ACK.  Tracked,
     # it reported "CMD hub 0/1 acknowledged (0.000%)" at WARNING once per
     # connection — a warning that is always wrong, which is how a log teaches
@@ -127,13 +128,17 @@ class _SerialTransport:
 
     def read(self, n: int) -> bytes:
         try:
-            return self._s.read(n)
-        except (serial.SerialException, OSError):
+            # What is here, or the first byte to come.  Asked for n, pyserial waits
+            # until it has all n or the timeout is over, so whatever a mount said
+            # was up to 100 ms old when the app saw it.
+            return self._s.read(max(1, min(n, self._s.in_waiting)))
+        except (serial.SerialException, OSError, TypeError):
             # Port handle died underneath us — USB re-enumeration (hub
             # reboot / watchdog reset) or cable glitch.  Windows surfaces
             # this as "ClearCommError failed (PermissionError(13, ...))".
             # pyserial leaves is_open True after this, so we must track
             # liveness ourselves or the RX loop never reconnects.
+            # (TypeError: in_waiting on a port that disconnect() has just closed.)
             self._alive = False
             return b""
 
@@ -306,6 +311,7 @@ class Bridge:
         self._transport: Optional[_SerialTransport | _TcpTransport] = None
         self._send_queue: queue.Queue[bytes] = queue.Queue()
         self._callbacks: list[PacketCallback] = []
+        self._sent_cbs: list[Callable[[bytes, float], None]] = []
         self._reconnect_cbs: list[Callable] = []
         self._reader = PacketReader()
         self._running = False
@@ -434,6 +440,20 @@ class Bridge:
         except ValueError:
             pass
 
+    def on_sent(self, cb: Callable[[bytes, float], None]) -> None:
+        """Register a callback for every frame written: the frame, and
+        time.perf_counter() as it went out (monotonic() moves in steps of 16 ms on
+        Windows).  Called from the TX thread, for an E-STOP from its sender's, so
+        it must be quick."""
+        self._sent_cbs.append(cb)
+
+    def _tell_sent(self, data: bytes, t: float) -> None:
+        for cb in self._sent_cbs:
+            try:
+                cb(data, t)
+            except Exception as e:
+                log.error(f"Sent-frame callback error: {e}")
+
     def on_reconnect(self, cb: Callable) -> None:
         """Register a callback invoked after a successful auto-reconnect."""
         self._reconnect_cbs.append(cb)
@@ -486,13 +506,17 @@ class Bridge:
 
     def send_immediate(self, packet_bytes: bytes) -> None:
         """Write directly to the transport, bypassing the queue. Use for E-STOP only."""
+        sent_t = None
         with self._lock:
             if self._transport and self._transport.alive:
                 try:
                     self._transport.write(packet_bytes)
+                    sent_t = time.perf_counter()
                 except Exception as e:
                     log.error(f"E-STOP send failed: {e}")
                     self._connected = False
+        if sent_t is not None:
+            self._tell_sent(packet_bytes, sent_t)
 
     @staticmethod
     def list_ports() -> list[str]:
@@ -623,11 +647,13 @@ class Bridge:
                     data = self._send_queue.get(timeout=0.05)
                 except queue.Empty:
                     continue
+                sent_t = None
                 with self._lock:
                     if self._transport and self._transport.alive:
                         try:
                             self._transport.write(data)
                             self._tx_written_count += 1
+                            sent_t = time.perf_counter()
                             self._last_tx_t = time.monotonic()
                             self._note_tx_command(data)
                         except Exception as e:
@@ -637,6 +663,8 @@ class Bridge:
                         # Transport gone but a command was queued — note it so
                         # the health line's queued/written gap is explained.
                         log.warning("TX dropped a packet — transport not alive")
+                if sent_t is not None:
+                    self._tell_sent(data, sent_t)
         except Exception:
             log.exception("TX thread died with an unhandled exception")
         finally:

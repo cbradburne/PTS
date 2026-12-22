@@ -80,6 +80,7 @@ from .protocol import (
 
 
 from .bridge import Bridge, _kb
+from .position_log import MoveLog, ASK_S
 from .reboot_check import NodeReport, rebooted, held_up
 
 log = logging.getLogger(__name__)
@@ -716,6 +717,12 @@ class MountManager(QObject):
         self._hb_timer.timeout.connect(self._heartbeat)
         self._hb_timer.start()
 
+        # Settings > "Log every move": where each axis goes, in comms.log.
+        self._moves = MoveLog(bridge, lambda mid: self._states[mid].last_config_report)
+        self._moves_timer = QTimer(self)
+        self._moves_timer.setInterval(int(ASK_S * 1000))
+        self._moves_timer.timeout.connect(self._moves.tick)
+
     # ------------------------------------------------------------------
     # Public — read state
     # ------------------------------------------------------------------
@@ -725,6 +732,14 @@ class MountManager(QObject):
 
     def all_states(self) -> list[MountState_]:
         return list(self._states.values())
+
+    def set_log_moves(self, on: bool) -> None:
+        """Settings > "Log every move": see comms/position_log.py."""
+        self._moves.set_on(on)
+        if on:
+            self._moves_timer.start()
+        else:
+            self._moves_timer.stop()
 
     # ------------------------------------------------------------------
     # Public — send commands

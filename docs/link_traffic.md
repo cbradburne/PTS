@@ -28,7 +28,7 @@ Not radio. A private wire to one peer, so rate here is cheap.
 | Mount → bridge | Rate | Payload |
 |---|---|---|
 | `STATUS` | **100 ms** (10 Hz) | 10 B |
-| `POSITION` | **on request only** — nothing sends `GET_POSITION` today | 17 B |
+| `POSITION` | **on request only** — and only the PC app's move log asks, when it is on | 17 B |
 | `HEALTH` | 10 s | — |
 | `LOOK_AT_STATUS` | on change only | 14 B |
 | `CONFIG_REPORT` | on request | 77 B |
@@ -63,7 +63,7 @@ knowing exists before concluding the radio is quiet.
 | PC app | `PING` broadcast | **1 s** |
 | PC app | `GET_CONFIG` idle probe, per connected mount | after 3 s with no ack-tracked send |
 | PC app | `GET_SUBJECTS`, look-at mounts | ~4 s |
-| PC app | `GET_POSITION` | nothing sends one — see below |
+| PC app | `GET_POSITION` | none, unless Settings > **Log every move** is ticked: then 10 a second while anything moves, shared by the mounts that do, and none at rest — see below |
 | any client | `JOG` | **streamed while a stick is held** — the heaviest thing on the link |
 | any client | `MOVE_REL`, `GOTO`, `SET_*`, `GET_*` | user-driven |
 
@@ -114,9 +114,10 @@ the rig transmits.
 
 ## Positions are answered, never volunteered
 
-`CMD_POSITION` is sent only in reply to a `CMD_GET_POSITION`, and **nothing
-sends one today**. So there is no position data anywhere in the system unless
-something is added that asks for it.
+`CMD_POSITION` is sent only in reply to a `CMD_GET_POSITION`, and one thing
+sends those: the PC app's move log (`pc_app/comms/position_log.py`), which is
+**off unless Settings > Log every move is ticked**. With it off there is no
+position data anywhere in the system.
 
 It was not always so, and the history is a good illustration of how a stream
 outlives its readers:
@@ -128,6 +129,7 @@ outlives its readers:
 | 19 Aug | A zoom diagnostic polled `GET_POSITION`, which revived the readout and the position log by accident. |
 | 21 Aug | The diagnostic was removed, both went quiet again, and the dead Config readout was deleted. |
 | 21 Aug | The unsolicited broadcast was removed at the Teensy, since the bridge had been discarding it for nine days. |
+| 22 Dec | The move log, dormant since August, was given its own questions and a tick box, to check the reworked motion code on a real mount. |
 
 A third diagnostic came and went the same way in August: a 5 Hz poll during
 look-at moves, added because two attempts to fix an abrupt subject switch had
@@ -135,13 +137,16 @@ been reasoned from the firmware rather than measured. It found the cause in one
 run — the camera pinned against a speed cap at half the peak the easing curve
 asked for — and was removed once the profile came back a bell.
 
-**Two consumers are dormant, not broken.** `comms/position_log.py` still
-subscribes and would log travel and overshoot the moment positions flowed —
-it is what measured the rail geometry — and anything else can subscribe the
-same way. Reviving either means sending `GET_POSITION`, which is deliberately
-the visible act: whatever wants positions has to ask, and shows up in the log
-as the thing that opened the tap. An unsolicited stream is a producer nobody is
-accountable for.
+**Whatever wants positions has to ask.** Sending `GET_POSITION` is deliberately
+the visible act: it shows up as the thing that opened the tap. An unsolicited
+stream is a producer nobody is accountable for. The move log asks only while a
+mount moves, and says in the log when it is switched on.
+
+Two things to know before adding another reader. An answer carries no number of
+its own, and a question is acknowledged **twice**: by the bridge as it comes in,
+and by the Teensy right before it answers. So an answer belongs to the question
+whose second acknowledgement came right before it. And a position is timed by when
+its question went out, never by when the answer came (see `LOOK_AT_DIAGNOSTIC` below).
 
 Two diagnostics that once used it have been removed, both having answered the
 question they were added for:
@@ -173,11 +178,11 @@ distinguish an axis overshooting from an axis being commanded somewhere new.
   out was 15–19 ms, less than one control tick; and the tilt arced on every
   switch. Removed once the motion was right.
 
-  It lives complete at **`bd1604f`**, with its own test:
+  It lives complete at **`5f0d5c4`**, with its own test:
 
   ```
-  git show bd1604f:tools/test_look_at_motion_probe.py
-  git show bd1604f:pc_app/comms/mount_manager.py
+  git show 5f0d5c4:tools/test_look_at_motion_probe.py
+  git show 5f0d5c4:pc_app/comms/mount_manager.py
   ```
 
   Two things in it cost a measurement round each and are worth keeping if it

@@ -12,6 +12,7 @@ Packet format:
 """
 from __future__ import annotations
 
+import itertools
 import logging
 import math
 import struct
@@ -319,12 +320,10 @@ def crc16(data: bytes) -> int:
 # Packet building
 # ---------------------------------------------------------------------------
 
-_seq_counter = 0
+_seq_counter = itertools.count(1)       # packets are built on several threads: next() is one step
 
 def _next_seq() -> int:
-    global _seq_counter
-    _seq_counter = (_seq_counter + 1) & 0xFFFF
-    return _seq_counter
+    return next(_seq_counter) & 0xFFFF
 
 
 def build_packet(mount_id: int, cmd: Cmd, payload: bytes = b"",

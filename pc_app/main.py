@@ -122,10 +122,7 @@ def main() -> None:
     name_store.load_startup(store, config)
     bridge   = Bridge()
     mm       = MountManager(bridge)
-    # Log axis travel to comms.log.  Silent while nothing moves; prints a
-    # summary per move, which is where slider travel/overshoot is measured.
-    from comms.position_log import PositionLogger
-    _poslog = PositionLogger(mm)
+    mm.set_log_moves(config.log_moves)      # comms/position_log.py; off unless ticked
     joystick = JoystickHandler(deadzone=config.joystick_deadzone)
     joystick.init()
 

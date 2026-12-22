@@ -1329,6 +1329,7 @@ class MainWindow(QMainWindow):
             self._connect_bridge()
         self._grid.set_focus_buttons(self._config.focus_buttons)
         self._nudge_overlay.set_focus_button(self._config.focus_buttons)
+        self._mm.set_log_moves(self._config.log_moves)
         for mid in range(1, 6):
             self._grid.set_has_slider(mid, self._config.mount(mid).has_slider)
             self._grid.set_look_at_mode(mid, self._config.mount(mid).look_at_mode)

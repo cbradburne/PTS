@@ -446,6 +446,8 @@ class HubSim:
             m.pt_preset, m.sl_preset = ptp, szp
             if m.state in (MountState.LOOK_AT_MOVE, MountState.LOOK_AT_PRE_AIM):
                 return                                  # look-at owns the axes
+            if not any((pan, tilt, sl, zm)) and m.state != MountState.JOGGING:
+                return                                  # it announces the speeds, and stops nothing
             m.vel = [pan / 1000 * PT_MAX_DEG_S[ptp-1] * STEPS_PER_DEG,
                      tilt / 1000 * PT_MAX_DEG_S[ptp-1] * STEPS_PER_DEG,
                      (sl / 1000 * SL_MAX_MM_S[szp-1] * STEPS_PER_MM) if m.has_slider else 0,
@@ -464,7 +466,9 @@ class HubSim:
         if cmd == Cmd.GET_STATUS:
             self.emit(m.id, Cmd.STATUS, m.status_payload()); return
         if cmd == Cmd.GET_POSITION:
-            self.emit(m.id, Cmd.POSITION, m.position_payload()); return  # no ACK, like the Teensy
+            self.ack(m, pkt)        # the mount's radio board, as it comes in
+            self.ack(m, pkt)        # and the Teensy, right before the answer
+            self.emit(m.id, Cmd.POSITION, m.position_payload()); return
         if cmd == Cmd.GET_STATE:
             self.emit(m.id, Cmd.STATE_REPORT,
                       struct.pack(">HHBB", m.occupied_mask(), m.at_mask(),
