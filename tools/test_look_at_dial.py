@@ -18,7 +18,8 @@ ends of the blend are recomputed from the rail position every tick.
 
   1. The law: the blend is as long as the dial's speed AND acceleration need.
   2. The Teensy sketch keeps the motion code's copy of the dial current.
-  3. The swing before a move runs at the dial, pan and tilt landing together.
+  3. The swing before a move runs at the dial, pan and tilt landing together
+     (how it goes is run by test_look_at_run.py, at all four dials).
   4. A model of the controller, closed-loop, on a deliberately hard case: with
      tracking's allowances it follows and lands; without them it falls behind.
 
@@ -94,29 +95,9 @@ print("   mirrored on every change and at boot                         OK")
 
 # ---- 3. the swing before a move ------------------------------------------------
 print("\n3. the swing to the subject before a move:")
-start = body(CPP, "bool MountMotion::startLookAtMove(")
-pre = start[start.index("PRE-AIM skipped"):start.index("_state = STATE_LOOK_AT_PRE_AIM;")]
-for want, why in (
-        ("const SpeedPreset &dial = _pt_presets[_la_pt_preset];", "the swing does not read the dial"),
-        ("fminf(v_deg / _pan_deg_per_step,  _la_max_steps_s[0])", "the swing can ask past the axis ceiling"),
-        ("setMaxSpeed((int32_t)fmaxf(1.0f, pan_v * k_pan))", "pan's speed is not synced"),
-        ("setAcceleration((uint32_t)fmaxf(1.0f, pan_a * k_pan))", "pan's acceleration is not synced"),
-        ("setAcceleration((uint32_t)fmaxf(1.0f, tilt_a * k_tilt))", "tilt's acceleration is not synced")):
-    assert want in pre, why
-assert "* 3.0f" not in pre and "_la_max_steps_s[0];" not in pre, \
-    "the swing is the old full-speed snap again"
-
-
-def trapezoid_s(d, v, a):
-    return d / v + v / a if d >= v * v / a else 2.0 * math.sqrt(d / a)
-
-
-v, a = PRESETS[2]                        # dial 3
-for pan_d, tilt_d in ((30.0, 4.0), (2.0, 9.0), (12.0, 12.0)):
-    t_move = max(pan_d / v, tilt_d / v)
-    k_p, k_t = (pan_d / v) / t_move, (tilt_d / v) / t_move
-    tp, tt = trapezoid_s(pan_d, v * k_p, a * k_p), trapezoid_s(tilt_d, v * k_t, a * k_t)
-    assert abs(tp - tt) < 1e-9, f"pan {pan_d}°/tilt {tilt_d}° land {abs(tp - tt):.3f} s apart"
+swing = body(CPP, "bool MountMotion::_swingToSubject(")
+assert re.search(r"_send\([^;]*, aim, _la_pt_preset, _la_pt_preset,\s*/\*together=\*/true\);", swing), \
+    "the swing is not sent at the dial, pan and tilt together"
 print("   at the dial, synced: pan and tilt land together               OK")
 
 # ---- 4. closed loop: tracking keeps up through a slow switch ------------------

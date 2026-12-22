@@ -101,8 +101,8 @@ print(f"   DIR setup {DIR_US:.2f} us vs {TMC_DIR_MIN_US} us needed "
 # delayMicroseconds() blocks every interrupt, so on a direction change it is
 # spent out of the same window the ISR itself needs.
 print("\n4. the DIR wait, which runs inside the ISR:")
-assert "delayMicroseconds(DIR_SETTLE_US)" in BASE_H, \
-    "rotISR's DIR wait is not the named constant any more"
+assert BASE_H.count("delayMicroseconds(DIR_SETTLE_US)") >= 2, \
+    "a step routine's DIR wait is not the named constant any more"
 assert DIR_US < slack_us / 2, \
     f"a {DIR_US} us busy-wait is {DIR_US / slack_us:.0%} of the {slack_us:.2f} us\n" \
     "    the ISR has; a direction change would cost a step on its own"
@@ -123,13 +123,14 @@ def code_only(text: str) -> str:
     return "\n".join(out)
 
 
-rot = code_only(BASE_H[BASE_H.index("void StepperBase::rotISR()"):])
-rot = rot[:rot.index("void StepperBase::", 10)]
-guard = rot.index("if (new_dir != dir)")
-wait = rot.index("delayMicroseconds(")
-assert guard < wait, \
-    "the DIR wait is no longer inside the direction-changed guard — it would\n" \
-    "    run on every step again, which is the fault that started all of this"
+for routine, changed in (("rotISR", "if (new_dir != dir)"), ("glideISR", "if (d != dir)")):
+    isr = code_only(BASE_H[BASE_H.index(f"void StepperBase::{routine}()"):])
+    isr = isr[:isr.index("void StepperBase::", 10)]
+    guard = isr.index(changed)
+    wait = isr.index("delayMicroseconds(")
+    assert guard < wait < isr.index("}", guard) and isr.count("delayMicroseconds(") == 1, \
+        f"{routine}'s DIR wait is no longer inside the direction-changed guard — it would\n" \
+        "    run on every step again, which is the fault that started all of this"
 print("   still only on an actual direction change                   OK")
 
 # ---- 5. the installed copy, if there is one, agrees ------------------------
@@ -137,8 +138,9 @@ print("   still only on an actual direction change                   OK")
 print("\n5. the installed copy:")
 inst = pathlib.Path.home() / "Documents/Arduino/libraries/TeensyStep4/src"
 if inst.exists():
-    drift = [n for n in ("stepperbase.cpp", "stepperbase.h")
-             if (inst / n).read_text() != (LIB / n).read_text()]
+    files = [p.relative_to(LIB) for p in sorted(LIB.rglob("*")) if p.suffix in (".cpp", ".h")]
+    drift = [str(n) for n in files
+             if not (inst / n).exists() or (inst / n).read_text() != (LIB / n).read_text()]
     assert not drift, \
         f"{', '.join(drift)} differs from libraries/. The build uses libraries/,\n" \
         "    so the rig would get one and anything reading the other would lie."

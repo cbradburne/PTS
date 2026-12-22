@@ -17,8 +17,8 @@ _la_blend_ms = 0 LOOK_AT_BLEND_RETIRE_MS after the blend's end. By then every
 reader already says "over", so forgetting it changes nothing that happens.
 
 This file compiles the REAL code of every reader — _laBlendActive(),
-_laBlendPhase(), the aim-finish wait in _updateLookAt() and the switch's speed
-cap in _driveTowardTarget() — and the retirement itself, lifted out of
+_laBlendPhase(), _laRunOn(), the aim-finish wait in _updateLookAt() and the switch's
+speed cap in _driveTowardTarget() — and the retirement itself, lifted out of
 MountMotion.cpp, against a fake clock. One copy keeps the blend as the old code
 did and one forgets it as update() now does:
 
@@ -89,11 +89,20 @@ struct LookAt {{
     float    _la_blend_accel    = 0.0f;   // no reader here; declared so a retirement that
                                          // touched it compiles, and section 5 says why it must not
     uint32_t _la_sl_arrived_ms  = 0;
+    uint32_t _la_run_on_ms      = 0;
+    uint32_t _la_blend_wait_ms  = 0;
     bool  _laBlendActive() const {{
         {fn_body("bool MountMotion::_laBlendActive() const {")}
     }}
     float _laBlendPhase() const {{
         {fn_body("float MountMotion::_laBlendPhase() const {")}
+    }}
+    float _laRunOn(float e) const {{
+        {fn_body("float MountMotion::_laRunOn(float e) const {")}
+    }}
+    float run_on() const {{                       // as _laAimNow() asks
+        const float e = _laBlendPhase();
+        return e >= 1.0f ? 0.0f : _laRunOn(e);
     }}
     void  _laRetireOldBlend(uint32_t now) {{
         {fn_body("void MountMotion::_laRetireOldBlend(uint32_t now) {")}
@@ -120,7 +129,7 @@ int main() {{
         }} else if (!strcmp(cmd, "switch")) {{
             unsigned s, b; float br;
             if (scanf("%u %u %f", &s, &b, &br) != 3) return 1;
-            for (LookAt* m : {{&K, &F}}) {{ m->_la_blend_start_ms = s; m->_la_blend_ms = b; m->_la_blend_brake = br; }}
+            for (LookAt* m : {{&K, &F}}) {{ m->_la_blend_start_ms = s; m->_la_blend_ms = b; m->_la_run_on_ms = m->_la_blend_wait_ms = b / 3; m->_la_blend_brake = br; }}
         }} else if (!strcmp(cmd, "retire")) {{
             unsigned n;
             if (scanf("%u", &n) != 1) return 1;
@@ -134,8 +143,8 @@ int main() {{
             for (LookAt* m : {{&K, &F}}) {{
                 unsigned arr[3] = {{a1, a2, a3}}, w[3];
                 for (int i = 0; i < 3; i++) {{ m->_la_sl_arrived_ms = arr[i]; w[i] = m->waited(t); }}
-                printf("%s active=%d phase=%.6f brake=%.6f w13=%u w5=%u wpre=%u ms=%u\\n",
-                       m == &K ? "K" : "F", (int)m->_laBlendActive(), m->_laBlendPhase(),
+                printf("%s active=%d phase=%.6f on=%.6f brake=%.6f w13=%u w5=%u wpre=%u ms=%u\\n",
+                       m == &K ? "K" : "F", (int)m->_laBlendActive(), m->_laBlendPhase(), m->run_on(),
                        m->brake(fixed), w[0], w[1], w[2], m->_la_blend_ms);
             }}
         }}
@@ -215,11 +224,11 @@ out = session(lines)
 pairs = [dict((fields(out[i]), fields(out[i + 1]))) for i in range(0, len(out), 2)]
 for t, pair in zip(grid + far_but_safe, pairs):
     k, f = pair["K"], pair["F"]
-    for reader in ("active", "phase", "brake", "w13", "w5", "wpre"):
+    for reader in ("active", "phase", "on", "brake", "w13", "w5", "wpre"):
         assert k[reader] == f[reader], \
             f"forgetting the blend changed what {reader} says {t - E} ms after its end " \
             f"({k[reader]} kept, {f[reader]} forgotten)"
-ok(f"all six answers identical at {len(grid)} times around it")
+ok(f"all seven answers identical at {len(grid)} times around it")
 ok("and an hour, a day and 24 days on")
 
 print("\n4. weeks on, where the old code's readers go wrong:")
@@ -227,7 +236,7 @@ for label, t in (("25 days after the switch", E + 25 * DAY), ("30 days after", E
                  ("49.7 days after (the age wraps)", S + 2**32 + 500), ("60 days after", E + 60 * DAY)):
     out = session([f"switch {S} {B} {CAP_SW}", at(E + R), at(t)])
     f = fields(out[3])[1]
-    assert f["active"] == 0 and f["phase"] == 1.0, f"{label}: the blend runs again"
+    assert f["active"] == 0 and f["phase"] == 1.0 and f["on"] == 0, f"{label}: the blend runs again"
     assert abs(f["brake"] - BRAKE) < 1e-6, f"{label}: the speed cap is not the fixed one"
     assert f["w13"] == 1 and f["w5"] == 0, f"{label}: the aim-finish clock is wrong"
     ok(f"{label}: right")
@@ -236,7 +245,7 @@ assert abs(old25["brake"] - CAP_SW) < 1e-6 and old25["w13"] == 0, \
     "the old code no longer goes wrong 25 days on, so section 4 is not testing the wrap"
 ok("(the old code, 25 days on: the switch's cap, no time-out)")
 old49 = readers(S + 2**32 + 500)["K"]
-assert old49["phase"] < 1.0 and old49["active"] == 1, \
+assert old49["phase"] < 1.0 and old49["active"] == 1 and old49["on"] > 0, \
     "the old code no longer restarts the blend at 49.7 days, so section 4 is not testing it"
 ok(f"(the old code, 49.7 days on: the blend restarts, phase {old49['phase']:.2f})")
 
@@ -252,9 +261,14 @@ assert assigned == {"_la_blend_ms"}, \
 ok("it changes _la_blend_ms and nothing else")
 code = re.sub(r"//[^\n]*", "", CPP)
 readers_of_start = len(re.findall(r"\b_la_blend_start_ms\b(?!\s*=[^=])", code))
-assert readers_of_start == 5, \
-    f"_la_blend_start_ms is read in {readers_of_start} places, not the 5 this file runs: check that the " \
+assert readers_of_start == 6, \
+    f"_la_blend_start_ms is read in {readers_of_start} places, not the 6 this file runs: check that the " \
     "new one reads right once the blend is forgotten, then add it here"
 ok("every reader of the switch's start is one this file runs")
+aim = fn_body("void MountMotion::_laAimNow(")
+assert aim.count("_laRunOn(e)") == 1 and len(re.findall(r"\b_laRunOn\(", code)) == 2 and \
+       aim.index("if (e >= 1.0f) {") < aim.index("return;") < aim.index("_laRunOn(e)"), \
+    "the speed that runs out over a switch is asked for once the switch is over"
+ok("the run-on is asked for during a switch only")
 
 print("\nALL CHECKS PASSED")

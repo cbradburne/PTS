@@ -10,16 +10,16 @@ the joystick and the tracking stop, the reselect a subject all without the
 slider blipping.  1 continuous slider move."  Also: closing the CV window
 stopped tracking, when the main window is needed for the other cameras.
 
-  1. the Teensy (its source — MountMotion is not built on the host):
-     a slide needs no subject and no reference, never cuts a homing short, and
-     stops nothing CV or the joystick is driving; a move that ends leaves
-     jogged axes running as a jog; CMD_START_SLIDE is look-at mode only, lets
+  1. the slide itself is run by test_look_at_run.py on the mount's own motion
+     code: the hand-overs above, one after another, with the slider where it
+     would have been without them; a slide needs no subject and no reference,
+     never cuts a homing short, and at its end leaves CV or the joystick the
+     axes they are driving;
+  2. the Teensy sketch: CMD_START_SLIDE is look-at mode only, lets
      go of a held subject, retargets a move already running and lights the
      arrow; a CV jog takes the head even at zero; a subject chosen without a
-     reference is refused before anything is aimed;
-  2. one continuous slider move: every path a hand-over goes through — a
-     subject chosen, CV jogs, the joystick, CV stopping — leaves the slider
-     alone, and the pieces this leans on are still there;
+     reference is refused before anything is aimed, and one chosen mid-move
+     retargets the aim and nothing else;
   3. the mount's ESP32 and the hub: a slide ends a run and reaches the Teensy;
      the hub flashes the 7" display's arrow for it;
   4. the PC app: the wire bytes; the grid sends ◀/▶ only in look-at mode; a
@@ -38,7 +38,6 @@ REPO = pathlib.Path(__file__).resolve().parent.parent
 FW = REPO / "firmware"
 sys.path.insert(0, str(REPO / "pc_app"))
 
-CPP = re.sub(r"//[^\n]*", "", (FW / "teensy41_mount/MountMotion.cpp").read_text())
 INO = re.sub(r"//[^\n]*", "", (FW / "teensy41_mount/teensy41_mount.ino").read_text())
 BRIDGE = re.sub(r"//[^\n]*", "", (FW / "esp_mount_amoled175/esp_mount_amoled175.ino").read_text())
 HUB = re.sub(r"//[^\n]*", "", (FW / "esp32_hub_eth/esp32_hub_eth.ino").read_text())
@@ -58,46 +57,12 @@ def case(code, cmd):
     return code[i:code.index("\n        }\n", i)]
 
 
-def assigns_state(body):
-    """An assignment to _state — not a comparison with it."""
-    return re.search(r"\b_state\s*=[^=]", body) is not None
-
-
 def before(text, a, b, what):
     assert a in text and b in text and text.index(a) < text.index(b), what
 
 
-# ---- 1. the Teensy ---------------------------------------------------------------
-print("1. the Teensy:")
-start = fn(CPP, "bool MountMotion::startLookAtMove(")
-assert "bool aiming = (_la_subject_id != 0xFF);" in start, "a move does not know if it aims"
-assert "if (aiming && !_ref_set)       return false;" in start, \
-    "a slide still needs a reference — there is nothing to aim until a subject is chosen"
-assert "if (!_limits_set[AXIS_SLIDER]) return false;" in start, "a move runs without slider limits"
-assert "if (!aiming && _state == STATE_FINDING_LIMITS) return false;" in start, \
-    "a slide can cut a homing short"
-assert "if (aiming) emergencyStop();\n    else        _stopForSlide();" in start, \
-    "a slide stops axes CV or the joystick is driving (emergencyStop takes all four)"
-before(start, "if (aiming) {", "_subjectAim(cx_now", "a slide pre-aims at a subject it does not have")
-before(start, "_stopForSlide();", "_state = STATE_LOOK_AT_MOVE;", "the slide's state is set before its stop")
-print("   a slide needs no subject or reference, spares homing, and does not")
-print("   stop what CV or the joystick is driving                          OK")
-
-stop4 = fn(CPP, "void MountMotion::_stopForSlide(")
-before(stop4, "if (i != AXIS_SLIDER && _jog_dir[i] != 0) continue;", "_stepper[i]->emergencyStop();",
-       "_stopForSlide stops jogged axes, or spares the slider")
-for need in ("_goto_dir[i] = 0", "_has_goto_target = false;", "_state           = STATE_IDLE;"):
-    assert need in stop4, f"_stopForSlide leaves a goto or state behind ({need})"
-print("   _stopForSlide: jogged axes run on, the slider and any goto stop     OK")
-
-end = fn(CPP, "void MountMotion::stopLookAtMove(")
-before(end, "if (_jog_dir[i] != 0) { jogging = true; continue; }", "_stepper[i]->stopAsync();",
-       "a move ending stops axes the jog is driving — CV stutters at every rail end")
-assert "_state = jogging ? STATE_JOGGING : STATE_IDLE;" in end, \
-    "a move ending with axes jogged does not hand them to the jog's dead-man"
-assert "_jog_dir[i] = 0" not in end, "a move ending still clears the jogs it no longer stops"
-print("   a move ending leaves jogged axes running, under the jog's dead-man OK")
-
+# ---- 2. the Teensy sketch ----------------------------------------------------------
+print("2. the Teensy sketch:")
 slide = case(INO, "CMD_START_SLIDE")
 assert "if (!_cfg.look_at_mode || !mount.hasLimits(AXIS_SLIDER) || homing) {" in slide and \
        "homing ? NACK_BUSY : NACK_INVALID_PARAM" in slide, \
@@ -108,7 +73,7 @@ assert "if (mount.getLaSubjectId() != 0xFF) {\n                mount.clearLaSubj
 before(slide, "if (mount.getState() == STATE_LOOK_AT_MOVE) {", "mount.moveSliderTo(dest_log, preset);",
        "a slide already running is not retargeted")
 before(slide, "mount.moveSliderTo(dest_log, preset);", "mount.startLookAtMove(cur_log, dest_log, preset,",
-       "a slide already running is restarted — startLookAtMove() stops the rail dead first")
+       "a slide already running is restarted")
 before(slide, "if (!started) {", "_target_slot = direction ? TARGET_SLOT_LA_MAX : TARGET_SLOT_LA_MIN;",
        "the arrow lights for a slide that did not start")
 assert "_la_last_direction = (int8_t)direction;" in slide, "the end a slide reached is not remembered"
@@ -137,52 +102,11 @@ assert "NACK_NO_REF" in ref and "send_look_at_status();" in ref and "break;" in 
     "a subject refused for want of a reference is not refused out loud, or not put back"
 print("   a subject chosen with no reference is refused, and put back       OK")
 
-# ---- 2. one continuous slider move -----------------------------------------------
-print("\n2. one continuous slider move — no hand-over touches the slider:")
-# The paths: CMD_SWITCH_SUBJECT mid-move → setLookAtSubject; a CV jog (0x03) →
-# jogPanTilt (+ clearLaSubject); the stick and CV's parting zero jog (0x0F)
-# during a move → jog()'s look-at branch → jogPanTilt.  None may stop, restart
-# or retarget the slider, or leave the look-at state that keeps it running.
-SLIDER_MOVES = ("AXIS_SLIDER]->stopAsync", "AXIS_SLIDER]->emergencyStop", "AXIS_SLIDER]->moveAsync",
-                "AXIS_SLIDER]->setTargetAbs", "AXIS_SLIDER]->rotateAsync", "startLookAtMove(",
-                "emergencyStop()", "stopAll()", "moveSliderTo(", "stopLookAtMove()")
-sel = fn(CPP, "void MountMotion::setLookAtSubject(")
-assert not any(m in sel for m in SLIDER_MOVES) and not assigns_state(sel), \
-    "choosing a subject mid-move touches the slider or the move's state"
-assert not re.search(r"->(stopAsync|emergencyStop|moveAsync|rotateAsync|setTargetAbs)\(", sel), \
-    "choosing a subject drives a motor directly instead of leaving it to the tracker"
 mid = sw[sw.index("mount.setLookAtSubject("):]
 mid = mid[:mid.index("} else {")]
 assert "aimAtSubject" not in mid and "STATE_LOOK_AT_MOVE" in mid, \
     "a subject chosen mid-move does more than retarget the aim"
 print("   a subject chosen mid-move retargets the aim, nothing else          OK")
-
-pt = fn(CPP, "void MountMotion::jogPanTilt(")
-clr = fn(CPP, "void MountMotion::clearLaSubject(")
-for name, body in (("jogPanTilt", pt), ("clearLaSubject", clr)):
-    assert not any(m in body for m in SLIDER_MOVES), f"{name} touches the slider"
-    loops = re.findall(r"for \(int i = 0; i < (\d); i\+\+\)", body)
-    assert loops and all(n == "2" for n in loops), f"{name} reaches past pan and tilt: {loops}"
-assert "if (!in_la_move) _state = STATE_JOGGING;" in pt, \
-    "a pan/tilt jog mid-move takes the state away and orphans the slide"
-print("   CV jogs and dropping a subject drive pan/tilt only, state kept     OK")
-
-jg = fn(CPP, "void MountMotion::jog(")
-branch = jg[jg.index("bool goto_zoom_only ="):jg.index("pt_preset = constrain(pt_preset, 1, 4);")]
-assert not any(m in branch for m in SLIDER_MOVES) and "_stepper[i]" not in branch and \
-       not assigns_state(branch), "the stick (or CV's parting zero jog) during a move touches the slider"
-assert "if (!goto_zoom_only) jogPanTilt(pan, tilt, pt_preset);" in branch, \
-    "the stick's pan/tilt during a move no longer reaches the head"
-print("   the stick, and CV's parting zero jog, mid-move: zoom and pan/tilt  OK")
-
-la = fn(CPP, "void MountMotion::_updateLookAt(")
-assert "bool aiming = (_la_subject_id != 0xFF);" in la and \
-       "if (aiming) {\n        _driveTowardTarget(AXIS_PAN," in la and "bool aim_there   = !aiming ||" in la, \
-    "a move with no subject is no longer run as a slide to the end of the rail"
-assert "bool reacquiring = (tracking_now && _la_subject_id == 0xFF && _ref_set);" in sel, \
-    "a subject chosen mid-slide no longer picks the aim up from where the camera points"
-print("   no subject: aim skipped, the rail runs on; a subject chosen")
-print("   mid-slide eases in from where the camera points                  OK")
 
 # ---- 3. the mount's ESP32 and the hub ----------------------------------------------
 print("\n3. the mount's ESP32 and the hub:")

@@ -88,7 +88,7 @@ print("   no blend      -> the fixed caps, as before         OK")
 
 # ---- 2. it is derived from the curve, with headroom ------------------------
 print("\n2. where the blend's cap comes from:")
-setter = CPP[CPP.index("void MountMotion::setLookAtSubject("):]
+setter = CPP[CPP.index("void MountMotion::_blendFrom("):]
 setter = setter[:setter.index("\n}\n")]
 assert "float peak_dps = 1.5f * travel / (ms / 1000.0f);" in setter, \
     "the peak is not 1.5x the average — that is what a smoothstep peaks at"
@@ -229,10 +229,11 @@ print(f"   a slow switch holds the tracking cap ({FAST * MAX_DPS:.1f} deg/s) "
 
 # ---- 5. it is cleared with the blend ---------------------------------------
 print("\n5. when no blend is running:")
-assert "_la_blend_brake = 0.0f;      // and the fixed caps govern again" in setter, \
-    "a first selection leaves the previous switch's cap in place"
+take = CPP[CPP.index("void MountMotion::_takeHead("):]
+assert "_la_blend_brake = 0.0f;" in take[:take.index("\n}\n")], \
+    "a head taken over leaves the previous switch's cap in place"
 assert "_la_blend_brake = 0.0f;" in clear_la_body(CPP), \
     "dropping the subject leaves the cap behind"
-print("   cleared on a first selection and on deselect       OK")
+print("   cleared when the head is taken over and on deselect OK")
 
 print("\nALL CHECKS PASSED")

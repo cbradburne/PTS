@@ -28,6 +28,13 @@
  *                       decelerate at that move's own rate (both libraries).
  *   emergencyStop()     Stand still at once.
  *   setTargetAbs(t) + moveAsync()   moveAbsAsync(t) at |speed|.
+ *   glideTo(t, v, a)    Our own addition to TeensyStep4, with TeensyStep 3's move
+ *                       to a position as its pattern: from whatever speed the
+ *                       motor has to t, no faster than v, changing speed at a,
+ *                       and stand still exactly there.  Here it is that move.
+ *   glideStop(a)        Ours too: come to rest at a, whatever the motor is doing.
+ *   getSpeed()          Ours too: steps/s now, signed; 0 when it stands still.
+ *   startSpeed()        Ours too: the pull-in speed, see below.
  *   isMoving            A member that TeensyStep4's interrupt wrote; here an
  *                       object that asks TeensyStep 3 each time it is read.
  *   setPosition(p)      setPositionCounter(p).
@@ -38,8 +45,8 @@
  *
  * Left as TeensyStep 3 makes them, on purpose (README.md):
  *   - below the pull-in speed a motor starts, stops and reverses without a ramp:
- *     TeensyStep 3's default, 100 steps/s.  TeensyStep4 started every move at
- *     200 steps/s;
+ *     100 steps/s, which is TeensyStep 3's default.  TeensyStep4 started every
+ *     move at 200 steps/s;
  *   - the STEP pulse and the DIR setup time are TeensyStep 3's defaults, 5 µs
  *     each, made by the timer rather than waited out inside the interrupt.  Ours
  *     were cut from 8 and 5 µs to 1 µs because the waiting starved the interrupt;
@@ -49,8 +56,8 @@
 #include <Arduino.h>
 #include <TeensyStep.h>
 
-// How stopAsync() stops a ROTATING motor (the jog, the goto loop, the look-at
-// drive — everything but a move to a target).
+// How stopAsync() stops a ROTATING motor (the jog and the look-at drive —
+// everything but a move to a target).
 //   0, the default: at once, as our TeensyStep4 does.  Its rotation interrupt
 //     stops dead the moment the target speed is 0, so the deceleration
 //     MountMotion sets just before a stopAsync() is never used.  A joystick
@@ -58,8 +65,8 @@
 //     the stop — but a soft limit or the jog watchdog stops from full speed.
 //     Kept so that the first bench test changes the library and nothing else.
 //   1: decelerate at the acceleration set before it, as MountMotion's comments
-//     intend ("Soft stop — ... decelerate gently").  A soft-limit stop then runs
-//     past the limit by v²/2a: try it with the limits in mind.
+//     intend ("Soft stop — ... decelerate gently").  A stick let go then runs on
+//     by v²/2a.
 // Change the 0 below.  The Teensy toolchain takes no compiler flags from
 // tools/build.sh, so "TS3_SOFT_STOP=1 tools/build.sh flash teensyts3" builds 0
 // without a word.
@@ -133,7 +140,9 @@ namespace TS4
      public:
         Stepper(int stepPin, int dirPin)
             : motor(stepPin, dirPin), isMoving{motor}
-        {}
+        {
+            motor.setPullInSpeed(startSpeed());
+        }
 
         // TeensyStep4's public member, read as a bool: true while the motor moves.
         struct MovingFlag
@@ -216,6 +225,28 @@ namespace TS4
             motor.moveAbsAsync(target);
         }
 
+        void glideTo(int32_t pos, float v, float a)
+        {
+            mode    = Mode::target;
+            lastCmd = 0.0f;
+            motor.setMaxSpeed(v);
+            motor.setAcceleration(a);
+            motor.moveAbsAsync(pos);
+        }
+
+        void glideStop(float a)
+        {
+            if (!motor.isMoving()) return;
+            mode    = Mode::stopping;
+            lastCmd = 0.0f;
+            motor.setAcceleration(a);
+            motor.stopAsync();
+        }
+
+        // Up to this speed the motor starts and stops without a ramp, steps/s.
+        static constexpr float startSpeed() { return 100.0f; }
+
+        float getSpeed() const { return motor.getSpeed(); }
         int32_t getPosition() const { return motor.getPosition(); }
         void setPosition(int32_t p) { motor.setPositionCounter(p); }
         void cleanupTimer() {}

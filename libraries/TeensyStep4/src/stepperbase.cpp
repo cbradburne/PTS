@@ -51,6 +51,8 @@ namespace TS4
             return;
         }
 
+        noInterrupts();
+        if (isMoving && stopped()) v_sqr = signum(_v_tgt) * 200 * 200; // from a standstill, as below
         v_tgt = _v_tgt;
         v_tgt_orig = v_tgt;
         v_tgt_sqr = (int64_t)signum(v_tgt) * v_tgt * v_tgt;
@@ -59,10 +61,12 @@ namespace TS4
 
         // If we are already moving, just update the target and exit.
         if (isMoving && stpTimer != nullptr) {
+            takeOver(by_t::rotISR);
+            mode = mode_t::rotate;
+            interrupts();
             return;
         }
 
-        noInterrupts();
         // Clean up a timer that stepISR() stopped-but-didn't-return (GOTO completion).
         // rotISR() now does its own full inline cleanup so timerPendingReturn
         // is only set by stepISR(); handle it here before allocating.
@@ -78,6 +82,7 @@ namespace TS4
             if (stpTimer != nullptr) {
                 stpTimer->setPulseParams(STEP_PULSE_US, stepPin);
                 stpTimer->attachCallbacks([this] { rotISR(); }, [this] { resetISR(); });
+                by = by_t::rotISR;
                 v_sqr = vDir * 200 * 200;
                 mode = mode_t::rotate;
                 stpTimer->start();
@@ -137,6 +142,7 @@ namespace TS4
             stpTimer = TimerFactory::makeTimer();
             if (stpTimer != nullptr) {
                 stpTimer->attachCallbacks([this] { stepISR(); }, [this] { resetISR(); });
+                by = by_t::stepISR;
                 stpTimer->setPulseParams(STEP_PULSE_US, stepPin);
                 isMoving = true;
                 v_sqr    = 200 * 200;
@@ -152,9 +158,83 @@ namespace TS4
     //     rotateAsync(vMax);
     // }
 
+    // A moving motor's steps are made by another routine from here on, from the
+    // speed it has.  Interrupts off.
+    //
+    // startRotate() used to change the target speed and leave stepISR(), which
+    // does not look at it, making the steps: a motor on its way to a position
+    // could not be jogged until it got there.
+    void StepperBase::takeOver(by_t routine)
+    {
+        if (by == routine) return;
+        if (by == by_t::stepISR) v_sqr = dir * std::abs(v_sqr); // there the speed has no sign
+        by = routine;
+        if (routine == by_t::rotISR)
+        {
+            vDir = (int32_t)signum(v_tgt_sqr - v_sqr);
+            stpTimer->attachCallbacks([this] { rotISR(); }, [this] { resetISR(); });
+        } else
+        {
+            stpTimer->attachCallbacks([this] { glideISR(); }, [this] { resetISR(); });
+        }
+    }
+
+    // To a position, from whatever speed the motor has, and stand still there;
+    // or, with `stop`, just come to rest.
+    void StepperBase::startGlide(int32_t to, float v_max, float a, bool stop)
+    {
+        noInterrupts();
+        const bool moving = isMoving && stpTimer != nullptr;
+        if (moving && stopped()) v_sqr = 0;
+        if (moving || (!stop && to != pos))
+        {
+            glide_tgt     = to;
+            glide_stop    = stop;
+            glide_max_sqr = std::max<int64_t>((int64_t)((double)v_max * v_max), 1);
+            twoA          = (int32_t)(2.0f * constrain(a, 1.0f, 1e8f));
+            mode          = mode_t::glide;
+        }
+        if (moving)
+        {
+            takeOver(by_t::glideISR);
+        } else if (!stop && to != pos)
+        {
+            if (stpTimer != nullptr) { // a finished move's, left for cleanupTimer()
+                stpTimer->stop();
+                TimerFactory::returnTimer(stpTimer);
+            }
+            timerPendingReturn = false;
+
+            stpTimer = TimerFactory::makeTimer();
+            if (stpTimer != nullptr) {
+                stpTimer->setPulseParams(STEP_PULSE_US, stepPin);
+                stpTimer->attachCallbacks([this] { glideISR(); }, [this] { resetISR(); });
+                by       = by_t::glideISR;
+                v_sqr    = 0;
+                isMoving = true;
+                stpTimer->start();
+            }
+        }
+        interrupts();
+    }
+
+    float StepperBase::currentSpeed() const
+    {
+        noInterrupts(); // v_sqr has 64 bits: two reads
+        const int64_t w  = v_sqr;
+        const int32_t d  = by == by_t::stepISR ? dir : signum(w);
+        const bool    on = isMoving && !stopped();
+        interrupts();
+        return on ? d * sqrtf((float)std::abs(w)) : 0.0f;
+    }
+
     void StepperBase::startStopping(int32_t v_end, uint32_t a)
     {
         // if (!isMoving) return;
+        if (mode == mode_t::glide) { // at its own rate, like a move to a target
+            startGlide(0, 1.0f, twoA * 0.5f, true);
+            return;
+        }
         if (mode == mode_t::rotate){
             mode = mode_t::stopping;
             startRotate(v_end, a);

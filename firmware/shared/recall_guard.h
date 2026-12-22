@@ -5,20 +5,21 @@
  *
  * Both trackers drive the head alone: a CMD_JOG with the axis mask 0x03 (pan
  * and tilt). While CV Track has a camera, the PC app's stick sends the other
- * half, 0x0C (slider and zoom). On the Teensy a recall starts every axis
- * turning with no end set, and one function parks each at its target, but only
- * while the mount's state is "moving to a position". A two-axis jog took that
- * state away and left the other two axes turning, and neither the watchdog nor
- * the soft limits look at an axis nobody is jogging: a person picked during a
- * recall ran the slider past the end of its rail.
+ * half, 0x0C (slider and zoom). On a Teensy flashed before 2026-12-21 a recall
+ * starts every axis turning with no end set, and one function parks each at its
+ * target, but only while the mount's state is "moving to a position". A
+ * two-axis jog takes that state away and leaves the other two axes turning, and
+ * neither the watchdog nor the soft limits look at an axis nobody is jogging: a
+ * person picked during a recall ran the slider past the end of its rail.
  *
- * The Teensy code has its own cure (jogPanTilt() and jogSliderZoom() in
- * MountMotion.cpp), but flashing a Teensy means taking its board out. This one
- * works for a mount with the older code too: while a mount may be travelling,
- * the hub sends it such a jog as an ordinary one, the two axes it leaves out
- * at zero and the mask 0x0F. That is a joystick's jog, which the Teensy has
- * dealt with properly since 2026-08-19: moving the head or the slider abandons
- * the recall and stops every axis, and a zero jog lets it finish.
+ * The Teensy code no longer works that way: a move to a position ends by itself
+ * ("Who moves an axis" in MountMotion.cpp). But flashing a Teensy means taking
+ * its board out, and this works for a mount with the older code too: while a
+ * mount may be travelling, the hub sends it such a jog as an ordinary one, the
+ * two axes it leaves out at zero and the mask 0x0F. That is a joystick's jog,
+ * which the Teensy has dealt with properly since 2026-08-19: moving the head or
+ * the slider abandons the recall and every axis comes to rest, and a zero jog
+ * lets it finish.
  *
  * "May be travelling": the mount's last STATUS said so, or a command that sets
  * it off has gone since and no STATUS from RG_SETTLE_MS or more after it has

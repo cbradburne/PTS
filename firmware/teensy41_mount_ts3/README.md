@@ -1,9 +1,9 @@
 # Mount firmware on TeensyStep 3 (test build)
 
 The Teensy 4.1 mount firmware built on **TeensyStep 3.0.0** instead of our
-TeensyStep4 copy, for trying on the bench before anything changes on the rig.
-If it doesn't work out, delete this folder, `libraries/TeensyStep` and the
-`teensyts3` target.
+TeensyStep4 copy.  All five mounts have run it on trial since 2026-12-15;
+`firmware/teensy41_mount` is kept in step with it, to go back to.  If it doesn't
+work out, delete this folder, `libraries/TeensyStep` and the `teensyts3` target.
 
 ## What is in it
 
@@ -15,10 +15,11 @@ If it doesn't work out, delete this folder, `libraries/TeensyStep` and the
 | `ts4_on_ts3.h` | **the port**: TeensyStep4's interface, as MountMotion uses it, on TeensyStep 3. Each call's mapping is described at its top |
 | `protocol.h`, `shared` | the same |
 
-So the motion code on the bench is the rig's; only the library under it
-differs.  `tools/test_teensy_ts3.py` keeps it that way: a change to the
-production files fails it until it is copied here.  It also checks the
-mapping against a stand-in for TeensyStep 3.
+So the motion code is production's; only the library under it differs.
+`tools/test_teensy_ts3.py` keeps it that way: a change to the production files
+fails it until it is copied here.  It also checks the mapping against a stand-in
+for TeensyStep 3.  The suites that run the motion code (`tools/mount_motion_rig.py`)
+build it over both libraries' real source.
 
 ## Build and flash
 
@@ -47,12 +48,13 @@ Kept as production does it, so that a difference is the library's:
 - a rotation's stop, which takes effect at once (see below).
 
 TeensyStep 3's own, the things to watch:
-- **Pull-in speed: TeensyStep 3's default, 100 steps/s.**  Below it a motor
-  starts, stops and reverses without a ramp.  TeensyStep4 started every move at
-  200 steps/s.  Shows in the slowest moves: the start and end of a slow pan or
+- **Pull-in speed: 100 steps/s**, TeensyStep 3's default, which the port sets
+  because the planning of a move has to know it (`startSpeed()`).  Below it a
+  motor starts, stops and reverses without a ramp.  TeensyStep4 starts every move
+  at 200 steps/s.  Shows in the slowest moves: the start and end of a slow pan or
   tilt, CV tracking at low speed, the zoom.
 - **The ramp** is decided again at every step from the current speed and the
-  goal: speed changes during a move, reversals, the GOTO loop's braking.
+  goal: speed changes during a move, reversals, a recall's landing.
 - **STEP pulse and DIR setup time: 5 µs each**, TeensyStep 3's defaults, made
   by the timer rather than waited out inside the interrupt.  (Ours were cut
   from 8 and 5 µs to 1 µs because that waiting starved the interrupt.)
@@ -69,14 +71,17 @@ Our TeensyStep4's rotation interrupt stops a motor the moment its target speed
 is 0.  So `stopAsync()` on a rotating axis never decelerates.  The acceleration
 MountMotion sets just before it (`JOG_STOP_ACCEL_SCALE`, "Soft stop —
 decelerate gently") is never used.  A joystick hides this, because the PC app
-and the displays ease the speed down before they send the stop.  But a soft
-limit or the jog watchdog stops the axis from full speed.
+and the displays ease the speed down before they send the stop.  But the jog
+watchdog stops the axis from full speed.  (So does a soft limit, in either build
+and whatever the setting below: it must not run on.)
 
 `TS3_SOFT_STOP`, at the top of `ts4_on_ts3.h`, chooses:
 - **0, the default:** at once, as production;
 - **1:** decelerate at that acceleration, as MountMotion's comments intend.  A
-  soft-limit stop then runs past the limit by v²/2a, so try it with the limits
-  in mind.
+  stick let go then runs on by v²/2a.
+
+A move to a position is not a rotation and does not depend on this: it always
+eases to its target, and to rest when it is given up.
 
 The Teensy toolchain takes no extra compiler flags from the build script, so
 this is a change to the header, not an environment variable.
@@ -87,9 +92,14 @@ this is a change to the header, not an environment variable.
   the PC app, a display's controller and the web app.
 - **GOTO** between stored positions on slow and fast presets.  Does it land
   where it was stored?
+- **Changing your mind**: a second recall in the middle of the first, ahead of
+  the camera and behind it; a stick taken in the middle of a recall; the speed
+  dial turned down with a stick held.  Each should blend, with nothing stopping
+  dead, running on or creeping.
 - **Runs**: positions, and look-at.
-- **Look-at**: slides with and without a subject, switches mid-move, CV
-  tracking at low speed.
+- **Look-at**: slides with and without a subject, switches mid-move and while
+  the head is still turning to the last one, a slide by hand with a subject
+  chosen, CV tracking at low speed.
 - **Limit finds and homing** (slider, zoom): StallGuard trips as before; the
   `LIMIT FIND` lines in the PC log.
 - **E-STOP.**

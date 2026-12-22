@@ -1112,9 +1112,9 @@ static void dispatch(const ParsedPacket &pkt) {
             // Jogging the slider already kept pan and tilt on the subject:
             // MountMotion::update() tracks whenever the state is STATE_JOGGING
             // and neither pan nor tilt is being driven.  A MOVE_REL went through
-            // moveTo() into STATE_MOVING_TO_POS instead, where _updateGoto()
-            // holds every axis at the target it was handed — and for a
-            // slider-only move that target is where pan and tilt already were.
+            // moveTo() into STATE_MOVING_TO_POS instead, which takes every axis
+            // to the target it is handed — and for a slider-only move that
+            // target is where pan and tilt already were.
             // So the camera slid down the rail with the subject walking out of
             // frame, while the same distance on the joystick tracked perfectly.
             //
@@ -1126,14 +1126,13 @@ static void dispatch(const ParsedPacket &pkt) {
             if (d_pan == 0 && d_tilt == 0 && d_slider != 0 &&
                 _cfg.look_at_mode && mount.getLaSubjectId() != 0xFF &&
                 mount.isRefSet() && mount.hasLimits(AXIS_SLIDER)) {
-                int32_t cur_phys = mount.getPosition(AXIS_SLIDER);
-                int32_t cur_log  = _cfg.slider_invert ? -cur_phys : cur_phys;
+                // From where the slider would come to rest, like moveRel():
+                // measured from where a moving one is caught, a short nudge at
+                // speed went past its end and came back.
+                int32_t cur_log = mount.getRestPosition(AXIS_SLIDER, preset);
                 if (mount.getState() == STATE_LOOK_AT_MOVE) {
                     // Already tracking: move the destination instead of
-                    // starting again. startLookAtMove() opens with an
-                    // emergencyStop(), which on a second tap of the same button
-                    // is a hard stop with no decel ramp — a visible jerk on a
-                    // shot that is live. Retargeting keeps the rail moving and
+                    // starting again. Retargeting keeps the rail moving and
                     // pan/tilt tracking through it, so taps add up.
                     mount.moveSliderTo(cur_log + d_slider, preset);
                     tracked = true;
@@ -1149,9 +1148,6 @@ static void dispatch(const ParsedPacket &pkt) {
                 }
             }
 
-            // moveRel() converts physical positions to logical space before
-            // adding deltas, so moveTo()'s orientation transform is not applied
-            // twice (which would send uninvolved axes to their mirror position).
             if (!tracked)
                 mount.moveRel(d_pan, d_tilt, d_slider, d_zoom, preset);
 
@@ -1413,16 +1409,10 @@ static void dispatch(const ParsedPacket &pkt) {
                 // always pass 0 so the stepper does not attempt to move.
                 int32_t zoom_tgt = _cfg.lanc_zoom ? 0 : _slot_pos[slot][AXIS_ZOOM];
 
-                // Smooth mid-move retarget for non-slider mounts: if already executing
-                // a GOTO_SLOT, use retargetTo() which re-profiles from the current
-                // velocity rather than stopping first — avoids the jerk at the handover.
-                if (mount.getState() == STATE_MOVING_TO_POS) {
-                    mount.retargetTo(_slot_pos[slot][AXIS_PAN],  _slot_pos[slot][AXIS_TILT],
-                                     _slot_pos[slot][AXIS_SLIDER], zoom_tgt, pt_preset, sl_preset);
-                } else {
-                    mount.moveTo(_slot_pos[slot][AXIS_PAN],  _slot_pos[slot][AXIS_TILT],
-                                 _slot_pos[slot][AXIS_SLIDER], zoom_tgt, pt_preset, sl_preset);
-                }
+                // On top of anything that is still running, a recall included: every
+                // axis blends out of the speed it has.
+                mount.moveTo(_slot_pos[slot][AXIS_PAN],  _slot_pos[slot][AXIS_TILT],
+                             _slot_pos[slot][AXIS_SLIDER], zoom_tgt, pt_preset, sl_preset);
             }
             break;
         }
@@ -2119,9 +2109,7 @@ static void dispatch(const ParsedPacket &pkt) {
             bool started;
             if (mount.getState() == STATE_LOOK_AT_MOVE) {
                 // Already on the move: give the rail its new end instead of
-                // starting again.  startLookAtMove() stops the slider dead
-                // before restarting it — a visible jerk on a live shot, as
-                // CMD_MOVE_REL found.  Retargeting turns it round on its ramp.
+                // starting again.  It turns round on its ramp.
                 mount.moveSliderTo(dest_log, preset);
                 started = true;
             } else {

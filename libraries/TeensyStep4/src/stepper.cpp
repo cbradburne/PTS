@@ -16,7 +16,7 @@ namespace TS4
 
     Stepper& Stepper::setAcceleration(uint32_t a)
     {
-        avMax = ((vMax*vMax)/2);
+        avMax = (uint32_t)((int64_t)vMax * vMax / 2); // over 32 bits from 46,341 steps/s on
         acc = std::min(a, avMax);
         return *this;
     }

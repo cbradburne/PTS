@@ -188,22 +188,21 @@
 
     <h2>How a subject switch is timed</h2>
     <p>Switching subject mid-move does not snap the aim across. The mount eases
-    it, on a curve that starts and ends at rest, so the shot leaves the old
-    subject and arrives on the new one without a lurch at either end.</p>
+    it, so the shot leaves the old subject and arrives on the new one without a
+    lurch at either end.</p>
 
-    <p>The duration comes from how far the camera actually has to turn, so a nudge
-    between two people standing together does not take as long as a sweep across
-    the room. Above about 58° it grows faster than that, because the axis has a
-    top speed and a smooth curve of a given peak covers less ground than running
-    flat out — so a big turn takes <em>longer</em> rather than going faster:</p>
+    <p>The <strong>pan/tilt speed dial</strong> sets the pace: the turn gets no
+    faster than the dial's speed, and gathers and loses it no harder than the
+    dial's acceleration. How long it takes comes from that and from how far the
+    camera actually has to turn, so a nudge between two people standing together
+    does not take as long as a sweep across the room. At the default speeds:</p>
 
     <table>
-      <tr><th style="width:20%">Turn</th><th style="width:30%">Takes about</th><th>Peak rate</th></tr>
-      <tr><td>10°</td><td>0.55 s</td><td>27 °/s</td></tr>
-      <tr><td>25°</td><td>1.4 s</td><td>27 °/s</td></tr>
-      <tr><td>40°</td><td>2.2 s</td><td>27 °/s</td></tr>
-      <tr><td>90°</td><td>3.4 s</td><td>40 °/s</td></tr>
-      <tr><td>120°</td><td>4.5 s</td><td>40 °/s</td></tr>
+      <tr><th style="width:20%">Turn</th><th>Dial at 1</th><th>2</th><th>3</th><th>4</th></tr>
+      <tr><td>10°</td><td>15 s</td><td>3.5 s</td><td>2.4 s</td><td>2 s</td></tr>
+      <tr><td>25°</td><td>37 s</td><td>7.5 s</td><td>3.9 s</td><td>3.2 s</td></tr>
+      <tr><td>40°</td><td>60 s</td><td>12 s</td><td>6 s</td><td>4 s</td></tr>
+      <tr><td>90°</td><td>135 s</td><td>27 s</td><td>13.5 s</td><td>9 s</td></tr>
     </table>
 
     <p>Pan and tilt are eased on the same clock, so they arrive together and the
@@ -211,9 +210,10 @@
     times. Switching with the <strong>slider parked</strong> is a different move
     — there is no travel to ease across, so the camera simply re-aims at the
     active pan/tilt speed — but both axes are still timed to land together, the
-    same way a recalled position is. If you switch again while a switch is still running, the new one starts
-    from where the camera is actually pointing — it does not snap back to the
-    subject it was leaving.</p>
+    same way a recalled position is. If you switch again while a switch is still
+    running, the new one starts from where the camera is actually pointing, at the
+    speed it is turning — it neither stops first nor snaps back to the subject it
+    was leaving.</p>
 
     <div class="note"><b>The move ends when the shot arrives, not when the rail
     does</b> Switch subject near the end of a rail move and the slider can reach

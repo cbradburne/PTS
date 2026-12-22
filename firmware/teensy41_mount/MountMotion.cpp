@@ -122,11 +122,15 @@ static constexpr uint32_t LIMIT_FIND_SPEED       = 4000;   // steps/s — slider
 // rail travelled blind.
 static constexpr uint32_t LIMIT_FIND_ACCEL       = 3200;   // steps/s² — ramp = 4000/3200 = 1.25 s
 static constexpr int32_t  LIMIT_BACK_OFF[4]      = { 0, 0, 300, 300 };
-// Minimum ramp time (seconds) enforced for all moveTo() GOTO moves.
-// Caps the acceleration to  speed / GOTO_MIN_RAMP_S  so that even at fast
-// presets the mount eases in and out rather than lurching.
-// 0.8 s gives a smooth, professional-feeling position move at any preset.
-static constexpr float GOTO_MIN_RAMP_S = 1.0f;  //0.8f;
+
+// How often a move to a position is set off again from a standstill before it is
+// given up.  Once is ordinary: an axis that has to come to rest first, because it
+// was going the other way.  More than that, something else stopped it.
+static constexpr uint8_t GLIDE_MAX_STARTS = 3;
+
+// How near its aim (steps) the swing before a look-at move has to be for the
+// slider to set off: 0.02 degrees, which the tracker closes without being seen.
+static constexpr int32_t PRE_AIM_STEPS = 50;
 
 // Per-axis safety margin (steps) held back from the FAR limit.  The near end
 // is position 0 — the home stall itself — so only the far end takes this.
@@ -299,7 +303,7 @@ static constexpr uint8_t SGTHRS_DIVISOR[4] = { 1, 1, 1, 5 };
 //   large and the climb false-trips.
 static constexpr float STALL_TILT_COMP = 0.6f;
 
-// Jog watchdog: stop all axes if no JOG packet arrives within this window.
+// Jog watchdog: stop an axis if no JOG packet for it arrives within this window.
 // PC/web app sends at 20 Hz (50 ms); allow 10 misses before declaring lost.
 static constexpr uint32_t JOG_WATCHDOG_MS = 500;
 
@@ -396,11 +400,11 @@ MountMotion::MountMotion()
     , _lf_cb(nullptr)
     , _lf_min_found(0)
     , _homing_only(false)
-    , _jogging(false)
-    , _jog_last_ms(0)
     // v2 look-at
     , _la_subject_x(0.0f), _la_subject_y(0.0f), _la_subject_z(2000.0f)
-    , _la_max_steps_s{0.0f, 0.0f}
+    // startLookAtMove() sets these.  At 0 until then, a manual slide with a
+    // subject selected did not follow it before the first look-at move.
+    , _la_max_steps_s{AXIS_MAX_STEPS_S, AXIS_MAX_STEPS_S}
     , _la_last_update_ms(0)
     , _la_subject_id(0xFF)
     // v2 calibration
@@ -415,22 +419,8 @@ MountMotion::MountMotion()
         _min_limit[i]         = 0;
         _max_limit[i]         = 0;
         _limits_set[i]        = false;
-        _jog_vel[i]           = 0;
-        _jog_dir[i]           = 0;
-        _jog_preset[i]        = 0;
-        _goto_target[i]       = 0;
-        _goto_dir[i]          = 0;
-        _goto_max_spd_st[i]   = 1;
-        _goto_accel_st[i]     = 1;
-        _goto_decel_dist[i]   = 1.0f;
         _stall_threshold[i]   = DEFAULT_STALL_THRESHOLD[i];
-        _pending_dir[i]       = 0;
-        _pending_preset[i]    = 0;
-        _pending_spd_factor[i]= 0.0f;
     }
-    _has_goto_target  = false;
-    _la_pt_dir[0]     = 0;
-    _la_pt_dir[1]     = 0;
     memcpy(_pt_presets, DEFAULT_PT_PRESETS, sizeof(_pt_presets));
     memcpy(_sl_presets, DEFAULT_SL_PRESETS, sizeof(_sl_presets));
     _zoom_preset = DEFAULT_ZM_PRESET;
@@ -529,356 +519,262 @@ void MountMotion::update() {
         }
     }
 
-    if (_state == STATE_JOGGING) {
-        _updateJog();
-    }
-
-    // Zoom dead-man outside STATE_JOGGING.  The look-at zoom path in jog()
-    // starts an unbounded rotateAsync() while _state stays LOOK_AT_MOVE /
-    // PRE_AIM — states where _updateJog() (and its watchdog) never runs.  The
-    // rotation can also outlive the move itself (look-at completes → IDLE with
-    // zoom still turning).  If the link dies with the stick held, nothing
-    // upstream is guaranteed to stop it — so enforce the same 500 ms rule here
-    // for a zoom axis rotating in any non-jog state.  Every other unbounded
-    // motion is either watchdogged (_updateJog) or self-terminating (GOTO,
-    // look-at slider, pre-aim, homing); LANC zoom has its own watchdog.
-    // Pan and tilt are in here too, and were not.  They became jog-able in this
-    // state when the joystick was routed to jogPanTilt() during a look-at move;
-    // before that only zoom could be held here and only zoom needed covering.
-    // A held stick and a dead link would otherwise leave the head turning with
-    // nothing left to stop it — _updateJog() and its watchdog do not run
-    // outside STATE_JOGGING, which is the whole reason this block exists.
-    if (_state != STATE_JOGGING && (millis() - _jog_last_ms > JOG_WATCHDOG_MS)) {
-        static const int WATCHED[3] = { AXIS_PAN, AXIS_TILT, AXIS_ZOOM };
-        for (unsigned w = 0; w < 3; w++) {
-            const int ax = WATCHED[w];
-            if (_jog_dir[ax] == 0) continue;
-            const SpeedPreset &sp = (ax == AXIS_ZOOM)
-                                    ? _zoom_preset
-                                    : _pt_presets[constrain(_jog_preset[ax], 1, 4)];
-            Serial.printf("JOG watchdog: no packet — stopping axis %d\n", ax);
-            uint32_t stop_accel = (uint32_t)(physToUSteps(ax, sp.acceleration)
-                                             * JOG_STOP_ACCEL_SCALE);
-            noInterrupts();
-            _stepper[ax]->setAcceleration(stop_accel);
-            _stepper[ax]->stopAsync();
-            interrupts();
-            _jog_dir[ax] = 0;
-            _jog_vel[ax] = 0;
-        }
-    }
-
     if (_state == STATE_FINDING_LIMITS) {
-        _updateLimitFind();
+        _updateLimitFind();      // nothing else moves while it runs
+        return;
     }
 
-    if (_state == STATE_LOOK_AT_PRE_AIM) {
-        _updatePreAim();
-    }
+    // In every other state, and so for whatever is moving:
+    _watchSticks();
+    _guardEnds();
+    _watchGlides();
 
-    if (_state == STATE_LOOK_AT_MOVE) {
-        _updateLookAt();
-    }
-    // Manual slide with a subject selected: keep pan and tilt on the subject.
-    // The operator owns the slider, the triangulation owns pan/tilt — the same
-    // split as a commanded look-at move, minus the arrival test, because there
-    // is no commanded destination to arrive at.  Requires pan/tilt to be idle:
-    // jogging either of those is the one thing that means "aim somewhere else",
-    // and it drops the subject before reaching here.
-    else if (_state == STATE_JOGGING && _look_at_mode && _ref_set &&
-             _la_subject_id != 0xFF &&
-             _jog_vel[AXIS_PAN] == 0 && _jog_vel[AXIS_TILT] == 0) {
-        _updateLookAt(false);
-    }
+    if (_state == STATE_LOOK_AT_PRE_AIM) _updatePreAim();
 
-    if (_state == STATE_MOVING_TO_POS) {
-        _updateGoto();
-    }
+    if (_state == STATE_LOOK_AT_MOVE) _updateLookAt();
+    else if (_tracking())             _updateLookAt(false);
+    if (!_tracking()) _stopTracker();
+
+    // Over once everything has come to rest and nobody is holding a stick.  Not
+    // while the head is still to turn to another subject: that eases in, so it
+    // begins by standing still.
+    if (_state == STATE_MOVING_TO_POS && !_gliding())
+        _state = _sticksHeld() ? STATE_JOGGING : STATE_IDLE;
+    if (_state == STATE_JOGGING && !_sticksHeld() && !isMoving() &&
+        !(_tracking() && _laBlendPhase() < 1.0f))
+        _state = STATE_IDLE;
 }
 
 // ---------------------------------------------------------------------------
-// jog()
+// Who moves an axis
 // ---------------------------------------------------------------------------
+//
+// Four things can, one at a time on each axis:
+//
+//   a move to a position   _send(), the library's glideTo().  It ends by
+//                          itself, standing still exactly on its target: every
+//                          step of it is decided in the step interrupt.
+//   a stick                _jogAxis(), a rotation.  It ends when the stick is
+//                          let go, when its packets stop (_watchSticks) or at
+//                          the end of the travel (_guardEnds).
+//   the look-at tracker    _driveTowardTarget(), a rotation steered every
+//                          20 ms.  It ends when there is nothing left to track
+//                          (_stopTracker, from update()).
+//   a limit find           its own moves; nothing else runs while it does.
+//
+// The newest command has the axis, and takes it over at the speed it has.
+//
+// _state says what the mount is doing.  Nothing depends on it to STOP an axis,
+// and that is the point.  A move to a position used to be a rotation too, which
+// only STATE_MOVING_TO_POS steered and stopped, so whatever changed the state
+// left axes turning with nobody to stop them: a zoom nudge on 2026-08-19 (a 10
+// degree pan nudge ran 59 degrees and was still going 4.5 s later), and in
+// December a person picked for tracking during a recall, which ran the slider
+// past both its limits.
+
+// An axis's speed and acceleration at the dials' settings.  The zoom has one.
+const SpeedPreset &MountMotion::_presetOf(int i, uint8_t pt_preset,
+                                          uint8_t sl_preset) const {
+    if (i == AXIS_ZOOM) return _zoom_preset;
+    return (i == AXIS_SLIDER) ? _sl_presets[constrain(sl_preset, 1, 4)]
+                              : _pt_presets[constrain(pt_preset, 1, 4)];
+}
+
+// Whoever had the axis no longer has it.  The motor hears nothing of this: its
+// next command takes it on from the speed it has.
+void MountMotion::_takeAxis(int i) {
+    _glide[i].stage = Glide::NONE;
+    _jog_vel[i]     = 0;
+    _jog_dir[i]     = 0;
+    _la_driving[i]  = false;
+}
+
+// At the end of its travel in direction `dir`, or within `margin` steps of it.
+bool MountMotion::_atEnd(int i, int dir, int32_t margin) const {
+    if (!_limits_set[i] || dir == 0) return false;
+    const int32_t pos = _stepper[i]->getPosition();
+    return dir > 0 ? pos >= _max_limit[i] - margin : pos <= _min_limit[i] + margin;
+}
+
+// ---------------------------------------------------------------------------
+// jog() / jogPanTilt() / jogSliderZoom()  — the sticks
+// ---------------------------------------------------------------------------
+// One set of rules for all three.  They differ only in the axes their sender
+// has sticks for: the joystick has all four; CV tracking has pan and tilt, and
+// the operator then has the other two.  What a sender has no stick for is left
+// to whoever moves it.
 
 void MountMotion::jog(int16_t pan, int16_t tilt, int16_t slider, int16_t zoom,
                       uint8_t pt_preset, uint8_t sz_preset) {
-    if (_state == STATE_FINDING_LIMITS) return;
+    const int16_t stick[4] = { pan, tilt, slider, zoom };
+    _jogAxes(0x0F, stick, pt_preset, sz_preset);
+}
 
-    // During a look-at slider move, pan/tilt/slider are owned by the look-at
-    // controller.  Drive zoom only and return WITHOUT changing _state — if we
-    // set _state = STATE_JOGGING the update() loop stops calling _updateLookAt()
-    // and pan/tilt tracking freezes mid-move.
-    //
-    // A goto needs exactly the same protection, and for a worse reason.
-    // _updateGoto() runs ONLY in STATE_MOVING_TO_POS, and it is the only thing
-    // that ever parks a goto axis: moveTo() starts each axis with an unbounded
-    // rotateAsync() and relies on the P-loop to stop it at the target.  Taking
-    // _state away for a zoom nudge orphans every other axis mid-flight — it
-    // keeps turning, and releasing the zoom does not stop it, because both jog
-    // paths only stop axes with _jog_dir[] set and a goto axis has _goto_dir[].
-    // Seen on the rig on 2026-08-19: a 10 deg pan nudge ran 59 deg and was still
-    // going 4.5 s later, stopped only because the next MOVE_REL re-planned it.
-    bool goto_zoom_only = (_state == STATE_MOVING_TO_POS &&
-                           pan == 0 && tilt == 0 && slider == 0);
-    if (_state == STATE_LOOK_AT_MOVE || _state == STATE_LOOK_AT_PRE_AIM ||
-            goto_zoom_only) {
-        // Hand the zoom axis to the operator for the rest of this move.  The
-        // goto may have been steering zoom too; if it keeps its claim the two
-        // fight — the jog drives zoom away, _updateGoto() sees a large error and
-        // relaunches it back.  Released axes are skipped there and the flag is
-        // cleared by the next moveTo()/retargetTo()/stopAll().
-        if (goto_zoom_only && zoom != 0) _goto_axis_released[AXIS_ZOOM] = true;
-        sz_preset = constrain(sz_preset, 1, 4);
-        int16_t vel = _applyOrientation(AXIS_ZOOM, zoom);
-        _jog_vel[AXIS_ZOOM] = vel;
-        // Feed the dead-man on every packet (matches the main jog() rule):
-        // the zoom watchdog in update() stops this axis if the link dies
-        // while the stick is held — _updateJog() doesn't run in this state.
-        _jog_last_ms = millis();
-        const SpeedPreset &spd  = _zoom_preset;
-        int32_t  max_spd_st = (int32_t)physToUSteps(AXIS_ZOOM, spd.max_speed);
-        uint32_t accel_st   = (uint32_t)physToUSteps(AXIS_ZOOM, spd.acceleration);
-        uint32_t stop_accel = (uint32_t)(accel_st * JOG_STOP_ACCEL_SCALE);
-        if (vel == 0) {
-            _pending_dir[AXIS_ZOOM] = 0;
-            if (_jog_dir[AXIS_ZOOM] != 0) {
-                noInterrupts();
-                _stepper[AXIS_ZOOM]->setAcceleration(stop_accel);
-                _stepper[AXIS_ZOOM]->stopAsync();
-                interrupts();
-                _jog_dir[AXIS_ZOOM] = 0;
-            }
-        } else {
-            float  spd_factor = jogExpo(fabsf((float)vel) / 1000.0f);
-            int8_t new_dir    = (vel > 0) ? 1 : -1;
-            if (_jog_dir[AXIS_ZOOM] != new_dir || _jog_preset[AXIS_ZOOM] != sz_preset) {
-                _pending_dir[AXIS_ZOOM] = 0;
-                noInterrupts();
-                _stepper[AXIS_ZOOM]->setMaxSpeed(new_dir * max_spd_st);
-                _stepper[AXIS_ZOOM]->setAcceleration(accel_st);
-                _stepper[AXIS_ZOOM]->rotateAsync();
-                interrupts();
-                _stepper[AXIS_ZOOM]->overrideSpeed(spd_factor);
-                _jog_dir[AXIS_ZOOM]    = new_dir;
-                _jog_preset[AXIS_ZOOM] = sz_preset;
-            } else {
-                _pending_dir[AXIS_ZOOM] = 0;
-                // If the motor stopped (expo drove speed near zero), restart it.
-                if (!_stepper[AXIS_ZOOM]->isMoving) {
-                    noInterrupts();
-                    _stepper[AXIS_ZOOM]->setMaxSpeed(new_dir * max_spd_st);
-                    _stepper[AXIS_ZOOM]->setAcceleration(accel_st);
-                    _stepper[AXIS_ZOOM]->rotateAsync();
-                    interrupts();
-                }
-                _stepper[AXIS_ZOOM]->overrideSpeed(spd_factor);
-            }
-        }
-        // Pan and tilt during a look-at move are the operator taking the head.
-        //
-        // They used to be dropped on the floor right here. jogPanTilt() has
-        // handled this case correctly for a while — drop the subject, drive the
-        // axes, leave _state alone so the rail carries on — but nothing routed
-        // an ordinary joystick to it: the .ino calls jogPanTilt() only for
-        // axis_mask 0x03, which is CV tracking. A stick sends 0x0F and landed
-        // here, so the borders went red (the .ino clears the subject either
-        // way) and the head did not move.
-        //
-        // Not for goto_zoom_only: pan and tilt are zero by that branch's own
-        // definition, and jogPanTilt() would take _state to STATE_JOGGING and
-        // orphan the goto it is protecting.
-        if (!goto_zoom_only) jogPanTilt(pan, tilt, pt_preset);
-        return;   // _state unchanged — the look-at controller or _updateGoto()
-                  // keeps running and finishes the move it was already making
-    }
+void MountMotion::jogPanTilt(int16_t pan, int16_t tilt, uint8_t pt_preset) {
+    const int16_t stick[4] = { pan, tilt, 0, 0 };
+    _jogAxes(0x03, stick, pt_preset, pt_preset);
+}
+
+void MountMotion::jogSliderZoom(int16_t slider, int16_t zoom, uint8_t sz_preset) {
+    const int16_t stick[4] = { 0, 0, slider, zoom };
+    _jogAxes(0x0C, stick, sz_preset, sz_preset);
+}
+
+// What a stick asks for: nothing, if it comes to less than a step a second.  The
+// senders count from 0 at the edge of the dead zone, so a stick just leaving it
+// sends such values: anything under 2 % at a slider preset of 1 mm/s.  Taken for
+// a push, one stopped dead whatever the axis was doing: a recall at 40 mm/s.
+int16_t MountMotion::_asked(int i, int16_t stick, uint8_t preset) const {
+    const float most = physToUSteps(i, _presetOf(i, preset, preset).max_speed);
+    return most * jogExpo(fabsf((float)stick) / 1000.0f) < 1.0f ? 0 : stick;
+}
+
+void MountMotion::_jogAxes(uint8_t mask, const int16_t sent[4],
+                           uint8_t pt_preset, uint8_t sz_preset) {
+    if (_state == STATE_FINDING_LIMITS) return;
+    if (!_has_slider) mask &= ~(1u << AXIS_SLIDER);
 
     pt_preset = constrain(pt_preset, 1, 4);
     sz_preset = constrain(sz_preset, 1, 4);
-
-    int16_t raw[4] = { pan, tilt, _has_slider ? slider : (int16_t)0, zoom };
+    int16_t stick[4];
     for (int i = 0; i < 4; i++)
-        _jog_vel[i] = _applyOrientation((Axis)i, raw[i]);
+        stick[i] = _asked(i, sent[i], i < AXIS_SLIDER ? pt_preset : sz_preset);
 
-    // Update watchdog on EVERY call (including all-zero) so it does not fire
-    // while the joystick is intentionally centred during a soft deceleration.
-    _jog_last_ms = millis();
+    const bool head = (mask & 0x03) && (stick[AXIS_PAN] != 0 || stick[AXIS_TILT] != 0);
+    const bool rail = (mask & (1u << AXIS_SLIDER)) && stick[AXIS_SLIDER] != 0;
 
-    // Reaching here with a goto running means the operator has grabbed a
-    // pan/tilt/slider control, which abandons the move.  Cancel it EXPLICITLY:
-    // _state is about to leave STATE_MOVING_TO_POS, so _updateGoto() — the only
-    // code that parks a goto axis — stops being called.  Any axis it left
-    // turning that the operator is not now jogging would keep its unbounded
-    // rotateAsync() forever, unreachable by the jog watchdog, which only knows
-    // about _jog_dir[].  Axes that ARE being jogged need no stop here; the loop
-    // below calls rotateAsync() on them, which overrides the goto's rotation.
-    if (_state == STATE_MOVING_TO_POS) {
-        noInterrupts();
-        for (int i = 0; i < 4; i++)
-            if (_goto_dir[i] != 0 && _jog_vel[i] == 0) _stepper[i]->stopAsync();
-        interrupts();
-        for (int i = 0; i < 4; i++) _goto_dir[i] = 0;
-        _has_goto_target = false;
+    if (_state == STATE_LOOK_AT_MOVE || _state == STATE_LOOK_AT_PRE_AIM) {
+        // The slider is the move's and the zoom is free.  Taking pan or tilt
+        // means "aim somewhere else", as everywhere: the subject is dropped,
+        // the head is the operator's, and the rail carries on to its end.  A
+        // centred stick asks for nothing while there is a subject, and is the
+        // operator letting go of the head once there is none.
+        //
+        // The state stays: it is what notices the slider arriving, and a
+        // subject chosen again on the way picks the tracking straight back up.
+        mask &= ~(1u << AXIS_SLIDER);
+        if (head) clearLaSubject();
+        else if (_la_subject_id != 0xFF) mask &= ~0x03;
+    } else if (_state == STATE_MOVING_TO_POS && !head && !rail) {
+        // On its way to a position: the zoom alone can be taken over, and the
+        // rest of the move finishes.  A jog of nothing at all changes nothing:
+        // it is also how a speed preset is announced, and every screen's safety
+        // stop.
+        mask &= 1u << AXIS_ZOOM;
+    } else {
+        // Grabbing pan, tilt or the slider abandons a move.  Whatever the move
+        // still has comes to rest; the axes under the stick are taken over below.
+        if (_state == STATE_MOVING_TO_POS) _dropMove();
+        if (head || rail || stick[AXIS_ZOOM] != 0) _state = STATE_JOGGING;
     }
 
-    _state       = STATE_JOGGING;
-
-    bool any_nonzero = false;
-    for (int i = 0; i < 4; i++) if (_jog_vel[i] != 0) any_nonzero = true;
-
-    for (int i = 0; i < 4; i++) {
-        uint8_t  preset       = (i < 2) ? pt_preset : sz_preset;
-        const SpeedPreset &spd = (i < 2) ? _pt_presets[preset]
-                                          : (i == 2) ? _sl_presets[preset]
-                                          : _zoom_preset;
-        int32_t  max_spd_st  = (int32_t)physToUSteps(i, spd.max_speed);
-        uint32_t accel_st    = (uint32_t)physToUSteps(i, spd.acceleration);
-        uint32_t stop_accel  = (uint32_t)(accel_st * JOG_STOP_ACCEL_SCALE);
-        int16_t  vel         = _jog_vel[i];
-        float    spd_factor  = jogExpo(fabsf((float)vel) / 1000.0f);
-
-        if (vel == 0) {
-            // Soft stop — clear any pending reversal and decelerate gently.
-            _pending_dir[i] = 0;
-            if (_jog_dir[i] != 0) {
-                noInterrupts();
-                _stepper[i]->setAcceleration(stop_accel);
-                _stepper[i]->stopAsync();
-                interrupts();
-                _jog_dir[i] = 0;
-            }
-            continue;
-        }
-
-        int8_t new_dir = (vel > 0) ? 1 : -1;
-
-        if (_jog_dir[i] != new_dir) {
-            if (_jog_dir[i] != 0) {
-                // Direction reversal while actively rotating — pass the new direction
-                // directly to rotateAsync() so TeensyStep4 handles the deceleration
-                // through zero and reacceleration as a single continuous profile,
-                // avoiding the judder of a discrete stop-then-restart.
-                _pending_dir[i] = 0;
-                noInterrupts();
-                _stepper[i]->setMaxSpeed(new_dir * max_spd_st);
-                _stepper[i]->setAcceleration(accel_st);
-                _stepper[i]->rotateAsync();
-                interrupts();
-                _stepper[i]->overrideSpeed(spd_factor);
-                _jog_dir[i]    = new_dir;
-                _jog_preset[i] = preset;
-            } else {
-                // Stopped or decelerating after a centre-stop — start the new
-                // direction immediately; rotateAsync() overrides any deceleration.
-                _pending_dir[i] = 0;
-                noInterrupts();
-                _stepper[i]->setMaxSpeed(new_dir * max_spd_st);
-                _stepper[i]->setAcceleration(accel_st);
-                _stepper[i]->rotateAsync();
-                interrupts();
-                _stepper[i]->overrideSpeed(spd_factor);
-                _jog_dir[i]    = new_dir;
-                _jog_preset[i] = preset;
-            }
-        } else if (_jog_preset[i] != preset) {
-            // Same direction, different preset — update speed parameters.
-            _pending_dir[i] = 0;
-            noInterrupts();
-            _stepper[i]->setMaxSpeed(new_dir * max_spd_st);
-            _stepper[i]->setAcceleration(accel_st);
-            _stepper[i]->rotateAsync();
-            interrupts();
-            _stepper[i]->overrideSpeed(spd_factor);
-            _jog_preset[i] = preset;
-        } else {
-            // Same direction, same preset — just scale speed.
-            // If the motor stopped (expo drove speed near zero), restart it.
-            _pending_dir[i] = 0;
-            if (!_stepper[i]->isMoving) {
-                noInterrupts();
-                _stepper[i]->setMaxSpeed(new_dir * max_spd_st);
-                _stepper[i]->setAcceleration(accel_st);
-                _stepper[i]->rotateAsync();
-                interrupts();
-            }
-            _stepper[i]->overrideSpeed(spd_factor);
-        }
-    }
-
-    _jogging = any_nonzero;
+    for (int i = 0; i < 4; i++)
+        if (mask >> i & 1) _jogAxis(i, stick[i], i < AXIS_SLIDER ? pt_preset : sz_preset);
 }
 
+// One axis under a stick.  stick: -1000..1000 as it arrives, before the axis's
+// orientation; 0 = let go.
+void MountMotion::_jogAxis(int i, int16_t stick, uint8_t preset) {
+    preset = constrain(preset, 1, 4);
+    const int16_t vel     = _applyOrientation((Axis)i, stick);
+    const int8_t  dir     = (vel > 0) - (vel < 0);
+    const SpeedPreset &sp = _presetOf(i, preset, preset);
+    const uint32_t accel  = (uint32_t)physToUSteps(i, sp.acceleration);
+    _jog_ms[i] = millis();
 
-void MountMotion::_updateJog() {
-    // Safety: stop if no JOG packet received recently (connection lost mid-jog).
-    // Exception: if every axis already has _jog_dir==0, stopAsync() was already
-    // called and a controlled deceleration is in progress.  Calling stopAll()
-    // again would re-issue stopAsync() mid-decel and cause the abrupt stop the
-    // user experiences.  Only fire the watchdog when at least one axis is still
-    // actively rotating (jog_dir != 0), meaning the joystick was held on when
-    // contact was lost.
-    if (millis() - _jog_last_ms > JOG_WATCHDOG_MS) {
-        bool any_active_dir = false;
-        for (int i = 0; i < 4; i++) {
-            if (_jog_dir[i] != 0) { any_active_dir = true; break; }
-        }
-        if (any_active_dir) {
-            Serial.println("JOG watchdog: no packet — stopping");
-            stopAll();
-            return;
-        }
-        // All axes are already decelerating to a stop — reset the timestamp so
-        // this block doesn't re-evaluate on every loop tick until they finish.
-        _jog_last_ms = millis();
-    }
-
-    bool any_active = false;
-
-    for (int i = 0; i < 4; i++) {
-        // ── Pending direction: start once the motor has fully stopped ────────
-        if (_pending_dir[i] != 0 && !_stepper[i]->isMoving) {
-            uint8_t  preset  = _pending_preset[i];
-            float    factor  = _pending_spd_factor[i];
-            int8_t   dir     = _pending_dir[i];
-            const SpeedPreset &spd = (i < 2) ? _pt_presets[preset]
-                                              : (i == 2) ? _sl_presets[preset]
-                                              : _zoom_preset;
+    // Let go, or pushing on at the end of the travel.  The motor is not started
+    // there for _guardEnds() to stop it again: at a step or two for every packet
+    // a stick held against the end crept 5 mm past it in a minute.
+    if (dir == 0 || _atEnd(i, dir, LIMIT_BACK_OFF[i])) {
+        if (_jog_dir[i] != 0) {
             noInterrupts();
-            _stepper[i]->setMaxSpeed(dir * (int32_t)physToUSteps(i, spd.max_speed));
-            _stepper[i]->setAcceleration((uint32_t)physToUSteps(i, spd.acceleration));
-            _stepper[i]->rotateAsync();
+            _stepper[i]->setAcceleration((uint32_t)(accel * JOG_STOP_ACCEL_SCALE));
+            _stepper[i]->stopAsync();
             interrupts();
-            _stepper[i]->overrideSpeed(factor);
-            _jog_dir[i]    = dir;
-            _jog_preset[i] = preset;
-            _pending_dir[i] = 0;
+            _jog_dir[i] = 0;
         }
-
-        if (_stepper[i]->isMoving || _pending_dir[i] != 0) any_active = true;
-
-        // ── Soft limit enforcement ───────────────────────────────────────────
-        if (!_limits_set[i] || _jog_vel[i] == 0) continue;
-
-        int32_t pos = _stepper[i]->getPosition();
-        if (_jog_vel[i] < 0 && pos <= _min_limit[i] + LIMIT_BACK_OFF[i]) {
-            _jog_vel[i] = 0;
-            _pending_dir[i] = 0;
-            noInterrupts(); _stepper[i]->stopAsync(); interrupts();
-            _setFlag(FLAG_AT_MIN_LIMIT);
-        } else if (_jog_vel[i] > 0 && pos >= _max_limit[i] - LIMIT_BACK_OFF[i]) {
-            _jog_vel[i] = 0;
-            _pending_dir[i] = 0;
-            noInterrupts(); _stepper[i]->stopAsync(); interrupts();
-            _setFlag(FLAG_AT_MAX_LIMIT);
-        } else {
-            _clearFlag(FLAG_AT_MIN_LIMIT);
-            _clearFlag(FLAG_AT_MAX_LIMIT);
-        }
+        _jog_vel[i] = vel;
+        return;
     }
 
-    // Transition to IDLE once all motors have fully stopped and no new direction
-    // is queued (joystick was returned to centre and deceleration is complete).
-    if (!_jogging && !any_active) {
-        _state = STATE_IDLE;
+    // Faster than its preset ever is: the dial has been turned down, or the stick
+    // has taken the axis from a faster move.  It comes down to the preset within a
+    // second, and has the preset's own rate from there.  With that rate all the
+    // way, the dial turned from 4 to 1 left the slider running on for 39 s and 800
+    // mm, whichever way the stick was pushed, and the pan for 112 degrees.
+    const float speed = fabsf(_stepper[i]->getSpeed());
+    const float most  = fmaxf(physToUSteps(i, sp.max_speed), _stepper[i]->startSpeed());
+    const bool  fast  = speed > 1.05f * most;
+
+    // Started for a new direction or preset, or if the motor stands (the expo
+    // took its speed to nothing, or it was stopped at an end).  A reversal is
+    // one command: the library slows the motor through zero and up again, with
+    // none of the judder of a stop and a start.
+    if (_jog_dir[i] != dir || _jog_preset[i] != preset || _jog_fast[i] != fast ||
+        !_stepper[i]->isMoving) {
+        _takeAxis(i);
+        const float down = fast ? (speed - most) / PLAN_STOP_S : 0.0f;
+        noInterrupts();
+        _stepper[i]->setMaxSpeed(dir * (int32_t)physToUSteps(i, sp.max_speed));
+        _stepper[i]->setAcceleration(max(accel, (uint32_t)down));
+        _stepper[i]->rotateAsync();
+        interrupts();
+        _jog_dir[i]    = dir;
+        _jog_preset[i] = preset;
+        _jog_fast[i]   = fast;
+        _rest_acc[i]   = (float)accel;
+    }
+    _jog_vel[i] = vel;
+    _stepper[i]->overrideSpeed(jogExpo(fabsf((float)vel) / 1000.0f));
+}
+
+bool MountMotion::_sticksHeld() const {
+    for (int i = 0; i < 4; i++)
+        if (_jog_vel[i] != 0) return true;
+    return false;
+}
+
+// A stick that is held is sent again every 50 ms.  When its packets stop, the
+// sender or the link has gone, and the axis must not carry on without them.
+//
+// Each axis has its own clock, because the sticks have their own senders.  With
+// one clock for all four, CV tracking's packets for pan and tilt kept a slider
+// running whose own packets had stopped coming.
+void MountMotion::_watchSticks() {
+    for (int i = 0; i < 4; i++) {
+        if (_jog_vel[i] == 0 && _jog_dir[i] == 0) continue;
+        if (millis() - _jog_ms[i] <= JOG_WATCHDOG_MS) continue;
+        Serial.printf("JOG watchdog: no packet — stopping axis %d\n", i);
+        _jogAxis(i, 0, _jog_preset[i]);
+    }
+}
+
+// Nothing runs on past the end of its travel, whoever moves it and in whatever
+// state.  A stick stops LIMIT_BACK_OFF short.  A move to a position may use the
+// travel to its end and is planned to stop there; for that this is a backstop.
+//
+// Judged by the way the motor is GOING, not the way the stick is pushed: thrown
+// over just short of the end, the motor still runs on while it turns round, and
+// from 40 mm/s that is 20 mm.
+void MountMotion::_guardEnds() {
+    bool pushing = false, at_min = false, at_max = false;
+    for (int i = 0; i < 4; i++) {
+        if (!_limits_set[i]) continue;
+
+        const int push = (_jog_vel[i] > 0) - (_jog_vel[i] < 0);
+        pushing = pushing || push != 0;
+        if (_atEnd(i, push, LIMIT_BACK_OFF[i])) (push > 0 ? at_max : at_min) = true;
+
+        const float speed = _stepper[i]->getSpeed();
+        const int   going = (speed > 0.0f) - (speed < 0.0f);
+        if (_atEnd(i, going, _jog_dir[i] != 0 ? LIMIT_BACK_OFF[i] : -1))
+            _stepper[i]->emergencyStop();
+    }
+    // The flags say what a stick is up against, and keep saying it once it is
+    // let go there.
+    if (pushing) {
+        if (at_min) _setFlag(FLAG_AT_MIN_LIMIT); else _clearFlag(FLAG_AT_MIN_LIMIT);
+        if (at_max) _setFlag(FLAG_AT_MAX_LIMIT); else _clearFlag(FLAG_AT_MAX_LIMIT);
     }
 }
 
@@ -886,21 +782,15 @@ void MountMotion::_updateJog() {
 // clearLaSubject()  — drop the subject, and let go of the axes with it
 // ---------------------------------------------------------------------------
 //
-// This was an inline that cleared four fields, and that was not enough.
+// This was an inline that cleared four fields, and that was not enough: the
+// tracker turns pan and tilt with a rotation it re-commands every 20 ms.  The
+// moment the subject went it stopped doing so, the last speed it had set stayed
+// set, and both axes carried on turning at it.  On the rig that was the head
+// wandering off the moment the joystick dropped the subject, which is the
+// opposite of handing the axes over.
 //
-// _updateLookAt() drives pan and tilt with an unbounded rotateAsync() and
-// steers them by re-issuing setMaxSpeed() every 20 ms. The moment the subject
-// goes, `aiming` is false and it stops calling _driveTowardTarget() — so the
-// last speed it set stays set, and both axes carry on turning at it. Nothing
-// downstream stopped them: the jog paths only stop axes with _jog_dir[] set,
-// and a tracked axis has none.
-//
-// On the rig that was the head wandering off the moment the joystick dropped
-// the subject, which is the opposite of handing the axes over.
-//
-// Only on the transition, and only for axes the operator has not already
-// claimed: a held stick clears the subject on every packet at 20 Hz, and
-// stopping the motors under it each time would be a stutter, not a hand-over.
+// It is still not stopped from here.  An axis the operator is taking goes over
+// to the stick at the speed it has, and update() stops what nobody took.
 
 void MountMotion::clearLaSubject() {
     bool had_subject = (_la_subject_id != 0xFF);
@@ -910,427 +800,304 @@ void MountMotion::clearLaSubject() {
     _la_blend_accel = 0.0f;
     _la_fix            = SubjectAimFix();   // nothing to aim at, nothing to correct
     _la_blend_from_fix = SubjectAimFix();
-    if (!had_subject) return;
+    // The swing to the subject before the slider sets off has nowhere to go now.
+    if (had_subject && _state == STATE_LOOK_AT_PRE_AIM) _dropMove();
+}
 
-    if (_state == STATE_LOOK_AT_MOVE || _state == STATE_LOOK_AT_PRE_AIM) {
-        noInterrupts();
-        for (int i = 0; i < 2; i++)            // PAN, TILT
-            if (_jog_dir[i] == 0) _stepper[i]->stopAsync();
-        interrupts();
+// Pan and tilt are being kept on the subject: during a look-at move, and during
+// a manual slide with a subject selected.  There the operator owns the slider
+// and the triangulation owns pan/tilt — the same split as a commanded look-at
+// move, minus the arrival test, because there is no commanded destination to
+// arrive at.  It requires pan/tilt to be idle: jogging either of those is the
+// one thing that means "aim somewhere else", and it drops the subject.
+//
+// It takes a SLIDE to begin it, and then it lasts until the head has come to
+// rest on the subject.  Being in STATE_JOGGING was enough once, and that is also
+// a zoom on a parked mount.  A subject stays selected through a recall, so
+// touching the zoom then swung the head off the recalled shot, to the subject.
+bool MountMotion::_tracking() const {
+    if (_la_subject_id == 0xFF) return false;
+    if (_state == STATE_LOOK_AT_MOVE) return true;
+    const bool sliding = _jog_vel[AXIS_SLIDER] != 0 || (movingMask() & (1u << AXIS_SLIDER));
+    return _state == STATE_JOGGING && _look_at_mode && _ref_set &&
+           _jog_vel[AXIS_PAN] == 0 && _jog_vel[AXIS_TILT] == 0 &&
+           (sliding || _hasHead());
+}
+
+// The tracker has pan and tilt.
+bool MountMotion::_hasHead() const {
+    return _la_driving[AXIS_PAN] || _la_driving[AXIS_TILT];
+}
+
+// The tracker's rotation has no end of its own, so whatever ends the tracking
+// has to end it: update() calls this on every pass that has nothing to track.
+// Eased, like any other move given up: with the subject dropped in the middle of
+// a turn it used to stop dead.
+void MountMotion::_stopTracker() {
+    for (int i = AXIS_PAN; i <= AXIS_TILT; i++) {
+        if (!_la_driving[i]) continue;
+        _rest_acc[i] = fmaxf(1.0f, physToUSteps(i, _pt_presets[_la_pt_preset].acceleration));
+        _easeToRest(i);
     }
-    _la_pt_dir[0] = 0;
-    _la_pt_dir[1] = 0;
 }
 
 // ---------------------------------------------------------------------------
-// jogPanTilt()  — pan/tilt jog only, slider/zoom left untouched
+// _send()  — axes to positions, from whatever they are doing now
 // ---------------------------------------------------------------------------
+//
+// mask: bit per axis (0 = pan).  target: physical (motor) steps, inside the
+// limits.  together: land all at once; otherwise each at its own full preset.
+//
+// shared/move_plan.h works out how fast each axis goes, from where it is AND
+// how fast it is moving; the library's glideTo() does the rest from the step
+// interrupt.  So a recall that lands on a moving axis blends into it, one that
+// lands on an axis going the other way brakes that axis first and brings it
+// back, and a second recall gets the preset it was sent with.
+//
+// This was a loop in update() that steered a rotation towards the target with
+// overrideSpeed().  It planned as if every axis stood still, and slowed an axis
+// in proportion to what was left to go.  Hence, all seen in simulation on
+// 2026-12-22: a slider caught at 40 mm/s by a recall to 30 mm behind it ran 107
+// mm further before it turned; a pan of 10 degrees at preset 4 took 4.2 s, the
+// last degree of it a crawl, where 1.6 s is all it needs; an axis with a few
+// steps to go beside a long one could crawl for a minute or never arrive; and a
+// move of a degree or two stopped dead from 3 degrees a second.
 
-void MountMotion::jogPanTilt(int16_t pan, int16_t tilt, uint8_t pt_preset) {
-    if (_state == STATE_FINDING_LIMITS)  return;
-
-    // On its way to a position: the joystick's own rule, by the joystick's own
-    // path.  Taking pan/tilt abandons the move and jog() stops what the move
-    // left turning; a stop asks for nothing, so the move carries on.
-    //
-    // This used to fall through and set STATE_JOGGING, which is what jog() was
-    // cured of on 2026-08-19 (see the note there): _updateGoto() stopped being
-    // called with the slider and the zoom under an unbounded rotateAsync(), and
-    // neither the watchdog nor the soft limits look at an axis nobody is
-    // jogging.  One person picked during a recall ran the slider past both.
-    if (_state == STATE_MOVING_TO_POS) {
-        if (pan != 0 || tilt != 0) jog(pan, tilt, 0, 0, pt_preset, 1);
-        return;
+void MountMotion::_send(uint8_t mask, const int32_t target[4], uint8_t pt_preset,
+                        uint8_t sl_preset, bool together) {
+    AxisMove move[4];
+    for (int i = 0; i < 4; i++) {
+        move[i] = AxisMove();                 // nowhere to go: left out of the plan
+        if (!(mask >> i & 1)) continue;
+        const SpeedPreset &sp = _presetOf(i, pt_preset, sl_preset);
+        move[i] = _whereItIs(i, target[i],
+                             constrain(physToUSteps(i, sp.max_speed), 1.0f, AXIS_MAX_STEPS_S),
+                             fmaxf(1.0f, physToUSteps(i, sp.acceleration)));
     }
+    const float    land_s = plan_move(move, 4, together);
+    const uint32_t now    = millis();
 
-    // Taking the joystick during a look-at move hands pan and tilt to the
-    // operator and DROPS the subject — the slider carries on to the end of its
-    // travel regardless.
-    //
-    // This used to return here, so a joystick did nothing at all while a move
-    // was running.  Everywhere else in the system a pan/tilt input already
-    // means "aim somewhere else" and deselects (see CMD_JOG and CMD_MOVE_REL
-    // in the .ino, and the manual-slide branch in update()); the commanded move
-    // was the one place that did not honour it.
-    //
-    // The STATE stays LOOK_AT_MOVE.  That is what keeps the slider travelling
-    // and keeps _updateLookAt() running to notice it arriving — the move is
-    // still in progress, it has simply stopped aiming.  Reselecting a subject
-    // picks tracking straight back up.
-    bool in_la_move = (_state == STATE_LOOK_AT_MOVE ||
-                       _state == STATE_LOOK_AT_PRE_AIM);
-    if (in_la_move) {
-        if (pan != 0 || tilt != 0) {
-            clearLaSubject();          // aiming somewhere else — let the subject go
-        } else if (_la_subject_id != 0xFF) {
-            // Still tracking and the stick is centred: nothing to hand over, and
-            // running the stop code below would fight the tracker for the axes.
-            return;
-        }
-        // Falling through with a centred stick and no subject is deliberate: it
-        // is the operator RELEASING, and the axes have to be told to stop.
-    }
-
-    pt_preset = constrain(pt_preset, 1, 4);
-
-    _jog_vel[AXIS_PAN]  = _applyOrientation(AXIS_PAN,  pan);
-    _jog_vel[AXIS_TILT] = _applyOrientation(AXIS_TILT, tilt);
-    _jog_last_ms        = millis();
-    _jogging            = (_jog_vel[AXIS_PAN] != 0 || _jog_vel[AXIS_TILT] != 0);
-    if (!in_la_move) _state = STATE_JOGGING;
-
-    for (int i = 0; i < 2; i++) {   // 0=PAN, 1=TILT only
-        const SpeedPreset &spd = _pt_presets[pt_preset];
-        int32_t  max_spd_st  = (int32_t)physToUSteps(i, spd.max_speed);
-        uint32_t accel_st    = (uint32_t)physToUSteps(i, spd.acceleration);
-        uint32_t stop_accel  = (uint32_t)(accel_st * JOG_STOP_ACCEL_SCALE);
-        int16_t  vel         = _jog_vel[i];
-        float    spd_factor  = jogExpo(fabsf((float)vel) / 1000.0f);
-
-        if (vel == 0) {
-            _pending_dir[i] = 0;
-            if (_jog_dir[i] != 0) {
-                noInterrupts();
-                _stepper[i]->setAcceleration(stop_accel);
-                _stepper[i]->stopAsync();
-                interrupts();
-                _jog_dir[i] = 0;
-            }
+    for (int i = 0; i < 4; i++) {
+        if (!(mask >> i & 1)) continue;
+        const AxisMove &m = move[i];
+        _takeAxis(i);
+        _rest_acc[i] = m.a_full;
+        Glide &g  = _glide[i];
+        g.target  = target[i];
+        if (m.way == 0.0f && m.speed == 0.0f) {
+            // There already, unless another command has just set the motor off
+            // and it has yet to make its first step: nobody has it any more, and
+            // left to itself it would turn for ever.
+            if (_stepper[i]->isMoving) _easeToRest(i);
             continue;
         }
-
-        int8_t new_dir = (vel > 0) ? 1 : -1;
-        if (_jog_dir[i] != new_dir) {
-            if (_jog_dir[i] != 0) {
-                // Direction reversal — hand directly to rotateAsync() for a smooth
-                // continuous profile through zero, avoiding stop-then-restart judder.
-                _pending_dir[i] = 0;
-                noInterrupts();
-                _stepper[i]->setMaxSpeed(new_dir * max_spd_st);
-                _stepper[i]->setAcceleration(accel_st);
-                _stepper[i]->rotateAsync();
-                interrupts();
-                _stepper[i]->overrideSpeed(spd_factor);
-                _jog_dir[i]    = new_dir;
-                _jog_preset[i] = pt_preset;
-            } else {
-                _pending_dir[i] = 0;
-                noInterrupts();
-                _stepper[i]->setMaxSpeed(new_dir * max_spd_st);
-                _stepper[i]->setAcceleration(accel_st);
-                _stepper[i]->rotateAsync();
-                interrupts();
-                _stepper[i]->overrideSpeed(spd_factor);
-                _jog_dir[i]    = new_dir;
-                _jog_preset[i] = pt_preset;
-            }
-        } else if (_jog_preset[i] != pt_preset) {
-            _pending_dir[i] = 0;
-            noInterrupts();
-            _stepper[i]->setMaxSpeed(new_dir * max_spd_st);
-            _stepper[i]->setAcceleration(accel_st);
-            _stepper[i]->rotateAsync();
-            interrupts();
-            _stepper[i]->overrideSpeed(spd_factor);
-            _jog_preset[i] = pt_preset;
-        } else {
-            // Same direction, same preset — just scale speed.
-            // If the motor stopped (expo drove speed near zero), restart it.
-            _pending_dir[i] = 0;
-            if (!_stepper[i]->isMoving) {
-                noInterrupts();
-                _stepper[i]->setMaxSpeed(new_dir * max_spd_st);
-                _stepper[i]->setAcceleration(accel_st);
-                _stepper[i]->rotateAsync();
-                interrupts();
-            }
-            _stepper[i]->overrideSpeed(spd_factor);
-        }
+        g.v_full  = m.v_full;
+        g.a_full  = m.a_full;
+        g.land_s  = land_s;
+        g.sent_ms = now;
+        g.starts  = 0;
+        _setOff(i, m);
     }
 }
 
-// ---------------------------------------------------------------------------
-// jogSliderZoom()  — slider/zoom jog only, pan/tilt left untouched
-// Used when CV tracking owns pan/tilt and the operator moves the slider joystick.
-// ---------------------------------------------------------------------------
+// What the planner has to know about an axis: how far, how fast, how much room.
+AxisMove MountMotion::_whereItIs(int i, int32_t target, float v_full, float a_full) const {
+    AxisMove m = AxisMove();
+    m.v_full = v_full;
+    m.a_full = a_full;
+    m.speed  = _stepper[i]->getSpeed();
+    m.room   = _roomAhead(i, m.speed);
+    m.start  = _stepper[i]->startSpeed();
+    m.way    = (float)(target - _stepper[i]->getPosition());
+    return m;
+}
 
-void MountMotion::jogSliderZoom(int16_t slider, int16_t zoom, uint8_t sz_preset) {
-    if (_state == STATE_FINDING_LIMITS)  return;
-    if (_state == STATE_LOOK_AT_MOVE ||
-        _state == STATE_LOOK_AT_PRE_AIM) return;   // look-at owns slider
-
-    // On its way to a position: as jogPanTilt() above, and here it was the head
-    // that was left turning, with no limits to stop it.  jog() has both halves:
-    // the slider abandons the move, the zoom alone is handed over and the rest
-    // of the move finishes.
-    if (_state == STATE_MOVING_TO_POS) {
-        jog(0, 0, slider, zoom, 1, sz_preset);
-        return;
+void MountMotion::_setOff(int i, const AxisMove &m) {
+    Glide &g = _glide[i];
+    g.v = m.v;
+    if (m.stop_first) {
+        g.stage = Glide::STOPPING;
+        _stepper[i]->glideStop(m.a);
+    } else {
+        g.stage = (m.a != m.a_land) ? Glide::SLOWING : Glide::GOING;
+        _stepper[i]->glideTo(g.target, m.v, m.a);
     }
+}
 
-    sz_preset = constrain(sz_preset, 1, 4);
+void MountMotion::_sendSlider(int32_t target, uint8_t sl_preset) {
+    const int32_t t[4] = { 0, 0, target, 0 };
+    _send(1u << AXIS_SLIDER, t, sl_preset, sl_preset, false);
+}
 
-    _jog_vel[AXIS_SLIDER] = _has_slider ? _applyOrientation(AXIS_SLIDER, slider) : 0;
-    _jog_vel[AXIS_ZOOM]   = _applyOrientation(AXIS_ZOOM, zoom);
-    _jog_last_ms          = millis();
-    _jogging              = (_jog_vel[AXIS_PAN]    != 0 || _jog_vel[AXIS_TILT]   != 0 ||
-                             _jog_vel[AXIS_SLIDER] != 0 || _jog_vel[AXIS_ZOOM]   != 0);
-    _state                = STATE_JOGGING;
-
-    for (int i = 2; i < 4; i++) {   // 2=SLIDER, 3=ZOOM only
-        const SpeedPreset &spd  = (i == 2) ? _sl_presets[sz_preset] : _zoom_preset;
-        int32_t  max_spd_st     = (int32_t)physToUSteps(i, spd.max_speed);
-        uint32_t accel_st       = (uint32_t)physToUSteps(i, spd.acceleration);
-        uint32_t stop_accel     = (uint32_t)(accel_st * JOG_STOP_ACCEL_SCALE);
-        int16_t  vel            = _jog_vel[i];
-        float    spd_factor     = jogExpo(fabsf((float)vel) / 1000.0f);
-
-        if (vel == 0) {
-            _pending_dir[i] = 0;
-            if (_jog_dir[i] != 0) {
-                noInterrupts();
-                _stepper[i]->setAcceleration(stop_accel);
-                _stepper[i]->stopAsync();
-                interrupts();
-                _jog_dir[i] = 0;
-            }
+// The two things the step interrupt cannot do for a move by itself: set an axis
+// off again once it has come to rest, and give it the gentler rate it lands at
+// once it is down to its own speed.  Late is harmless: until then the axis
+// stands, or runs on at a rate that stops it in time.
+//
+// Either way the axis is planned once more, from where it really is, to land
+// when the rest of the move does.  A few steps are enough to matter: with a plan
+// that covers the last few at one step a second, being those few steps behind it
+// left a recall creeping for 40 seconds.
+//
+// An axis that stands still anywhere but on its target is sent on a few times
+// and then left, so that a move always ends.
+void MountMotion::_watchGlides() {
+    for (int i = 0; i < 4; i++) {
+        Glide &g = _glide[i];
+        if (g.stage == Glide::NONE) continue;
+        const bool    moving = _stepper[i]->isMoving;     // before the position, which
+        const int32_t left   = g.target - _stepper[i]->getPosition();   // is then final
+        if (moving) {
+            if (g.stage != Glide::SLOWING ||
+                fabsf(_stepper[i]->getSpeed()) > g.v * 1.001f) continue;
+        } else if (left == 0) {
+            g.stage = Glide::NONE;
             continue;
-        }
-
-        int8_t new_dir = (vel > 0) ? 1 : -1;
-        if (_jog_dir[i] != new_dir) {
-            if (_jog_dir[i] != 0) {
-                _pending_dir[i] = 0;
-                noInterrupts();
-                _stepper[i]->setMaxSpeed(new_dir * max_spd_st);
-                _stepper[i]->setAcceleration(accel_st);
-                _stepper[i]->rotateAsync();
-                interrupts();
-                _stepper[i]->overrideSpeed(spd_factor);
-                _jog_dir[i]    = new_dir;
-                _jog_preset[i] = sz_preset;
-            } else {
-                _pending_dir[i] = 0;
-                noInterrupts();
-                _stepper[i]->setMaxSpeed(new_dir * max_spd_st);
-                _stepper[i]->setAcceleration(accel_st);
-                _stepper[i]->rotateAsync();
-                interrupts();
-                _stepper[i]->overrideSpeed(spd_factor);
-                _jog_dir[i]    = new_dir;
-                _jog_preset[i] = sz_preset;
-            }
-        } else if (_jog_preset[i] != sz_preset) {
-            _pending_dir[i] = 0;
-            noInterrupts();
-            _stepper[i]->setMaxSpeed(new_dir * max_spd_st);
-            _stepper[i]->setAcceleration(accel_st);
-            _stepper[i]->rotateAsync();
-            interrupts();
-            _stepper[i]->overrideSpeed(spd_factor);
-            _jog_preset[i] = sz_preset;
+        } else if (g.starts >= GLIDE_MAX_STARTS) {
+            g.stage = Glide::NONE;
+            Serial.printf("[Move] axis %d stopped %ld steps short of its target\n",
+                          i, (long)left);
+            continue;
         } else {
-            _pending_dir[i] = 0;
-            if (!_stepper[i]->isMoving) {
-                noInterrupts();
-                _stepper[i]->setMaxSpeed(new_dir * max_spd_st);
-                _stepper[i]->setAcceleration(accel_st);
-                _stepper[i]->rotateAsync();
-                interrupts();
-            }
-            _stepper[i]->overrideSpeed(spd_factor);
+            g.starts++;
         }
+        AxisMove m = _whereItIs(i, g.target, g.v_full, g.a_full);
+        plan_axis_in(&m, g.land_s - (millis() - g.sent_ms) / 1000.0f);
+        _setOff(i, m);
+        if (g.stage == Glide::SLOWING) g.stage = Glide::GOING;   // once is enough
     }
 }
 
-// moveSliderTo()  — slider-only async move, does not cancel pan/tilt jog
+bool MountMotion::_gliding() const {
+    for (int i = 0; i < 4; i++)
+        if (_glide[i].stage != Glide::NONE) return true;
+    return false;
+}
+
+// Steps left to the end of the travel, the way the axis is going.
+float MountMotion::_roomAhead(int i, float speed) const {
+    if (!_limits_set[i] || speed == 0.0f) return INFINITY;
+    const int32_t pos = _stepper[i]->getPosition();
+    return (float)(speed > 0.0f ? _max_limit[i] - pos : pos - _min_limit[i]);
+}
+
+// Where the axis would come to rest were it to ease off now, at the presets a
+// command brings.  Where it stands, if it stands.
+int32_t MountMotion::_restPos(int i, uint8_t pt_preset, uint8_t sl_preset) const {
+    const float speed  = _stepper[i]->getSpeed();
+    const float a_full = fmaxf(1.0f,
+        physToUSteps(i, _presetOf(i, pt_preset, sl_preset).acceleration));
+    const float run    = plan_run_on(speed, a_full, _roomAhead(i, speed));
+    return _stepper[i]->getPosition() + (int32_t)lroundf(copysignf(run, speed));
+}
+
+// Whatever is moving the axis, it comes to rest: at its preset's rate, or
+// sooner if its end, or the target it was on its way to, is nearer than that.
+// Returns where.
+int32_t MountMotion::_easeToRest(int i) {
+    const float   speed = _stepper[i]->getSpeed();
+    const int32_t pos   = _stepper[i]->getPosition();
+    float room = _roomAhead(i, speed);
+    if (_glide[i].stage == Glide::GOING || _glide[i].stage == Glide::SLOWING)
+        room = fminf(room, fabsf((float)(_glide[i].target - pos)));
+    _takeAxis(i);
+    _stepper[i]->glideStop(plan_stop_rate(speed, _rest_acc[i], room));
+    return pos + (int32_t)lroundf(copysignf(plan_run_on(speed, _rest_acc[i], room), speed));
+}
+
+// A move to a position is given up: every axis it still has comes to rest.
+void MountMotion::_dropMove() {
+    for (int i = 0; i < 4; i++)
+        if (_glide[i].stage != Glide::NONE) _easeToRest(i);
+}
+
+// ---------------------------------------------------------------------------
+// moveSliderTo()  — slider-only move, does not cancel a pan/tilt jog
 // ---------------------------------------------------------------------------
 
 void MountMotion::moveSliderTo(int32_t target, uint8_t sl_preset) {
     if (_state == STATE_FINDING_LIMITS) return;
     if (!_has_slider) return;
 
-    sl_preset = constrain(sl_preset, 1, 4);
-    const SpeedPreset &sp = _sl_presets[sl_preset];
-
     int32_t t = _applyOrientationPos(AXIS_SLIDER, target);
     _clampToLimits(t, AXIS_SLIDER);
-
-    noInterrupts();
-    _stepper[AXIS_SLIDER]->setMaxSpeed(    (uint32_t)physToUSteps(AXIS_SLIDER, sp.max_speed));
-    _stepper[AXIS_SLIDER]->setAcceleration((uint32_t)physToUSteps(AXIS_SLIDER, sp.acceleration));
-    _stepper[AXIS_SLIDER]->setTargetAbs(t);
-    _stepper[AXIS_SLIDER]->moveAsync();
-    interrupts();
-
-    _goto_target[AXIS_SLIDER] = t;
-    // Do NOT change _state — the caller (jogPanTilt) keeps STATE_JOGGING so
-    // _updateJog() continues driving pan/tilt and refreshing the watchdog.
+    if (_state == STATE_LOOK_AT_PRE_AIM) {
+        // The slider waits for the head, and this is where it goes then.  It used
+        // to set off at once, which put the head's target out from under it, and
+        // was sent back to the first command's end when the head arrived.
+        _la_stored_s_end     = t;
+        _la_stored_sl_preset = constrain(sl_preset, 1, 4);
+        return;
+    }
+    _sendSlider(t, sl_preset);
+    // _state is not touched: whoever has pan and tilt, CV tracking's jog or the
+    // look-at tracker, keeps them.
 }
 
 // ---------------------------------------------------------------------------
-// Steps of position error considered "arrived" — sub-arcminute for pan/tilt.
-// Defined here (before moveTo) so the sync calculation in moveTo can use it.
-static constexpr int32_t GOTO_ARRIVE_STEPS = 10;
-
-// moveTo()
+// moveTo()  — every axis to a position
 // ---------------------------------------------------------------------------
+// From rest, or on top of anything else that is running: see _send().
 
 void MountMotion::moveTo(int32_t pan, int32_t tilt, int32_t slider, int32_t zoom,
                           uint8_t pt_preset, uint8_t sl_preset, bool sync) {
     if (_state == STATE_FINDING_LIMITS) return;
 
-    // If jogging was in progress, hard-stop before starting a position move.
-    if (_jogging) {
-        noInterrupts();
-        for (int i = 0; i < 4; i++) { _stepper[i]->emergencyStop(); _jog_dir[i] = 0; }
-        interrupts();
-        _jogging = false;
-    }
-
     // sl_preset defaults to pt_preset when not explicitly provided (sl_preset == 0).
     if (sl_preset == 0) sl_preset = pt_preset;
 
-    // If no slider hardware, keep slider at current position (no movement)
-    int32_t targets[4] = { pan, tilt,
-                            _has_slider ? slider : _stepper[AXIS_SLIDER]->getPosition(),
-                            zoom };
+    // Logical (user-facing) → physical (motor) space: a sign flip on an inverted
+    // axis.  Not for the zoom, whose positions are kept as its motor counts them.
+    // Without slider hardware the slider stays where it is.
+    int32_t target[4] = {
+        _applyOrientationPos(AXIS_PAN,  pan),
+        _applyOrientationPos(AXIS_TILT, tilt),
+        _has_slider ? _applyOrientationPos(AXIS_SLIDER, slider)
+                    : _stepper[AXIS_SLIDER]->getPosition(),
+        zoom
+    };
+    for (int i = 0; i < 4; i++) _clampToLimits(target[i], (Axis)i);
 
-    // Apply orientation: convert logical (user-facing) → physical (motor) space.
-    // PAN, TILT, SLIDER: self-inverse sign flip when the axis is inverted.
-    // ZOOM:  no orientation inversion (zoom has no direction concept).
-    targets[AXIS_PAN]    = _applyOrientationPos(AXIS_PAN,    targets[AXIS_PAN]);
-    targets[AXIS_TILT]   = _applyOrientationPos(AXIS_TILT,   targets[AXIS_TILT]);
-    targets[AXIS_SLIDER] = _has_slider
-                           ? _applyOrientationPos(AXIS_SLIDER, targets[AXIS_SLIDER])
-                           : targets[AXIS_SLIDER];
-
-    // Clamp slider and zoom to limits
-    _clampToLimits(targets[AXIS_SLIDER], AXIS_SLIDER);
-    _clampToLimits(targets[AXIS_ZOOM],   AXIS_ZOOM);
-
-    pt_preset = constrain(pt_preset, 1, 4);
-    sl_preset = constrain(sl_preset, 1, 4);
-
-    // ── Speed computation (with optional sync) ───────────────────────────────
-    // When sync=true (slot recalls): scale all axes so they arrive together.
-    //   The dominant (slowest) axis sets t_move; every other axis is scaled
-    //   by k = t_arrive[i]/t_move (≤ 1), both max_speed and accel, to keep
-    //   the decel-ramp shape proportional.  Ensures simultaneous arrival.
-    //
-    // When sync=false (look-at subject switch): each axis runs at its full
-    //   preset speed independently — prevents a tiny pan correction from
-    //   slowing a large tilt move to a crawl.
-    //
-    // retargetTo() does NOT re-sync (axes may desync on mid-move retargets).
-    float dist_st[4];
-    float t_move = 0.f;
-
-    // First pass: collect distances and compute t_move (used only when sync=true)
-    for (int i = 0; i < 4; i++) {
-        dist_st[i] = fabsf((float)(targets[i] - _stepper[i]->getPosition()));
-        if (sync && dist_st[i] > (float)GOTO_ARRIVE_STEPS) {
-            const SpeedPreset &sp = (i < 2) ? _pt_presets[pt_preset]
-                                            : (i == 2) ? _sl_presets[sl_preset]
-                                            : _zoom_preset;
-            float spd = max(1.0f, physToUSteps(i, sp.max_speed));
-            float t   = dist_st[i] / spd;
-            if (t > t_move) t_move = t;
-        }
-    }
-
-    // Second pass: set per-axis speeds and start motors
-    for (int i = 0; i < 4; i++) {
-        const SpeedPreset &sp = (i < 2) ? _pt_presets[pt_preset]
-                                        : (i == 2) ? _sl_presets[sl_preset]
-                                        : _zoom_preset;
-        float preset_spd = max(1.0f, physToUSteps(i, sp.max_speed));
-        float preset_acc = max(1.0f, physToUSteps(i, sp.acceleration));
-
-        float actual_spd, actual_acc;
-        if (sync && t_move > 0.f && dist_st[i] > (float)GOTO_ARRIVE_STEPS) {
-            // k = t_arrive[i] / t_move (= 1 for dominant axis, < 1 for faster axes)
-            float k  = (dist_st[i] / preset_spd) / t_move;
-            actual_spd = max(1.0f, preset_spd * k);
-            actual_acc = max(1.0f, preset_acc * k);
-        } else {
-            // No sync (or negligible travel): run at full preset speed.
-            actual_spd = preset_spd;
-            actual_acc = preset_acc;
-        }
-
-        _goto_target[i]     = targets[i];
-        // The motor's ceiling is the PRESET; the synchronisation ratio is kept
-        // apart and applied through overrideSpeed().  See _goto_spd_scale.
-        _goto_max_spd_st[i]  = (uint32_t)preset_spd;
-        _goto_spd_scale[i]   = (preset_spd > 0.f) ? (actual_spd / preset_spd) : 1.f;
-        _goto_accel_st[i]   = (uint32_t)actual_acc;
-
-        // Cap the P-controller decel window to the actual move distance.
-        // Without this cap, raising speed without proportionally raising accel
-        // makes decel_dist = spd²/(2·acc) grow as v², so short moves (like
-        // look-at subject switches of 5-15°) start at factor = dist/decel_dist
-        // which can be < 10% of full speed — the motor crawls the whole way.
-        // With the cap, factor starts at 1.0 and the hardware accel ramp limits
-        // the actual speed naturally for short distances.
-        {
-            float decel_dist_full = (actual_acc > 0.f)
-                                    ? (actual_spd * actual_spd) / (2.f * actual_acc)
-                                    : actual_spd;
-            float move_dist = dist_st[i];
-            _goto_decel_dist[i] = (move_dist > (float)GOTO_ARRIVE_STEPS && move_dist < decel_dist_full)
-                                  ? fmaxf(move_dist, (float)(GOTO_ARRIVE_STEPS * 2))
-                                  : decel_dist_full;
-        }
-
-        // Start rotateAsync() with positive max speed — overrideSpeed() sign
-        // controls direction, so we never need to call rotateAsync() again.
-        // This is the same pattern as teensy_follower: one rotateAsync() at the
-        // start, then signed overrideSpeed() drives everything from there.
-        noInterrupts();
-        _stepper[i]->setMaxSpeed((int32_t)preset_spd);
-        _stepper[i]->setAcceleration((int32_t)actual_acc);
-        _stepper[i]->rotateAsync();
-        interrupts();
-        _goto_dir[i] = 1;  // rotateAsync registered positive; overrideSpeed sign is relative
-    }
-    // A new move re-claims the axes — except one the operator is still jogging.
-    // Re-claiming that would restart the fight this flag exists to prevent, and
-    // the stick is a live input: it outranks a move the operator just queued.
-    for (int i = 0; i < 4; i++)
-        if (_jog_dir[i] == 0) _goto_axis_released[i] = false;
-    _has_goto_target = true;
-
-    _jogging = false;
-    _state   = STATE_MOVING_TO_POS;
+    _send(0x0F, target, pt_preset, sl_preset, sync);
+    _state = STATE_MOVING_TO_POS;
 }
 
 // ---------------------------------------------------------------------------
-// moveRel() — relative move in logical step space
+// moveRel() — relative move, deltas in logical (user-facing) steps
 // ---------------------------------------------------------------------------
 //
-// The raw positions from getPosition() are in physical (motor) space.
-// moveTo() applies _applyOrientationPos() to convert logical → physical.
-// If we passed physical positions directly to moveTo() with delta=0 (no
-// movement intended) and an axis is inverted, moveTo() would negate the
-// current position and send the axis to the mirror of where it is — causing
-// e.g. the slider to sprint to home when only a pan nudge was requested.
+// Worked out in the motors' own positions, so it is only the DELTA that turns
+// with an axis's orientation.  Handing moveTo() a position read from a motor
+// sent an inverted axis to the mirror of where it stood: the slider sprinting
+// home, and the zoom to its other end, when only a pan nudge was asked for.
 //
-// The fix: invert the physical position back to logical space first, then
-// add the delta (which is always in logical space), then hand to moveTo().
-// Since _applyOrientationPos is self-inverse (pure sign flip), applying it
-// once here undoes the physical→logical direction.
+// Relative to where each axis would come to rest, not to where it is caught:
+// for one that stands still that is the same thing, and one that is moving eases
+// off instead of being pulled back to where it was when the button was pressed.
+//
+// An axis it has no delta for is not brought inside its limits either.  Homing
+// leaves the slider and the zoom a little outside theirs, and a pan nudge then
+// moved the slider 10 mm.
 
 void MountMotion::moveRel(int32_t d_pan, int32_t d_tilt, int32_t d_slider, int32_t d_zoom,
                            uint8_t pt_preset, uint8_t sl_preset) {
-    // Convert physical → logical (invert orientation on inverted axes)
-    int32_t pan_log    = _pan_invert    ? -_stepper[AXIS_PAN]->getPosition()    : _stepper[AXIS_PAN]->getPosition();
-    int32_t tilt_log   = _tilt_invert    ? -_stepper[AXIS_TILT]->getPosition()   : _stepper[AXIS_TILT]->getPosition();
-    int32_t slider_log = _slider_invert ? -_stepper[AXIS_SLIDER]->getPosition() : _stepper[AXIS_SLIDER]->getPosition();
-    int32_t zoom_log   = _zoom_invert   ? -_stepper[AXIS_ZOOM]->getPosition()   : _stepper[AXIS_ZOOM]->getPosition();
+    if (_state == STATE_FINDING_LIMITS) return;
+    if (sl_preset == 0) sl_preset = pt_preset;
 
-    moveTo(pan_log + d_pan, tilt_log + d_tilt, slider_log + d_slider, zoom_log + d_zoom,
-           pt_preset, sl_preset);
+    const int32_t by[4] = { d_pan, d_tilt, _has_slider ? d_slider : 0, d_zoom };
+    int32_t target[4];
+    for (int i = 0; i < 4; i++) {
+        target[i] = _restPos(i, pt_preset, sl_preset);
+        if (by[i] == 0) continue;
+        target[i] += _applyOrientationPos((Axis)i, by[i]);
+        _clampToLimits(target[i], (Axis)i);
+    }
+    _send(0x0F, target, pt_preset, sl_preset, /*together=*/true);
+    _state = STATE_MOVING_TO_POS;
+}
+
+int32_t MountMotion::getRestPosition(Axis axis, uint8_t preset) const {
+    return _applyOrientationPos(axis, _restPos((int)axis, preset, preset));
 }
 
 // ---------------------------------------------------------------------------
@@ -1338,41 +1105,24 @@ void MountMotion::moveRel(int32_t d_pan, int32_t d_tilt, int32_t d_slider, int32
 // ---------------------------------------------------------------------------
 
 void MountMotion::stopAll() {
-    // stopAsync() → startStopping() → startRotate() writes v_tgt_sqr (64-bit)
-    // without interrupt protection — same race as rotateAsync().  Wrap all
-    // four calls under one noInterrupts() window so no ISR fires mid-write.
-    noInterrupts();
-    for (int i = 0; i < 4; i++) {
+    _dropMove();                     // a move to a position eases to rest ...
+    for (int i = 0; i < 4; i++) {    // ... a rotation stops, as when its stick is let go
+        _takeAxis(i);
+        noInterrupts();
         _stepper[i]->stopAsync();
-        _jog_dir[i]    = 0;
-        _jog_preset[i] = 0;
-        _goto_dir[i]   = 0;
+        interrupts();
     }
-    interrupts();
-    _jogging         = false;
-    _has_goto_target = false;
-    for (int i = 0; i < 4; i++) _goto_axis_released[i] = false;
-    _la_pt_dir[0]    = 0;
-    _la_pt_dir[1]    = 0;
     if (_state != STATE_FINDING_LIMITS)
         _state = STATE_IDLE;
 }
 
 void MountMotion::emergencyStop() {
-    // emergencyStop() stops the timer and nulls stpTimer — protect the same way.
     noInterrupts();
     for (int i = 0; i < 4; i++) {
         _stepper[i]->emergencyStop();
-        _jog_dir[i]    = 0;
-        _jog_preset[i] = 0;
-        _goto_dir[i]   = 0;
+        _takeAxis(i);
     }
     interrupts();
-    _jogging         = false;
-    _has_goto_target = false;
-    for (int i = 0; i < 4; i++) _goto_axis_released[i] = false;
-    _la_pt_dir[0]    = 0;
-    _la_pt_dir[1]    = 0;
     // A find cancelled part-way (the app's Stop sends this) used to detach the
     // interrupt and nothing else, leaving the axis on its reduced find current
     // until the next find FINISHED — 75 % on the slider, whose tilted rail is
@@ -1535,91 +1285,6 @@ void MountMotion::findHome(Axis axis, LimitsFoundCb cb) {
     _beginLimitSeek(axis, cb, true);
 }
 
-
-// ---------------------------------------------------------------------------
-// _updateGoto() — velocity P-loop for position moves
-//
-// Called every loop() while STATE_MOVING_TO_POS.  Each axis runs rotateAsync()
-// continuously; overrideSpeed() adjusts the fraction of max speed each tick.
-// When err < decel_dist the speed scales proportionally so the axis decelerates
-// naturally to a stop at the target — identical physics to a trapezoidal profile
-// but implemented in software so the target can be changed at any time with no
-// motor stop.
-// ---------------------------------------------------------------------------
-
-void MountMotion::_updateGoto() {
-    bool any_active = false;
-
-    for (int i = 0; i < 4; i++) {
-        // An axis the operator took over by jogging is not ours any more, and
-        // must not count as active — otherwise the move never completes.  The
-        // restart branch below would otherwise relaunch it on the very next
-        // tick: a jogged axis has _goto_dir == 0 and a growing target error,
-        // which is precisely the condition it fires on.
-        if (_goto_axis_released[i]) continue;
-
-        // If this axis already stopped and arrived, check whether retargetTo()
-        // moved the target again — if so, restart rotateAsync for this axis.
-        if (_goto_dir[i] == 0) {
-            int32_t err = _goto_target[i] - _stepper[i]->getPosition();
-            if (abs(err) > GOTO_ARRIVE_STEPS) {
-                noInterrupts();
-                _stepper[i]->setMaxSpeed((int32_t)_goto_max_spd_st[i]);
-                _stepper[i]->setAcceleration(_goto_accel_st[i]);
-                _stepper[i]->rotateAsync();
-                interrupts();
-                _goto_dir[i] = 1;
-                // Recompute decel window for the new distance (retarget changed target)
-                // The ACTUAL travel speed, not the motor ceiling: since
-                // _goto_max_spd_st became the preset and the synchronisation
-                // ratio moved into _goto_spd_scale, using the ceiling here
-                // would size the window for a speed this axis never reaches —
-                // by 1/scale², which for a zoom at 0.14 is fifty times too
-                // wide, and the axis would creep in from far outside it.
-                float spd = (float)_goto_max_spd_st[i] * _goto_spd_scale[i];
-                float acc = (float)_goto_accel_st[i];
-                float decel_full = (acc > 0.f) ? (spd * spd) / (2.f * acc) : spd;
-                float new_dist   = fabsf((float)err);
-                _goto_decel_dist[i] = (new_dist < decel_full)
-                                      ? fmaxf(new_dist, (float)(GOTO_ARRIVE_STEPS * 2))
-                                      : decel_full;
-            } else {
-                continue;
-            }
-        }
-
-        int32_t err = _goto_target[i] - _stepper[i]->getPosition();
-
-        // ── Arrived ──────────────────────────────────────────────────────────
-        if (abs(err) <= GOTO_ARRIVE_STEPS) {
-            _stepper[i]->overrideSpeed(0.0f);
-            noInterrupts();
-            _stepper[i]->stopAsync();
-            interrupts();
-            _goto_dir[i] = 0;
-            continue;
-        }
-
-        any_active = true;
-
-        // Signed P-controller factor using the pre-computed (distance-capped)
-        // decel window.  overrideSpeed() accepts negative values for reverse.
-        // Scaled by this axis's share of the synchronised move.  The motor's
-        // max is its preset, so the P-loop's -1..1 is multiplied by the ratio
-        // that makes every axis arrive together.  Doing it here rather than in
-        // setMaxSpeed is what lets a retarget change speed without touching a
-        // turning motor.
-        float factor = (float)err / _goto_decel_dist[i];
-        factor = constrain(factor, -1.0f, 1.0f) * _goto_spd_scale[i];
-
-        _stepper[i]->overrideSpeed(factor);
-    }
-
-    if (!any_active) {
-        _has_goto_target = false;
-        _state = STATE_IDLE;
-    }
-}
 
 // ---------------------------------------------------------------------------
 // _applyStallThreshold() — SGTHRS for one leg, allowing for the rail's slope
@@ -2058,9 +1723,7 @@ void MountMotion::setStallThreshold(Axis axis, uint8_t threshold) {
 // ---------------------------------------------------------------------------
 
 bool MountMotion::isMoving() const {
-    for (int i = 0; i < 4; i++)
-        if (_stepper[i]->isMoving) return true;
-    return false;
+    return movingMask() != 0;
 }
 
 void MountMotion::printDriverDiagnostics() {
@@ -2198,6 +1861,8 @@ MountStatusSnapshot MountMotion::getStatus() const {
         s.pos[i] = _stepper[i]->getPosition();
     s.state = _state;
     s.flags = _flags;
+    if (_state == STATE_LOOK_AT_MOVE || _state == STATE_LOOK_AT_PRE_AIM)
+        s.flags |= FLAG_LOOK_AT_ACTIVE;
     return s;
 }
 
@@ -2208,34 +1873,18 @@ float MountMotion::positionPhys(uint8_t axis) const {
     return (float)_stepper[axis]->getPosition() / steps_per_unit;
 }
 
+// Still on its way, that is: an axis that turns round in a move stands still
+// for a moment, and its move is not over.
 uint8_t MountMotion::movingMask() const {
     uint8_t m = 0;
     for (int i = 0; i < 4; i++)
-        if (_stepper[i]->isMoving) m |= (uint8_t)(1u << i);
+        if (_stepper[i]->isMoving || _glide[i].stage != Glide::NONE) m |= (uint8_t)(1u << i);
     return m;
 }
 
 // ---------------------------------------------------------------------------
 // Private helpers
 // ---------------------------------------------------------------------------
-
-void MountMotion::_applyPreset(uint8_t pt_preset, uint8_t sl_preset) {
-    pt_preset = constrain(pt_preset, 1, 4);
-    sl_preset = constrain(sl_preset, 1, 4);
-
-    // Set each axis to its own preset ceiling.
-    // _group.startMove() synchronises by finding the axis whose travel takes
-    // longest relative to its maxSpeed, uses that duration for all axes, and
-    // slows the remaining axes down proportionally — so no axis ever exceeds
-    // the maxSpeed set here.
-    for (int i = 0; i < 4; i++) {
-        const SpeedPreset &sp = (i < 2) ? _pt_presets[pt_preset]
-                                        : (i == 2) ? _sl_presets[sl_preset]
-                                        : _zoom_preset;
-        _stepper[i]->setMaxSpeed(    (uint32_t)physToUSteps(i, sp.max_speed));
-        _stepper[i]->setAcceleration((uint32_t)physToUSteps(i, sp.acceleration));
-    }
-}
 
 int16_t MountMotion::_applyOrientation(Axis axis, int16_t velocity) const {
     if (axis == AXIS_PAN    && _pan_invert)    return -velocity;
@@ -2303,7 +1952,8 @@ float MountMotion::_laBlendPhase() const {
     if (_la_blend_ms == 0) return 1.0f;
     uint32_t elapsed = millis() - _la_blend_start_ms;
     if (elapsed >= _la_blend_ms) return 1.0f;
-    float t = (float)elapsed / (float)_la_blend_ms;
+    if (elapsed <= _la_blend_wait_ms) return 0.0f;     // the head comes to rest first
+    float t = (float)(elapsed - _la_blend_wait_ms) / (float)(_la_blend_ms - _la_blend_wait_ms);
     return t * t * (3.0f - 2.0f * t);            // smoothstep
 }
 
@@ -2329,6 +1979,20 @@ void MountMotion::_laRetireOldBlend(uint32_t now) {
     }
 }
 
+// A switch takes the head over at the speed it has, which runs out evenly.  This
+// is how far each degree per second of it carries the head off the curve above, e
+// of the way along: the curve is left with the rest of the way.
+//
+// That curve starts from a standstill.  Laid under a head that was turning — to
+// the subject chosen before, or under CV tracking or the stick — it stopped it
+// dead: from 12 degrees/s in a tenth of a second (2026-12-22).
+float MountMotion::_laRunOn(float e) const {
+    if (_la_run_on_ms == 0) return 0.0f;
+    float all = 0.001f * (float)_la_run_on_ms;                          // seconds
+    float t   = fminf(0.001f * (float)(millis() - _la_blend_start_ms), all);
+    return t * (1.0f - 0.5f * t / all) - 0.5f * all * e;
+}
+
 void MountMotion::_aimFrom(float sx, float sy, float sz, float wx, float wy,
                            float *pan_deg, float *tilt_deg) const {
     float dx = sx - wx;
@@ -2349,6 +2013,14 @@ void MountMotion::_headAimAngles(float *pan_deg, float *tilt_deg) const {
     if (_tilt_invert) tilt_log = -tilt_log;
     *pan_deg  = (float)pan_log  * _pan_deg_per_step  + _pan_ref_deg;
     *tilt_deg = (float)tilt_log * _tilt_deg_per_step + _tilt_ref_deg;
+}
+
+// How fast it is turning, whoever is turning it, deg/s.
+void MountMotion::_headSpeed(float *pan_dps, float *tilt_dps) const {
+    *pan_dps  = _stepper[AXIS_PAN ]->getSpeed() * _pan_deg_per_step;
+    *tilt_dps = _stepper[AXIS_TILT]->getSpeed() * _tilt_deg_per_step;
+    if (_pan_invert)  *pan_dps  = -*pan_dps;
+    if (_tilt_invert) *tilt_dps = -*tilt_dps;
 }
 
 // One copy of "a point looked at from here, at these angles, this far away".
@@ -2420,6 +2092,10 @@ void MountMotion::_laAimNow(float cx, float wx, float wy,
 
     *pan_deg  = pan_a  + dpan * e;
     *tilt_deg = tilt_a + (tilt_b - tilt_a) * e;
+
+    const float on = _laRunOn(e);
+    *pan_deg  += _la_run_on[0] * on;
+    *tilt_deg += _la_run_on[1] * on;
 }
 
 // The aim expressed as a POINT, for the one caller that needs one: starting a
@@ -2459,53 +2135,39 @@ void MountMotion::_laSubjectNow(float *sx, float *sy, float *sz,
 
 void MountMotion::setLookAtSubject(float sx, float sy, float sz, uint8_t subject_id,
                                    const SubjectAimFix &fix) {
-    // Switching subject while already tracking one: ease the target across
-    // instead of stepping it.  Start from where we are aiming NOW, which may
-    // itself be part-way through an earlier blend, so a switch during a switch
-    // stays continuous rather than snapping back to the previous subject.
     bool tracking_now = (_look_at_mode &&
                          (_state == STATE_LOOK_AT_MOVE ||
                           _state == STATE_LOOK_AT_PRE_AIM ||
                           _state == STATE_JOGGING));
-    bool switching = (tracking_now && _la_subject_id != 0xFF &&
-                      subject_id != _la_subject_id);
 
-    // Re-acquiring after the operator has had the joystick.  There is no
-    // previous subject to blend FROM — they dropped it by taking pan/tilt — but
-    // the camera is pointing somewhere definite, and easing from there is
-    // exactly the same problem as a switch.  Without this the target jumps to
-    // the subject and the controller chases a step, which is the lurch the
-    // blend exists to remove.
-    bool reacquiring = (tracking_now && _la_subject_id == 0xFF && _ref_set);
+    // Chosen already, so the head is on it or on its way, and stays so.  A second
+    // press used to give up the turn under way and throw the head across at 13.5
+    // degrees/s, whatever the dial said.
+    if (tracking_now && subject_id == _la_subject_id &&
+        sx == _la_subject_x && sy == _la_subject_y && sz == _la_subject_z &&
+        memcmp(&fix, &_la_fix, sizeof(fix)) == 0) return;
 
+    // Switching subject while already tracking one: ease the target across
+    // instead of stepping it.  Start from where we are aiming NOW, which may
+    // itself be part-way through an earlier blend, so a switch during a switch
+    // stays continuous rather than snapping back to the previous subject.
+    const bool switching = (tracking_now && _hasHead() && _la_subject_id != 0xFF);
     float from_x = 0.f, from_y = 0.f, from_z = 0.f;
     SubjectAimFix from_fix;              // none, unless leaving a subject that has one
-    if (switching) {
-        _laSubjectNow(&from_x, &from_y, &from_z, &from_fix);
-    } else if (reacquiring) {
-        int32_t sl_phys = _stepper[AXIS_SLIDER]->getPosition();
-        float   cx      = (float)sl_phys * _slider_mm_per_step;
-        if (_slider_invert) cx = -cx;
-        float wx, wy;
-        _railWorldPos(cx, &wx, &wy);
-        float hpan, htilt;
-        _headAimAngles(&hpan, &htilt);
-        // At the NEW subject's range: the blend interpolates angles, so the
-        // range only has to be sane, and matching the destination keeps the
-        // start and end of the turn the same distance away.
-        float bx = sx - wx, bz = sz;
-        _pointFromAim(wx, wy, hpan, htilt, sqrtf(bx * bx + bz * bz),
-                      &from_x, &from_y, &from_z);
-        switching = true;            // from here on it IS a switch
-    }
+    if (switching) _laSubjectNow(&from_x, &from_y, &from_z, &from_fix);
 
     // Whatever the operator was doing with pan/tilt, the tracker owns them
     // again from this moment.  Leaving the jog bookkeeping set would have
     // _driveTowardTarget() and the jog both believing they hold the axes.
+    //
+    // An axis still turning under the stick goes over to it as it is, so that
+    // it is steered, or stopped if nothing comes of the tracking after all.
     if (tracking_now && _la_subject_id == 0xFF) {
-        _jog_vel[AXIS_PAN] = _jog_vel[AXIS_TILT] = 0;
-        _jog_dir[AXIS_PAN] = _jog_dir[AXIS_TILT] = 0;
-        _pending_dir[AXIS_PAN] = _pending_dir[AXIS_TILT] = 0;
+        for (int i = AXIS_PAN; i <= AXIS_TILT; i++) {
+            const bool turning = _jog_dir[i] != 0;
+            _takeAxis(i);
+            _la_driving[i] = turning;
+        }
     }
 
     // Atomic write — update atomically enough for Teensy (no ISR touches these)
@@ -2515,23 +2177,83 @@ void MountMotion::setLookAtSubject(float sx, float sy, float sz, uint8_t subject
     _la_subject_id = subject_id;
     _la_fix        = fix;
 
-    if (!switching) {
-        _la_blend_ms    = 0;         // first selection — aim straight at it
+    if (switching) {
+        _blendFrom(from_x, from_y, from_z, from_fix);
+    } else if (_tracking() && _ref_set) {
+        _takeHead();                 // from the joystick, or wherever it was left
+    } else {
+        // Nothing is tracking: whoever asked sends the head there.
+        _la_blend_ms    = 0;
         _la_blend_brake = 0.0f;      // and the fixed caps govern again
         _la_blend_accel = 0.0f;
-        // No blend to cover, so the grace keeps its original fixed length.
-        if (_state == STATE_LOOK_AT_MOVE || _state == STATE_LOOK_AT_PRE_AIM) {
-            _la_slew_grace.open(millis(), LOOK_AT_SLEW_DURATION_MS);
-        }
-        return;
+        // In the swing before a look-at move it is sent on to this one.  The
+        // swing used to be finished first, all the way to the subject given up;
+        // then the slider set off, and the head was thrown across.
+        if (_state == STATE_LOOK_AT_PRE_AIM) _swingToSubject();
     }
+}
 
+// ---------------------------------------------------------------------------
+// _takeHead()  — the tracker takes pan and tilt over, from whoever had them
+// ---------------------------------------------------------------------------
+// The operator has had the joystick; or a slide by hand begins with the subject
+// chosen and the head elsewhere, on the shot a recall left it at or in the middle
+// of a turn the slide has cut short.  There is no previous subject to blend FROM,
+// but the camera is pointing somewhere definite, and easing from there is
+// exactly the same problem as a switch.  Without this the target jumps to
+// the subject and the controller chases a step, which is the lurch the
+// blend exists to remove.
+void MountMotion::_takeHead() {
+    for (int i = AXIS_PAN; i <= AXIS_TILT; i++) {
+        _takeAxis(i);
+        _la_driving[i] = true;
+    }
+    _la_blend_ms    = 0;             // whatever is left of an earlier one
+    _la_blend_brake = 0.0f;
+    _la_blend_accel = 0.0f;
+
+    const float cx = getSliderMm();
+    float hpan, htilt, pan_dps, tilt_dps, pan_b, tilt_b;
+    _headAimAngles(&hpan, &htilt);
+    _headSpeed(&pan_dps, &tilt_dps);
+    _subjectAim(cx, &pan_b, &tilt_b);
+
+    // On the subject, and staying there: as at the end of the swing before a
+    // look-at move, or when a slide sets off from a shot that is on it.
+    const float dial_a = (float)_pt_presets[_la_pt_preset].acceleration;
+    const float off  = fmaxf(fabsf(pan_b - hpan), fabsf(tilt_b - htilt));
+    const float runs = plan_run_on(fmaxf(fabsf(pan_dps), fabsf(tilt_dps)), dial_a, INFINITY);
+    if (off <= LOOK_AT_AIM_ARRIVE_DEG && runs <= LOOK_AT_AIM_ARRIVE_DEG) return;
+
+    // As far ahead of a turning head as the tracker keeps the aim of one at
+    // that speed, or its first tick would brake it: _driveTowardTarget()'s
+    // two profiles, turned round.
+    const float kp_s = _la_max_steps_s[0] > 0.0f
+                     ? LOOK_AT_KP_STEPS / _la_max_steps_s[0] : 0.0f;
+    hpan  += pan_dps  * fmaxf(kp_s, fabsf(pan_dps)  / (2.0f * LOOK_AT_TRACK_ACCEL_MIN));
+    htilt += tilt_dps * fmaxf(kp_s, fabsf(tilt_dps) / (2.0f * LOOK_AT_TRACK_ACCEL_MIN));
+
+    // At the subject's range: the blend interpolates angles, so the range only
+    // has to be sane, and matching the destination keeps the start and end of
+    // the turn the same distance away.
+    float wx, wy, x, y, z;
+    _railWorldPos(cx, &wx, &wy);
+    const float bx = _la_subject_x - wx, bz = _la_subject_z;
+    _pointFromAim(wx, wy, hpan, htilt, sqrtf(bx * bx + bz * bz), &x, &y, &z);
+    _blendFrom(x, y, z, SubjectAimFix());
+}
+
+// ---------------------------------------------------------------------------
+// _blendFrom()  — ease the aim from that point across to the subject
+// ---------------------------------------------------------------------------
+// The tracker has the head, and that point is where it is aimed.
+
+void MountMotion::_blendFrom(float from_x, float from_y, float from_z,
+                             const SubjectAimFix &from_fix) {
     // Duration from how far the camera actually has to turn, measured at the
     // current rail position: a nudge between two people standing together
     // should not take as long as a sweep across the room.
-    int32_t sl_phys = _stepper[AXIS_SLIDER]->getPosition();
-    float   cx      = (float)sl_phys * _slider_mm_per_step;
-    if (_slider_invert) cx = -cx;
+    const float cx = getSliderMm();
     float wx, wy;
     _railWorldPos(cx, &wx, &wy);
 
@@ -2542,15 +2264,48 @@ void MountMotion::setLookAtSubject(float sx, float sy, float sz, uint8_t subject
     _aimFrom(from_x, from_y, from_z, wx, wy, &pan_a, &tilt_a);
     aimFixAt(from_fix, cx, &fp, &ft);
     pan_a += fp;  tilt_a += ft;
-    _aimFrom(sx,     sy,     sz,     wx, wy, &pan_b, &tilt_b);
-    aimFixAt(fix, cx, &fp, &ft);
-    pan_b += fp;  tilt_b += ft;
-    float travel = fmaxf(fabsf(pan_b - pan_a), fabsf(tilt_b - tilt_a));
+    _subjectAim(cx, &pan_b, &tilt_b);
+
+    // The speed the head has over what it takes to stay on the point it leaves
+    // from: on a moving rail that is a speed too, and it is in the aim already.
+    float pan_dps, tilt_dps;
+    _headSpeed(&pan_dps, &tilt_dps);
+    float cx_soon = cx + 0.1f * _stepper[AXIS_SLIDER]->getSpeed() *
+                         (_slider_invert ? -_slider_mm_per_step : _slider_mm_per_step);
+    float pan_soon, tilt_soon;
+    _railWorldPos(cx_soon, &wx, &wy);
+    _aimFrom(from_x, from_y, from_z, wx, wy, &pan_soon, &tilt_soon);
+    aimFixAt(from_fix, cx_soon, &fp, &ft);
+    _la_run_on[0] = pan_dps  - (pan_soon  + fp - pan_a)  / 0.1f;
+    _la_run_on[1] = tilt_dps - (tilt_soon + ft - tilt_a) / 0.1f;
+
+    // It runs out as in any other move: at the dial's acceleration, within a
+    // second at a gentle one, and up to twice as hard for a subject just ahead,
+    // so as not to go past it, or no further than it must (shared/move_plan.h).
+    float left[2] = { pan_b - pan_a, tilt_b - tilt_a };
+    const int   most   = fabsf(_la_run_on[1]) > fabsf(_la_run_on[0]) ? 1 : 0;
+    const float run_on = fabsf(_la_run_on[most]);
+    const float ahead  = _la_run_on[most] > 0.0f ? left[most] : -left[most];
+    float       run_on_a = fmaxf((float)_pt_presets[_la_pt_preset].acceleration,
+                                 run_on / PLAN_STOP_S);
+    if (ahead > 0.0f)
+        run_on_a = constrain(run_on * run_on / (2.0f * ahead), run_on_a, PLAN_HARDER * run_on_a);
+    const float run_on_ms = run_on > 0.0f ? 1000.0f * run_on / run_on_a : 0.0f;
+    _la_run_on_ms = (uint32_t)run_on_ms;
+
+    // The turn covers what is left from there: on the way if that lies ahead,
+    // and once the head has come to rest if it lies behind.
+    for (int i = 0; i < 2; i++) left[i] -= _la_run_on[i] * 0.0005f * (float)_la_run_on_ms;
+    const float travel = fmaxf(fabsf(left[0]), fabsf(left[1]));
+    const bool  behind = left[0] * _la_run_on[0] + left[1] * _la_run_on[1] < 0.0f;
+    _la_blend_wait_ms  = behind ? _la_run_on_ms : 0;
 
     // As long as the pan/tilt dial's speed and acceleration need — see
     // _switchMs().  The floor keeps a nudge from being a twitch.
     float ms = _switchMs(travel);
     if (ms < (float)LOOK_AT_BLEND_MIN_MS) ms = (float)LOOK_AT_BLEND_MIN_MS;
+    // Speeding up for as long as the head slows down, they never add up.
+    if (!behind && ms < 2.0f * run_on_ms) ms = 2.0f * run_on_ms;
 
     // The ceiling sets a FLOOR on how long the turn takes.
     //
@@ -2578,7 +2333,7 @@ void MountMotion::setLookAtSubject(float sx, float sy, float sz, uint8_t subject
     _la_blend_from[2] = from_z;
     _la_blend_from_fix = from_fix;
     _la_blend_start_ms = millis();
-    _la_blend_ms       = (uint32_t)ms;
+    _la_blend_ms       = _la_blend_wait_ms + (uint32_t)ms;
 
     // Let the camera actually follow the curve.  A smoothstep peaks at 1.5x its
     // average rate; the fixed slew cap is a flat fraction of the look-at max and
@@ -2588,6 +2343,7 @@ void MountMotion::setLookAtSubject(float sx, float sy, float sz, uint8_t subject
     // remove.
     float max_dps  = _la_max_steps_s[0] * _pan_deg_per_step;   // = max_pt_deg_s
     float peak_dps = 1.5f * travel / (ms / 1000.0f);
+    peak_dps = fmaxf(peak_dps, run_on);
     _la_blend_brake = (max_dps > 0.f)
                       ? constrain((peak_dps * LOOK_AT_BLEND_HEADROOM) / max_dps,
                                   0.0f, 1.0f)
@@ -2599,6 +2355,8 @@ void MountMotion::setLookAtSubject(float sx, float sy, float sz, uint8_t subject
     // short, which is why this cannot be a fixed number.
     _la_blend_accel = LOOK_AT_ACCEL_HEADROOM * 6.0f * travel
                     / ((ms / 1000.0f) * (ms / 1000.0f));
+    // And what the speed it came with asks for, running out.
+    _la_blend_accel = fmaxf(_la_blend_accel, LOOK_AT_ACCEL_HEADROOM * run_on_a);
     // But never below what tracking needs.  At a slow dial the curve asks for
     // almost nothing — 0.4 deg/s^2 for 15 degrees at 1 deg/s — and this limit
     // outlives the blend, so left alone it would hold the camera to it for the
@@ -2625,7 +2383,7 @@ void MountMotion::setLookAtSubject(float sx, float sy, float sz, uint8_t subject
 // A smoothstep across D degrees in T seconds peaks at 1.5·D/T deg/s, and its
 // acceleration peaks at 6·D/T² deg/s².  So T is the longer of what keeps the
 // first within the dial's speed and the second within its acceleration — the
-// two numbers a parked switch (aimAtSubject → moveTo) has always run at.  At
+// two numbers a parked switch (aimAtSubject) has always run at.  At
 // the default presets a 15 degree switch takes 2.4 s at 4, 3.0 s at 3, 4.5 s
 // at 2 and 22 s at 1, where the fixed law took 0.8 s at every one of them.
 //
@@ -2663,14 +2421,25 @@ bool MountMotion::startLookAtMove(int32_t slider_start_steps, int32_t slider_end
     bool aiming = (_la_subject_id != 0xFF);
     if (aiming && !_ref_set)       return false;
     if (!_limits_set[AXIS_SLIDER]) return false;
-    // A slide never cuts a homing short.  (A look-at move always has, through
-    // emergencyStop(), and still does — unchanged.)
-    if (!aiming && _state == STATE_FINDING_LIMITS) return false;
+    // A slide never cuts a homing short.  (A look-at move always has, and still
+    // does — unchanged.)
+    if (_state == STATE_FINDING_LIMITS) {
+        if (!aiming) return false;
+        emergencyStop();
+    }
 
-    // Stop anything currently running.  A slide leaves jogged axes alone: they
-    // may be CV tracking's, and stopping them would jolt a live shot.
-    if (aiming) emergencyStop();
-    else        _stopForSlide();
+    // Nothing else is stopped dead for it.  It used to open with an emergency
+    // stop of every axis, a jolt on a live shot whenever anything was moving.
+    // Pan and tilt already on the subject stay on it and only the rail is sent
+    // somewhere new; otherwise a move that was running eases to rest.  A stick
+    // keeps its axis: the zoom, and in a slide pan and tilt too, which may be
+    // CV tracking's.
+    const bool on_subject = _tracking();
+    int32_t sl_rest = _stepper[AXIS_SLIDER]->getPosition();
+    if (!on_subject) {
+        if (aiming) sl_rest = _easeToRest(AXIS_SLIDER);   // it waits for the swing, below
+        _dropMove();
+    }
 
     sl_preset = constrain(sl_preset, 1, 4);
 
@@ -2685,119 +2454,104 @@ bool MountMotion::startLookAtMove(int32_t slider_start_steps, int32_t slider_end
     // if calibration refinement nudges the values apart.
     _la_max_steps_s[0] = max_pt_deg_s / _pan_deg_per_step;   // pan
     _la_max_steps_s[1] = max_pt_deg_s / _tilt_deg_per_step;  // tilt
-    _la_pt_dir[0] = 0;
-    _la_pt_dir[1] = 0;
     _la_sl_arrived_ms = 0;
 
     // ── PRE-AIM PHASE ────────────────────────────────────────────────────────
-    // Compute the correct pan/tilt angles for the current slider position and
-    // start driving there BEFORE the slider moves.  This eliminates the visible
-    // jerk at look-at start caused by any position error left over from
-    // calibration (e.g. camera at SET_B tilt != look-at formula tilt).
+    // Pan and tilt swing to the subject BEFORE the slider moves.  This
+    // eliminates the visible jerk at look-at start caused by any position error
+    // left over from calibration (e.g. camera at SET_B tilt != look-at formula
+    // tilt).
     // Not for a slide: there is no subject to aim at, and pan/tilt are not ours.
-    if (aiming) {
-        int32_t sl_phys_now = _stepper[AXIS_SLIDER]->getPosition();
-        float cx_now = (float)sl_phys_now * _slider_mm_per_step;
-        if (_slider_invert) cx_now = -cx_now;
-
-        // The subject's aim from here, sighting miss included: started from
-        // where Set A or Set B was pressed, this IS that shot, so the camera
-        // is already on it and the swing below does not happen at all.
-        float pan_deg_now, tilt_deg_now;
-        _subjectAim(cx_now, &pan_deg_now, &tilt_deg_now);
-
-        int32_t pan_tgt  = (int32_t)((pan_deg_now  - _pan_ref_deg)  / _pan_deg_per_step);
-        int32_t tilt_tgt = (int32_t)((tilt_deg_now - _tilt_ref_deg) / _tilt_deg_per_step);
-        if (_pan_invert)  pan_tgt  = -pan_tgt;
-        if (_tilt_invert) tilt_tgt = -tilt_tgt;
-
-        _la_pre_aim_pan_tgt  = pan_tgt;
-        _la_pre_aim_tilt_tgt = tilt_tgt;
-
-        int32_t pan_err  = pan_tgt  - _stepper[AXIS_PAN ]->getPosition();
-        int32_t tilt_err = tilt_tgt - _stepper[AXIS_TILT]->getPosition();
-
-        Serial.printf("[LookAt] PRE-AIM: pan_tgt=%ld (err=%ld)  tilt_tgt=%ld (err=%ld)\n",
-                      (long)pan_tgt, (long)pan_err, (long)tilt_tgt, (long)tilt_err);
-
-        if (labs(pan_err) <= 50 && labs(tilt_err) <= 50) {
-            // Already close enough — skip pre-aim and start slider immediately
-            Serial.printf("[LookAt] PRE-AIM skipped (already on target)\n");
-        } else {
-            // Swing pan/tilt to the start at the pan/tilt DIAL's speed and
-            // acceleration.  This was a "crisp, fast snap" at the axis's full
-            // look-at speed, 47 deg/s with three times that in acceleration —
-            // on a live camera, the same complaint as a subject switch, and
-            // the same answer (2026-11-18): the dial the operator set.
-            //
-            // Synced like a parked aim (moveTo): the axis with further to go
-            // at the dial's speed runs at it, the other is scaled down in speed
-            // AND acceleration by the same ratio, so both profiles are one
-            // shape in time and land together instead of drawing an L.
-            const SpeedPreset &dial = _pt_presets[_la_pt_preset];
-            float v_deg = fmaxf(1.0f, (float)dial.max_speed);
-            float a_deg = fmaxf(1.0f, (float)dial.acceleration);
-            float pan_v  = fminf(v_deg / _pan_deg_per_step,  _la_max_steps_s[0]);
-            float tilt_v = fminf(v_deg / _tilt_deg_per_step, _la_max_steps_s[1]);
-            float pan_a  = a_deg / _pan_deg_per_step;
-            float tilt_a = a_deg / _tilt_deg_per_step;
-            float t_pan  = (float)labs(pan_err)  / pan_v;
-            float t_tilt = (float)labs(tilt_err) / tilt_v;
-            float t_move = fmaxf(t_pan, t_tilt);
-            float k_pan  = (t_move > 0.0f) ? t_pan  / t_move : 1.0f;
-            float k_tilt = (t_move > 0.0f) ? t_tilt / t_move : 1.0f;
-            Serial.printf("[LookAt] PRE-AIM at dial %u: %.0f deg/s, %.0f deg/s^2\n",
-                          (unsigned)_la_pt_preset, v_deg, a_deg);
-            noInterrupts();
-            _stepper[AXIS_PAN ]->setMaxSpeed((int32_t)fmaxf(1.0f, pan_v * k_pan));
-            _stepper[AXIS_PAN ]->setAcceleration((uint32_t)fmaxf(1.0f, pan_a * k_pan));
-            _stepper[AXIS_PAN ]->setTargetAbs(pan_tgt);
-            _stepper[AXIS_PAN ]->moveAsync();
-            _stepper[AXIS_TILT]->setMaxSpeed((int32_t)fmaxf(1.0f, tilt_v * k_tilt));
-            _stepper[AXIS_TILT]->setAcceleration((uint32_t)fmaxf(1.0f, tilt_a * k_tilt));
-            _stepper[AXIS_TILT]->setTargetAbs(tilt_tgt);
-            _stepper[AXIS_TILT]->moveAsync();
-            interrupts();
-
+    if (aiming && !on_subject) {
+        _la_stored_s_start    = sl_rest;
+        if (_swingToSubject()) {
             // Store slider move params — slider will start once pre-aim settles
             _la_stored_s_end      = s_end;
             _la_stored_sl_preset  = sl_preset;
 
             _state = STATE_LOOK_AT_PRE_AIM;
-            _setFlag(FLAG_LOOK_AT_ACTIVE);
             return true;
         }
     }
 
     // ── Slider starts immediately (pre-aim was not needed) ───────────────────
-    const SpeedPreset &sp = _sl_presets[sl_preset];
-    noInterrupts();
-    _stepper[AXIS_SLIDER]->setMaxSpeed(    (uint32_t)physToUSteps(AXIS_SLIDER, sp.max_speed));
-    _stepper[AXIS_SLIDER]->setAcceleration((uint32_t)physToUSteps(AXIS_SLIDER, sp.acceleration));
-    _stepper[AXIS_SLIDER]->setTargetAbs(s_end);
-    _stepper[AXIS_SLIDER]->moveAsync();
-    interrupts();
-    _goto_target[AXIS_SLIDER] = s_end;
-
+    _sendSlider(s_end, sl_preset);
     _la_last_update_ms = millis();
     _state = STATE_LOOK_AT_MOVE;
-    _setFlag(FLAG_LOOK_AT_ACTIVE);
+    return true;
+}
+
+// Pan and tilt to the subject as the slider will see it when it sets off, from
+// where it stands or is coming to rest.  Sent again when another subject is chosen
+// on the way.  False: the head is on it already, and nothing is sent.
+bool MountMotion::_swingToSubject() {
+    float cx = (float)_la_stored_s_start * _slider_mm_per_step;
+    if (_slider_invert) cx = -cx;
+
+    // The subject's aim from here, sighting miss included: started from
+    // where Set A or Set B was pressed, this IS that shot, so the camera
+    // is already on it and the swing below does not happen at all.
+    float pan_deg, tilt_deg;
+    _subjectAim(cx, &pan_deg, &tilt_deg);
+
+    int32_t pan_tgt  = (int32_t)((pan_deg  - _pan_ref_deg)  / _pan_deg_per_step);
+    int32_t tilt_tgt = (int32_t)((tilt_deg - _tilt_ref_deg) / _tilt_deg_per_step);
+    if (_pan_invert)  pan_tgt  = -pan_tgt;
+    if (_tilt_invert) tilt_tgt = -tilt_tgt;
+
+    int32_t pan_err  = pan_tgt  - _stepper[AXIS_PAN ]->getPosition();
+    int32_t tilt_err = tilt_tgt - _stepper[AXIS_TILT]->getPosition();
+
+    Serial.printf("[LookAt] PRE-AIM: pan_tgt=%ld (err=%ld)  tilt_tgt=%ld (err=%ld)\n",
+                  (long)pan_tgt, (long)pan_err, (long)tilt_tgt, (long)tilt_err);
+
+    if (labs(pan_err)  <= PRE_AIM_STEPS && !_stepper[AXIS_PAN ]->isMoving &&
+        labs(tilt_err) <= PRE_AIM_STEPS && !_stepper[AXIS_TILT]->isMoving) {
+        // Already close enough — the slider can start at once.
+        Serial.printf("[LookAt] PRE-AIM skipped (already on target)\n");
+        return false;
+    }
+
+    // At the pan/tilt DIAL's speed and acceleration.  This was a "crisp, fast
+    // snap" at the axis's full look-at speed, 47 deg/s with three times that in
+    // acceleration — on a live camera, the same complaint as a subject switch,
+    // and the same answer (2026-11-18): the dial the operator set.
+    //
+    // Synced like a parked aim (moveTo), so that they land together
+    // instead of drawing an L.
+    Serial.printf("[LookAt] PRE-AIM at dial %u: %lu deg/s, %lu deg/s^2\n",
+                  (unsigned)_la_pt_preset,
+                  (unsigned long)_pt_presets[_la_pt_preset].max_speed,
+                  (unsigned long)_pt_presets[_la_pt_preset].acceleration);
+    const int32_t aim[4] = { pan_tgt, tilt_tgt, 0, 0 };
+    _send((1u << AXIS_PAN) | (1u << AXIS_TILT), aim, _la_pt_preset, _la_pt_preset,
+          /*together=*/true);
     return true;
 }
 
 // ---------------------------------------------------------------------------
 // aimAtSubject()
 //   Compute the pan/tilt angles needed to point at the current look-at subject
-//   from the current slider position, then command a regular moveTo() for pan
-//   and tilt only (slider and zoom stay where they are).  No STATE_LOOK_AT_MOVE
-//   transition — the axes just drive to the computed target and stop.
+//   from where the slider stands, then send pan and tilt there like any other
+//   move to a position (slider and zoom stay where they are; one that is moving
+//   comes to rest, and the aim is from there).  No STATE_LOOK_AT_MOVE transition
+//   — the axes just drive to the computed target and stop.
 // ---------------------------------------------------------------------------
 
 bool MountMotion::aimAtSubject(uint8_t pt_preset) {
-    if (!_ref_set) return false;
+    if (!_ref_set || _state == STATE_FINDING_LIMITS) return false;
 
-    // Current slider position in world-frame mm (undo motor-frame inversion)
-    int32_t sl_phys = _stepper[AXIS_SLIDER]->getPosition();
+    // In a slide by hand the tracker turns the head to it, and is still at it
+    // when the slider is let go.  The slider stays the stick's: sent along with
+    // the others below, it would hesitate until the stick's next packet.
+    if (_tracking()) {
+        if (!_hasHead()) _takeHead();
+        return true;
+    }
+
+    // Slider position in world-frame mm (undo motor-frame inversion): where it
+    // stands, or is about to.
+    int32_t sl_phys = _restPos(AXIS_SLIDER, pt_preset, pt_preset);
     float cx = (float)sl_phys * _slider_mm_per_step;
     if (_slider_invert) cx = -cx;
 
@@ -2808,10 +2562,7 @@ bool MountMotion::aimAtSubject(uint8_t pt_preset) {
     float pan_deg, tilt_deg;
     _subjectAim(cx, &pan_deg, &tilt_deg);
 
-    // Convert to LOGICAL step targets.
-    // moveTo() calls _applyOrientationPos() on PAN, TILT, and SLIDER internally,
-    // so we must NOT pre-apply the inversion flags here — doing so would
-    // double-invert and send the axes to the mirror of the correct position.
+    // The logical step targets.
     int32_t pan_target  = (int32_t)((pan_deg  - _pan_ref_deg)  / _pan_deg_per_step);
     int32_t tilt_target = (int32_t)((tilt_deg - _tilt_ref_deg) / _tilt_deg_per_step);
 
@@ -2824,14 +2575,16 @@ bool MountMotion::aimAtSubject(uint8_t pt_preset) {
     Serial.printf("[Aim] target: pan=%ld  tilt=%ld  (logical steps)\n",
                   (long)pan_target, (long)tilt_target);
 
-    // Convert current physical slider position to logical for moveTo().
-    // Zoom has no orientation transform in moveTo() — pass its physical position
-    // directly so the zoom stays exactly where it is.
-    // (Same pattern as moveRel() — see comment there for the full explanation.)
-    int32_t sl_log   = _slider_invert ? -sl_phys : sl_phys;
-    int32_t zoom_phys = _stepper[AXIS_ZOOM]->getPosition();
+    // Pan and tilt to their aim; the slider and the zoom stay where they are, or
+    // come to rest there.
+    const int32_t target[4] = {
+        _applyOrientationPos(AXIS_PAN,  pan_target),
+        _applyOrientationPos(AXIS_TILT, tilt_target),
+        sl_phys,
+        _restPos(AXIS_ZOOM, pt_preset, pt_preset)
+    };
 
-    // sync=true, so pan and tilt arrive together.
+    // Together, so pan and tilt arrive at the same time.
     //
     // This used to pass false, reasoning that syncing "would make one axis
     // crawl".  It is the wrong way round: sync scales the axis that would
@@ -2849,7 +2602,8 @@ bool MountMotion::aimAtSubject(uint8_t pt_preset) {
     //
     // Slot recalls have always synced. This is the same expectation applied to
     // the same kind of move.
-    moveTo(pan_target, tilt_target, sl_log, zoom_phys, pt_preset, pt_preset, /*sync=*/true);
+    _send(0x0F, target, pt_preset, pt_preset, /*together=*/true);
+    _state = STATE_MOVING_TO_POS;
     return true;
 }
 
@@ -2864,91 +2618,36 @@ void MountMotion::stopLookAtMove() {
     // not to this move, so the move ending does not stop it.  This stopped all
     // four: under CV tracking that cut pan/tilt off at every rail end until the
     // next jog restarted them, a stutter in a live shot.  Left running, the
-    // mount carries on as a jog, under the jog's own dead-man (_updateJog).
-    bool jogging = false;
-    noInterrupts();
-    for (int i = 0; i < 4; i++) {
-        if (_jog_dir[i] != 0) { jogging = true; continue; }
-        _stepper[i]->stopAsync();
-    }
-    interrupts();
-    _jogging      = jogging;
-    _la_pt_dir[0] = 0;
-    _la_pt_dir[1] = 0;
-    _clearFlag(FLAG_LOOK_AT_ACTIVE);
-    _state = jogging ? STATE_JOGGING : STATE_IDLE;
-}
-
-// ---------------------------------------------------------------------------
-// _stopForSlide()  — what a slide stops before it starts
-// ---------------------------------------------------------------------------
-// emergencyStop() takes every axis, which is right for a look-at move: it is
-// about to aim pan and tilt itself.  A slide aims at nothing, and pan/tilt may
-// be under CV tracking or the joystick — cutting them off mid-turn would jolt a
-// live shot until the next jog restarted them.  So an axis being jogged keeps
-// going; everything else stops exactly as emergencyStop() stops it.  The slider
-// always stops: the slide is about to give it a target.
-
-void MountMotion::_stopForSlide() {
-    noInterrupts();
-    for (int i = 0; i < 4; i++) {
-        if (i != AXIS_SLIDER && _jog_dir[i] != 0) continue;   // the jog's, not ours
-        _stepper[i]->emergencyStop();
-        _jog_dir[i]     = 0;
-        _jog_preset[i]  = 0;
-        _pending_dir[i] = 0;
-        _jog_vel[i]     = 0;
-    }
-    for (int i = 0; i < 4; i++) _goto_dir[i] = 0;
-    interrupts();
-    _jogging         = (_jog_dir[AXIS_PAN]  != 0 || _jog_dir[AXIS_TILT] != 0 ||
-                        _jog_dir[AXIS_ZOOM] != 0);
-    _has_goto_target = false;
-    for (int i = 0; i < 4; i++) _goto_axis_released[i] = false;
-    _la_pt_dir[0]    = 0;
-    _la_pt_dir[1]    = 0;
-    _state           = STATE_IDLE;   // startLookAtMove() sets the move's state next
+    // mount carries on as a jog, under the jog's own dead-man (_watchSticks).
+    //
+    // The tracker's axes are update()'s to stop, now that the state has changed
+    // (see _tracking()).
+    _dropMove();
+    _state = _sticksHeld() ? STATE_JOGGING : STATE_IDLE;
 }
 
 // ---------------------------------------------------------------------------
 // _updatePreAim()  — called from update() while STATE_LOOK_AT_PRE_AIM
 //
-// Waits for pan and tilt to reach their pre-computed start positions, then
-// starts the slider and transitions to STATE_LOOK_AT_MOVE.
-//
-// The pre-aim targets were stored by startLookAtMove() and the steppers were
-// already commanded via setTargetAbs()+moveAsync().  We poll here rather than
-// relying on a callback so the logic stays inside the regular update() loop
-// with no interrupt-context overhead.
+// Waits for pan and tilt to reach the start positions startLookAtMove() sent
+// them to, then starts the slider and transitions to STATE_LOOK_AT_MOVE.
 // ---------------------------------------------------------------------------
 
 void MountMotion::_updatePreAim() {
-    int32_t pan_pos  = _stepper[AXIS_PAN ]->getPosition();
-    int32_t tilt_pos = _stepper[AXIS_TILT]->getPosition();
-    int32_t pan_err  = labs(_la_pre_aim_pan_tgt  - pan_pos);
-    int32_t tilt_err = labs(_la_pre_aim_tilt_tgt - tilt_pos);
-
-    // Settled = both axes within 50 steps of target and neither is moving
-    bool pan_done  = (pan_err  <= 50) || !_stepper[AXIS_PAN ]->isMoving;
-    bool tilt_done = (tilt_err <= 50) || !_stepper[AXIS_TILT]->isMoving;
-
-    if (!pan_done || !tilt_done) return;   // still settling — check again next loop()
+    int32_t err[2];
+    for (int i = AXIS_PAN; i <= AXIS_TILT; i++) {
+        err[i] = labs(_glide[i].target - _stepper[i]->getPosition());
+        // Settled = arrived, or as good as.  (No move left at all: the subject
+        // was dropped on the way, and the slider goes without one.  Not GOING
+        // yet: it is on its way through, to come back from the other side.)
+        if (_glide[i].stage == Glide::NONE) continue;
+        if (err[i] > PRE_AIM_STEPS || _glide[i].stage != Glide::GOING) return;
+    }
 
     // Pan/tilt are on target.  Start the slider.
     Serial.printf("[LookAt] Pre-aim done (pan_err=%ld tilt_err=%ld) — starting slider\n",
-                  (long)pan_err, (long)tilt_err);
-
-    const SpeedPreset &sp = _sl_presets[_la_stored_sl_preset];
-    noInterrupts();
-    _stepper[AXIS_SLIDER]->setMaxSpeed(    (uint32_t)physToUSteps(AXIS_SLIDER, sp.max_speed));
-    _stepper[AXIS_SLIDER]->setAcceleration((uint32_t)physToUSteps(AXIS_SLIDER, sp.acceleration));
-    _stepper[AXIS_SLIDER]->setTargetAbs(_la_stored_s_end);
-    _stepper[AXIS_SLIDER]->moveAsync();
-    interrupts();
-    _goto_target[AXIS_SLIDER] = _la_stored_s_end;
-
-    _la_pt_dir[0]      = 0;
-    _la_pt_dir[1]      = 0;
+                  (long)err[AXIS_PAN], (long)err[AXIS_TILT]);
+    _sendSlider(_la_stored_s_end, _la_stored_sl_preset);
     _la_last_update_ms = millis();
     _state             = STATE_LOOK_AT_MOVE;
 }
@@ -2985,6 +2684,9 @@ void MountMotion::_updateLookAt(bool check_slider_arrival) {
     // nothing would fight the jog for the axes — so skip it and let the move
     // run on as a slider move that happens to have started as a look-at.
     bool aiming = (_la_subject_id != 0xFF);
+
+    // The first tick of a slide by hand, or after the swing.
+    if (aiming && !_hasHead()) _takeHead();
 
     // 2. Where the camera has to point, from this rail position
     float wx, wy;
@@ -3029,70 +2731,26 @@ void MountMotion::_updateLookAt(bool check_slider_arrival) {
     }
     // ─────────────────────────────────────────────────────────────────────────
 
-    // 5. Coordinated pan/tilt motion during a slew (subject switch).
-    //
-    // Without coordination, the axis with the smaller angular error arrives
-    // first and the camera drifts sideways before the other axis catches up —
-    // a visible arc rather than a straight line in angle-space.
-    //
-    // Fix: compare time-to-arrive for each axis:
-    //      T = error / max_speed
-    // The axis with the LARGER T (further from target in time) runs at its
-    // full speed limit.  The other axis is scaled down so its T matches:
-    //      speed_fast = speed_fast_max × (err_fast / err_slow) × (spd_slow_max / spd_slow_max)
-    //                 = err_fast × spd_slow_max / err_slow    [if tilt is slower]
-    //
-    // Coordination is active only during the slew grace period so normal
-    // steady-state tracking (small oscillating errors) is not affected.
-    // We stop coordinating once either axis drops below MIN_SYNC_ERR steps
-    // so the P-controller can nail the final approach independently.
-    float pan_speed_limit  = _la_max_steps_s[0];
-    float tilt_speed_limit = _la_max_steps_s[1];
-
-    if (_la_slew_grace.is_open(millis())) {
-        int32_t cur_pan_pos  = _stepper[AXIS_PAN ]->getPosition();
-        int32_t cur_tilt_pos = _stepper[AXIS_TILT]->getPosition();
-        float pe = fabsf((float)(pan_target  - cur_pan_pos));
-        float te = fabsf((float)(tilt_target - cur_tilt_pos));
-
-        // Only synchronise while both axes still have meaningful travel left.
-        constexpr float MIN_SYNC_ERR = 200.0f;   // ~0.1° at typical resolution
-        if (pe > MIN_SYNC_ERR && te > MIN_SYNC_ERR) {
-            float ps = _la_max_steps_s[0];   // pan  max steps/s
-            float ts = _la_max_steps_s[1];   // tilt max steps/s
-            // T_pan = pe/ps,  T_tilt = te/ts.  The larger T is the bottleneck.
-            if ((pe / ps) >= (te / ts)) {
-                // Pan takes longer — keep pan at full, slow tilt to match.
-                tilt_speed_limit = (te * ps) / pe;   // = ts × (T_tilt / T_pan)
-            } else {
-                // Tilt takes longer — keep tilt at full, slow pan to match.
-                pan_speed_limit  = (pe * ts) / te;   // = ps × (T_pan  / T_tilt)
-            }
-            // Clamp (rounding safety — neither limit should exceed its axis max)
-            pan_speed_limit  = fminf(pan_speed_limit,  ps);
-            tilt_speed_limit = fminf(tilt_speed_limit, ts);
-        }
-    }
-
+    // 5. Drive both axes toward it.  A switch of subject needs nothing more to
+    //    keep pan and tilt together: they follow one curve.  Until 2026-12-22 the
+    //    axis with less left to go was also held back in proportion.  From the
+    //    days when the aim stepped to the new subject, that let it trail further
+    //    behind than the tracker otherwise does, so the tilt dipped and surged as
+    //    a switch took over a head that was moving: 9.2 deg/s, 4.6, 8.8.
     if (aiming) {
-        _driveTowardTarget(AXIS_PAN,  pan_target,  pan_speed_limit);
-        _driveTowardTarget(AXIS_TILT, tilt_target, tilt_speed_limit);
+        _driveTowardTarget(AXIS_PAN,  pan_target,  _la_max_steps_s[0]);
+        _driveTowardTarget(AXIS_TILT, tilt_target, _la_max_steps_s[1]);
     }
 
-    // 7. Detect slider arrival — transition to IDLE when slider finishes.
-    // Guard: require BOTH !isMoving AND proximity to the stored destination.
-    // Using only !isMoving would fire immediately if the slider was already at the
-    // destination when startLookAtMove() was called (e.g. user presses the arrow
-    // toward the limit the slider is already at), because moveAsync() targeting
-    // the current position leaves isMoving=false from the very first tick.
+    // 6. Detect slider arrival — transition to IDLE when slider finishes.
+    // Its move is over once it stands on its destination, which it may do from
+    // the very first tick (the arrow toward the limit the slider is already at).
     if (check_slider_arrival) {
-        int32_t sl_pos = _stepper[AXIS_SLIDER]->getPosition();
-        int32_t sl_err = labs(sl_pos - _goto_target[AXIS_SLIDER]);
-        if (!_stepper[AXIS_SLIDER]->isMoving && sl_err <= GOTO_ARRIVE_STEPS) {
+        if (_glide[AXIS_SLIDER].stage == Glide::NONE) {
             // The slider arriving does not mean the SHOT has arrived.
             //
-            // stopLookAtMove() stops all four steppers, so ending here cut pan
-            // and tilt off wherever they happened to be.  Switch subject near
+            // The tracking ends with the move, so ending here cut pan and tilt
+            // off wherever they happened to be.  Switch subject near
             // the end of a rail move and the slider would reach the limit
             // part-way through the turn, leaving the camera pointing between
             // two people — which on a panel is a shot of nobody.
@@ -3132,9 +2790,9 @@ void MountMotion::_updateLookAt(bool check_slider_arrival) {
                 (int32_t)(now - clock_from) >= (int32_t)LOOK_AT_AIM_FINISH_MAX_MS;
 
             if ((!blending && aim_there) || waited_long_enough) {
-                Serial.printf("[LA] Slider arrived at phys=%ld (dest=%ld err=%ld); "
+                Serial.printf("[LA] Slider arrived at phys=%ld (dest=%ld); "
                               "aim pan_err=%ld tilt_err=%ld after %lums%s — ending look-at\n",
-                              (long)sl_pos, (long)_goto_target[AXIS_SLIDER], (long)sl_err,
+                              (long)sl_phys, (long)_glide[AXIS_SLIDER].target,
                               (long)pan_err, (long)tilt_err,
                               (unsigned long)(now - _la_sl_arrived_ms),
                               waited_long_enough && !aim_there ? " (TIMED OUT)" : "");
@@ -3222,9 +2880,9 @@ void MountMotion::_driveTowardTarget(int axis, int32_t target, float max_steps_s
     //   1. abs_err > KP_STEPS × BRAKE_FACTOR (1250 steps) — catches the full
     //      sqrt-braking phase; the old KP_STEPS threshold left 1250–5000 steps
     //      at full speed, causing jerk during mid-move subject switches.
-    //   2. _la_slew_grace is open — 2 s grace period armed when a new
-    //      subject is selected mid-move, keeps motion gentle as error shrinks
-    //      into the P-control region.
+    //   2. _la_slew_grace is open — from a switch of subject until it has
+    //      settled (_blendFrom()), keeps motion gentle as error shrinks into the
+    //      P-control region.
     // These are FRACTIONS of max_pt_deg_s, and max_pt_deg_s just halved: the
     // controller used to be handed 90 deg/s, a speed the library silently
     // clamps away (see AXIS_MAX_STEPS_S), and is now handed the 46.875 it can
@@ -3359,6 +3017,8 @@ void MountMotion::_driveTowardTarget(int axis, int32_t target, float max_steps_s
     else if (err < -0.5f) signed_spd = -(int32_t)abs_speed;
     else                  signed_spd = 0;
 
+    _takeAxis(axis);
+    _la_driving[axis] = true;
     noInterrupts();
     _stepper[axis]->setMaxSpeed(signed_spd);
     _stepper[axis]->setAcceleration((uint32_t)(stepper_acc > 0.0f ? stepper_acc : 1.0f));
@@ -3407,144 +3067,3 @@ float MountMotion::getSliderMm() const {
     if (_slider_invert) steps = -steps;
     return steps * _slider_mm_per_step;
 }
-
-// ===========================================================================
-// Smooth mid-move retarget
-// ===========================================================================
-//
-// moveTo() drives axes via rotateAsync() + overrideSpeed() so that _updateGoto()
-// can adjust speed and direction each loop cycle without ever stopping the motor.
-// retargetTo() simply updates the stored targets and speed ceilings; the already-
-// running _updateGoto() loop picks up the new values on its next tick and steers
-// toward the new position — no motor command is issued here, so there is no stop.
-//
-// If the mount is not already in STATE_MOVING_TO_POS we forward to moveTo().
-//
-void MountMotion::retargetTo(int32_t pan, int32_t tilt, int32_t slider, int32_t zoom,
-                              uint8_t pt_preset, uint8_t sl_preset) {
-    if (_state != STATE_MOVING_TO_POS) {
-        moveTo(pan, tilt, slider, zoom, pt_preset, sl_preset);
-        return;
-    }
-
-    if (sl_preset == 0) sl_preset = pt_preset;
-    pt_preset = constrain(pt_preset, 1, 4);
-    sl_preset = constrain(sl_preset, 1, 4);
-
-    int32_t targets[4] = { pan, tilt,
-                            _has_slider ? slider : _stepper[AXIS_SLIDER]->getPosition(),
-                            zoom };
-
-    targets[AXIS_PAN]    = _applyOrientationPos(AXIS_PAN,    targets[AXIS_PAN]);
-    targets[AXIS_TILT]   = _applyOrientationPos(AXIS_TILT,   targets[AXIS_TILT]);
-    targets[AXIS_SLIDER] = _has_slider
-                           ? _applyOrientationPos(AXIS_SLIDER, targets[AXIS_SLIDER])
-                           : targets[AXIS_SLIDER];
-    _clampToLimits(targets[AXIS_SLIDER], AXIS_SLIDER);
-    _clampToLimits(targets[AXIS_ZOOM],   AXIS_ZOOM);
-
-    // Re-plan from where every axis IS, exactly as moveTo() does.
-    //
-    // This used to hand each axis its full preset speed and nothing else, so a
-    // mid-move recall silently became a different kind of move from a fresh
-    // one: moveTo() synchronises the axes to land together, retargetTo() let
-    // them finish whenever they liked.  Pressing the same slot twice therefore
-    // produced two different behaviours depending only on whether the mount
-    // happened to still be moving — which is precisely how the zoom fault
-    // managed to look impossible for a week.
-    //
-    // A retarget is still smooth: nothing stops, _updateGoto() picks the new
-    // ceilings up on its next tick.  Only the numbers change.
-    //
-    // Look-at is never running here — the guard above returns to moveTo() for
-    // any state other than STATE_MOVING_TO_POS — so this is the "look-at
-    // disabled" case by construction, where all four axes arrive together.
-    float dist_st[4];
-    float t_move = 0.f;
-    for (int i = 0; i < 4; i++) {
-        dist_st[i] = fabsf((float)(targets[i] - _stepper[i]->getPosition()));
-        if (dist_st[i] > (float)GOTO_ARRIVE_STEPS) {
-            const SpeedPreset &sp = (i < 2) ? _pt_presets[pt_preset]
-                                            : (i == 2) ? _sl_presets[sl_preset]
-                                            : _zoom_preset;
-            float spd = max(1.0f, physToUSteps(i, sp.max_speed));
-            float t   = dist_st[i] / spd;
-            if (t > t_move) t_move = t;
-        }
-    }
-
-    for (int i = 0; i < 4; i++) {
-        const SpeedPreset &sp = (i < 2) ? _pt_presets[pt_preset]
-                                        : (i == 2) ? _sl_presets[sl_preset]
-                                        : _zoom_preset;
-        float preset_spd = max(1.0f, physToUSteps(i, sp.max_speed));
-        float preset_acc = max(1.0f, physToUSteps(i, sp.acceleration));
-
-        float actual_spd, actual_acc;
-        if (t_move > 0.f && dist_st[i] > (float)GOTO_ARRIVE_STEPS) {
-            float k    = (dist_st[i] / preset_spd) / t_move;
-            actual_spd = max(1.0f, preset_spd * k);
-            actual_acc = max(1.0f, preset_acc * k);
-        } else {
-            actual_spd = preset_spd;
-            actual_acc = preset_acc;
-        }
-
-        _goto_target[i]      = targets[i];
-        _goto_max_spd_st[i]  = (uint32_t)preset_spd;
-        _goto_spd_scale[i]   = (preset_spd > 0.f) ? (actual_spd / preset_spd) : 1.f;
-        _goto_accel_st[i]    = (uint32_t)actual_acc;
-
-        // The decel window MUST be recomputed with the speed just set.  It was
-        // left untouched here, carrying whatever the previous moveTo() had
-        // worked out — for a different distance, at a different speed.  Since
-        // decel_dist = v²/2a, an axis retargeted from a sync-scaled 109 steps/s
-        // up to its full 711 kept a window sized for a seventh of the speed:
-        // roughly forty times too small, so it ran at full speed until far
-        // inside the point it should have begun slowing, and overshot.  That is
-        // the "press it again and it shoots past" behaviour.
-        {
-            float decel_dist_full = (actual_acc > 0.f)
-                                    ? (actual_spd * actual_spd) / (2.f * actual_acc)
-                                    : actual_spd;
-            float move_dist = dist_st[i];
-            _goto_decel_dist[i] = (move_dist > (float)GOTO_ARRIVE_STEPS && move_dist < decel_dist_full)
-                                  ? fmaxf(move_dist, (float)(GOTO_ARRIVE_STEPS * 2))
-                                  : decel_dist_full;
-        }
-
-        // Nothing is pushed to a turning motor.  The ceiling it already has is
-        // its preset, which does not change; the synchronisation ratio and the
-        // decel window are what this move alters, and _updateGoto() reads both
-        // on its next tick.  That is what makes a retarget smooth — and it
-        // avoids rotateAsync(), which would have to be given a positive max and
-        // would fling an axis travelling negative the wrong way for a tick.
-        //
-        // Acceleration is safe to set on a moving axis on its own — the jog
-        // soft-stop does exactly that — so the ramp follows the new plan too.
-        noInterrupts();
-        _stepper[i]->setAcceleration((int32_t)actual_acc);
-        interrupts();
-
-        // Only an axis _updateGoto() had actually PARKED needs starting, and
-        // then it is stationary, so rotateAsync() is safe.
-        if (_goto_dir[i] == 0 && dist_st[i] > (float)GOTO_ARRIVE_STEPS) {
-            noInterrupts();
-            _stepper[i]->setMaxSpeed((int32_t)preset_spd);
-            _stepper[i]->rotateAsync();
-            interrupts();
-            _goto_dir[i] = 1;
-        }
-
-    }
-    // _updateGoto() running in update() steers toward the new targets on its
-    // next tick — no motor command needed here.
-    // A new move re-claims the axes — except one the operator is still jogging.
-    // Re-claiming that would restart the fight this flag exists to prevent, and
-    // the stick is a live input: it outranks a move the operator just queued.
-    for (int i = 0; i < 4; i++)
-        if (_jog_dir[i] == 0) _goto_axis_released[i] = false;
-    _has_goto_target = true;
-}
-
-

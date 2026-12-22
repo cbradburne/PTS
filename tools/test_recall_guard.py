@@ -3,7 +3,7 @@
 A tracker jogs pan and tilt alone (axis mask 0x03) and, while CV Track has a
 camera, the PC app's stick jogs slider and zoom alone (0x0C).  On a Teensy
 flashed before 2026-12-21, one of those landing during a recall left the other
-two axes turning with nothing to stop them (tools/test_pt_jog_during_goto.py).
+two axes turning with nothing to stop them (tools/test_jog_during_goto.py).
 Flashing a Teensy means taking its board out, so the hub guards every mount
 meanwhile: while one may be travelling, such a jog goes out as a joystick's, all
 four axes, which the Teensy has dealt with properly since 2026-08-19.
@@ -26,21 +26,22 @@ WHAT THIS TEST IS PROTECTING.
                             by radio and by satellite alike: the hub's own
                             send_to_mount_routed(), compiled and run
   it is enough              the guard, a radio with random delays, the mount's
-                            bridge and its runs, and the mount's OLD motion code:
+                            bridge and its runs, and the mount's motion code as
+                            it was before 2026-12-21, over its own step library:
                             random recalls, runs, stops and jogs of all three
                             kinds leave nothing turning and the slider on its
-                            rail.  The same without the guard runs away
+                            rail.  The same without the guard runs away; with it
+                            a Teensy flashed since does as well as without
 
 Skips cleanly with no C++ compiler.  Run directly, or via tools/run_tests.sh.
 """
-import json
 import pathlib
 import re
 import shutil
 import subprocess
 import tempfile
 
-from mount_motion_rig import CPP, CXX, REPO, build, unguarded
+from mount_motion_rig import CPP, CXX, REPO, build, old_motion, run_all
 
 if not CXX:
     print("no C++ compiler — skipping the hub's recall guard.")
@@ -140,15 +141,20 @@ STICK = jog(slider=-700, zoom=90, mask=0x0C)   # the PC app's stick under CV Tra
 
 # ---- 1. which commands set a mount off ---------------------------------------------------------
 print("1. every command that sets a mount off on its way to a position:")
-# In MountMotion.cpp only moveTo() enters the state, and these are what call it.
+# In MountMotion.cpp these enter the state, or call one that does.
 motion = re.sub(r"//.*", "", CPP)
-assert len(re.findall(r"_state\s*=\s*STATE_MOVING_TO_POS;", motion)) == 1, \
-    "something besides moveTo() now sends the mount to a position: does the guard know?"
-bodies = {m.group(1): motion[m.start():motion.index("\n}", m.start())]
+bodies = {m.group(1): motion[m.end():motion.index("\n}", m.start())]
           for m in re.finditer(r"^\w+ MountMotion::(\w+)\([^;]*?\{", motion, re.M | re.S)}
-assert re.search(r"_state\s*=\s*STATE_MOVING_TO_POS;", bodies["moveTo"])
-starters = {"moveTo"} | {n for n, b in bodies.items() if re.search(r"(?<![\w.])moveTo\(", b[b.index("{"):])}
-assert starters == {"moveTo", "moveRel", "retargetTo", "aimAtSubject"}, starters
+ENTERS = r"_state\s*=\s*STATE_MOVING_TO_POS;"
+starters = {n for n, b in bodies.items() if re.search(ENTERS, b)}
+assert sum(len(re.findall(ENTERS, bodies[n])) for n in starters) == len(re.findall(r"=\s*STATE_MOVING_TO_POS\s*[;:?]", motion)), \
+    "the mount is sent to a position somewhere this does not see: does the guard know?"
+while True:
+    more = {n for n, b in bodies.items() if re.search(r"(?<![\w.])(?:" + "|".join(starters) + r")\(", b)} - starters
+    if not more:
+        break
+    starters |= more
+assert starters == {"moveTo", "moveRel", "aimAtSubject"}, starters
 CALL = re.compile(r"mount\.(?:" + "|".join(sorted(starters)) + r")\(")
 for sketch in ("teensy41_mount", "teensy41_mount_ts3"):
     ino = (REPO / "firmware" / sketch / f"{sketch}.ino").read_text()
@@ -324,6 +330,12 @@ MAIN = r'''
 #include <deque>
 #include <vector>
 typedef std::vector<uint8_t> Bytes;
+static uint32_t ms_now() { return (uint32_t)std::llround(g_now * 1e3); }
+
+// A recall that lands on a moving slider ran on past its target under that code,
+// by up to this much past the end of the rail.  A fault of its own, which the
+// guard has no part in: so the random tests let the slider stop first.
+static double DIP_MM = 25;
 
 static Bytes jog(int16_t p, int16_t t, int16_t s, int16_t z, uint8_t mask, uint8_t preset = 4) {
     Bytes b;
@@ -344,19 +356,20 @@ struct Loop {
     std::function<uint32_t()> lag;
     struct Frame { uint32_t at; uint8_t cmd; Bytes p; };
     std::deque<Frame> down, up;
-    uint32_t downAt = 0, upAt = 0, toldAt = 0;
+    uint32_t downAt = 0, upAt = 0, toldAt = 0, ticks = 0;
     Bytes told;
     double slot[4][4] = {{0, 0, 40, 500}, {30, 10, 400, 6000}, {-25, -8, 760, 15000}, {10, 5, 200, 3000}};
     int changed = 0;                                   // jogs the guard rewrote
+    double lowMm = 0, highMm = 0;                      // the furthest the slider has been
     Loop(bool on, std::function<uint32_t()> l) : guard(on), lag(l) {}
 
     void send(uint8_t cmd, Bytes p = {}) {             // as the hub does: forward_to_mounts(), send_to_mount_routed()
         if (guard) {
-            rg_command(&g, 1, cmd, p.data(), (uint16_t)p.size(), g_ms);
+            rg_command(&g, 1, cmd, p.data(), (uint16_t)p.size(), ms_now());
             uint8_t out[RG_JOG_LEN];
             if (cmd == CMD_JOG && rg_jog(&g, 0, p.data(), (uint16_t)p.size(), out)) { p.assign(out, out + RG_JOG_LEN); changed++; }
         }
-        downAt = std::max(downAt, g_ms + lag());
+        downAt = std::max(downAt, ms_now() + lag());
         down.push_back({downAt, cmd, p});
     }
     void recall(int s) { send(CMD_GOTO_SLOT, {(uint8_t)s, 4, 4}); }
@@ -365,7 +378,7 @@ struct Loop {
         r.recall(slot[s][0], slot[s][1], slot[s][2], slot[s][3], 4);
     }
     void bridge(const Frame &f) {                      // the mount's bridge, then its Teensy
-        if (f.cmd == CMD_START_RUN) { uint8_t first = pos_run_start(&run, 0x0F, g_ms); if (first != 0xFF) go(first); return; }
+        if (f.cmd == CMD_START_RUN) { uint8_t first = pos_run_start(&run, 0x0F, ms_now()); if (first != 0xFF) go(first); return; }
         if (f.cmd == CMD_STOP_RUN)  { pos_run_stop(&run); return; }
         if (f.cmd == CMD_E_STOP || f.cmd == CMD_GOTO_SLOT || (f.cmd == CMD_JOG && jog_moves(f.p.data(), (uint16_t)f.p.size())))
             pos_run_stop(&run);
@@ -379,12 +392,11 @@ struct Loop {
         }
     }
     uint16_t at() const {                              // STATUS: which stored positions the mount is standing at
-        double now[4] = {r.ax[0]->pos * NOMINAL_PAN_DEG_PER_STEP, r.ax[1]->pos * NOMINAL_TILT_DEG_PER_STEP, r.ax[2]->pos * MM, r.ax[3]->pos};
         double near[4] = {0.3, 0.3, 1, 40};
         uint16_t m = 0;
         for (int s = 0; s < 4; s++) {
             bool there = true;
-            for (int a = 0; a < 4; a++) there = there && std::fabs(now[a] - slot[s][a]) < near[a];
+            for (int a = 0; a < 4; a++) there = there && std::fabs(r.at(a) - slot[s][a]) < near[a];
             if (there) m |= (uint16_t)(1u << s);
         }
         return m;
@@ -392,22 +404,27 @@ struct Loop {
     void ms(uint32_t n, const std::function<void()> &each = nullptr) {
         for (uint32_t i = 0; i < n; i++) {
             if (each && i % 50 == 0) each();           // a client sends 20 jogs a second
-            while (!down.empty() && down.front().at <= g_ms) { bridge(down.front()); down.pop_front(); }
-            r.run(1);
-            if (g_ms % 100 == 0) {
+            while (!down.empty() && down.front().at <= ms_now()) { bridge(down.front()); down.pop_front(); }
+            r.pass();                                  // a millisecond
+            lowMm = std::min(lowMm, r.at(2)); highMm = std::max(highMm, r.at(2));
+            if (++ticks % 100 == 0) {
                 uint8_t next = 0xFF;
-                if (pos_run_on_status(&run, r.m->getState(), 0x0F, at(), g_ms, &next) == PR_GOTO) go(next);
+                if (pos_run_on_status(&run, r.m->getState(), 0x0F, at(), ms_now(), &next) == PR_GOTO) go(next);
                 Bytes s = {(uint8_t)r.m->getState(), (uint8_t)run.active};
-                if (s != told || g_ms - toldAt >= 5000) {
-                    told = s; toldAt = g_ms;
-                    upAt = std::max(upAt, g_ms + std::min<uint32_t>(lag(), 300));
+                if (s != told || ms_now() - toldAt >= 5000) {
+                    told = s; toldAt = ms_now();
+                    upAt = std::max(upAt, ms_now() + std::min<uint32_t>(lag(), 300));
                     up.push_back({upAt, CMD_STATUS, s});
                 }
             }
-            while (!up.empty() && up.front().at <= g_ms) { rg_status(&g, 0, up.front().p[0], up.front().p[1], g_ms); up.pop_front(); }
+            while (!up.empty() && up.front().at <= ms_now()) { rg_status(&g, 0, up.front().p[0], up.front().p[1], ms_now()); up.pop_front(); }
         }
     }
-    void show(const char *name) { printf("{\"changed\":%d,", changed); r.show(name, false); }
+    // Turning, and nothing will ever stop it.  (A recall under way has its axes in
+    // hand, however long that code takes over it.)
+    bool loose() const { return r.turning() && r.m->getState() != STATE_MOVING_TO_POS; }
+    bool sliding() const { return r.turning(2) && r.m->getState() != STATE_MOVING_TO_POS; }
+    void show(const char *name) { r.show(name); printf("{\"name\":\"%s: all of it\",\"changed\":%d,\"low\":%.1f,\"high\":%.1f}\n", name, changed, lowMm, highMm); }
 };
 
 static uint32_t quick() { return 8; }
@@ -442,7 +459,7 @@ static void fuzz(bool on, int runs, uint32_t seed) {
         for (int k = 0, steps = 3 + rnd() % 9; k < steps; k++) {
             int what = rnd() % 11;
             uint32_t ms = 20 + rnd() % 1800;
-            for (int t = 0; what < 5 && t < 5 && (l.r.sliding() || !l.down.empty()); t++) {
+            for (int t = 0; what < 5 && t < 5 && (l.sliding() || !l.down.empty()); t++) {
                 l.send(CMD_JOG, jog(0, 0, 0, 0, 0x0C));
                 l.ms(500);
             }
@@ -459,64 +476,72 @@ static void fuzz(bool on, int runs, uint32_t seed) {
             log += b;
         }
         l.send(CMD_STOP_RUN);
-        for (int s = 0; s < 120 && (s < 3 || l.r.turning()); s++) l.ms(1000);
-        double over = std::max(l.r.highMm - RAIL_MM, -l.r.lowMm);
+        for (int s = 0; s < 20 && (s < 3 || l.r.turning()); s++) l.ms(1000);
         changed += l.changed;
-        if (l.r.loose() || over > DIP_MM) {
-            if (++bad <= 3) fprintf(stderr, "   run %d: %s, slider %.0f..%.0f mm:%s\n", n, l.r.loose() ? "still turning" : "in hand", l.r.lowMm, l.r.highMm, log.c_str());
+        if (l.loose() || std::max(l.highMm - RAIL_MM, -l.lowMm) > DIP_MM) {
+            if (++bad <= 3 && on) fprintf(stderr, "   run %d: %s, slider %.0f..%.0f mm:%s\n", n, l.loose() ? "still turning" : "in hand", l.lowMm, l.highMm, log.c_str());
         }
     }
     printf("{\"name\":\"fuzz\",\"runs\":%d,\"changed\":%d,\"bad\":%d}\n", runs, changed, bad);
 }
 
-int main(int argc, char **argv) {
+int main(int, char **argv) {                           // guard?, random sequences, seed, how far past the rail
     const bool on = atoi(argv[1]);
+    DIP_MM = atof(argv[4]);
     scenes(on);
-    fuzz(on, atoi(argv[2]), 20261221u);
-    return argc > 3;
+    fuzz(on, atoi(argv[2]), (uint32_t)atoi(argv[3]));
 }
 '''
-exe = build(TMP, "hubloop", MAIN, cpp=unguarded())
+JOBS, RUNS = 4, 250
 
 
-def loop(on: bool, runs: int):
-    r = subprocess.run([str(exe), str(int(on)), str(runs)], capture_output=True, text=True, timeout=600)
-    assert r.returncode == 0, r.stderr[-2000:]
-    got = {}
-    for line in r.stdout.splitlines():
-        d = json.loads(line)
-        got[d.pop("name")] = d
-    return got, r.stderr
+def scene(got: dict, name: str) -> dict:
+    d = {**got[name], **got[f"{name}: all of it"]}
+    return {**d, "pan": d["at"][0], "slider": d["at"][2]}
 
 
-RUNS = 1000
-got, err = loop(True, RUNS)
-for name in ("picked during a recall", "picked at the same moment", "picked just after a hub restart", "picked during a run"):
-    d = got[name]
-    assert not d["turning"] and d["state"] == STILL, f"{name}: not at rest half a minute later: {d}"
-    assert -1 <= d["lowMm"] and d["highMm"] <= 801, f"{name}: the slider left its rail: {d}"
-    assert d["changed"] > 0, f"{name}: the guard changed nothing: {d}"
-assert got["picked during a recall"]["pan"] > 6, f"the pick did not turn the head: {got['picked during a recall']}"
-d = got["a stop during a recall"]
-assert not d["turning"] and abs(d["slider"] - 400) < 1 and abs(d["pan"] - 30) < 0.5, \
-    f"a tracker's stop, which asks for nothing, ended the recall: {d}"
-d = got["followed on a slide by hand"]
-assert d["changed"] == 0 and d["slider"] > 20 and d["pan"] > 0.5, \
-    f"with no recall about, the stick and the tracker must not touch each other: {d}"
-fz = got["fuzz"]
-assert fz["bad"] == 0, f"{fz['bad']} of {fz['runs']} sequences left an axis turning or ran off the rail:\n{err}"
-assert fz["changed"] > 5 * RUNS, f"the guard hardly came into it: {fz}"
-print(f"   a person picked during a recall, at the same moment as one, during a run, just\n"
-      f"   after a hub restart: all four axes come to rest, the slider on its rail; a stop\n"
-      f"   lets the recall finish; with no recall about, nothing is changed\n"
-      f"   {fz['runs']} random sequences over a radio with random delays: none runs away   OK")
+def check(got: list) -> None:
+    """The scenes and the random sequences, with the guard on."""
+    for name in ("picked during a recall", "picked at the same moment", "picked just after a hub restart", "picked during a run"):
+        d = scene(got[0], name)
+        assert not d["turning"] and d["state"] == STILL, f"{name}: not at rest half a minute later: {d}"
+        assert -1 <= d["low"] and d["high"] <= 801, f"{name}: the slider left its rail: {d}"
+        assert d["changed"] > 0, f"{name}: the guard changed nothing: {d}"
+    assert scene(got[0], "picked during a recall")["pan"] > 6, f"the pick did not turn the head: {got[0]['picked during a recall']}"
+    d = scene(got[0], "a stop during a recall")
+    assert not d["turning"] and abs(d["slider"] - 400) < 1 and abs(d["pan"] - 30) < 0.5, \
+        f"a tracker's stop, which asks for nothing, ended the recall: {d}"
+    d = scene(got[0], "followed on a slide by hand")
+    assert d["changed"] == 0 and d["slider"] > 20 and d["pan"] > 0.5, \
+        f"with no recall about, the stick and the tracker must not touch each other: {d}"
+    bad, changed = (sum(g["fuzz"][k] for g in got) for k in ("bad", "changed"))
+    assert bad == 0, f"{bad} of {len(got) * RUNS} sequences left an axis turning or ran off the rail (above)"
+    assert changed > 5 * len(got) * RUNS, f"the guard hardly came into it: {changed} jogs changed"
 
-old, _ = loop(False, RUNS // 4)
-d = old["picked during a recall"]
-assert d["turning"] and d["slider"] > 900, f"without the guard this no longer runs away: can the test show it? {d}"
-assert old["fuzz"]["bad"] > 20, f"without the guard the random sequences find almost nothing: {old['fuzz']}"
-print(f"   without the guard: the slider at {d['slider']:.0f} mm of an 800 mm rail and still going, and\n"
-      f"   {old['fuzz']['bad']} of {old['fuzz']['runs']} random sequences run away   OK")
+
+now = build(TMP, "flashed", MAIN)
+jobs = [(now, 1, RUNS, 20261221 + k, 0.01) for k in range(2)]
+tree = old_motion(TMP)
+if tree:
+    old = build(TMP, "hubloop", MAIN, tree=tree)
+    jobs += [(old, 1, RUNS, 20261221 + k, 25) for k in range(JOBS)] + [(old, 0, RUNS, 20261221, 25)]
+got = run_all(jobs)
+if tree is None:
+    print("   skipped: this copy has no history to take that code from")
+else:
+    check(got[2:-1])
+    print(f"   a person picked during a recall, at the same moment as one, during a run, just\n"
+          f"   after a hub restart: all four axes come to rest, the slider on its rail; a stop\n"
+          f"   lets the recall finish; with no recall about, nothing is changed\n"
+          f"   {JOBS * RUNS} random sequences over a radio with random delays: none runs away   OK")
+    d = scene(got[-1], "picked during a recall")
+    assert d["turning"] and d["slider"] > 900, f"without the guard this no longer runs away: can the test show it? {d}"
+    assert got[-1]["fuzz"]["bad"] > RUNS // 12, f"without the guard the random sequences find almost nothing: {got[-1]['fuzz']}"
+    print(f"   without the guard: the slider at {d['slider']:.0f} mm of an 800 mm rail and still going, and\n"
+          f"   {got[-1]['fuzz']['bad']} of {RUNS} random sequences run away   OK")
+check(got[:2])
+print(f"   and a mount flashed since, behind the guard: the same, and not a hundredth of a\n"
+      f"   millimetre past the rail in {2 * RUNS} random sequences   OK")
 
 shutil.rmtree(TMP, ignore_errors=True)
 print("\nALL CHECKS PASSED")

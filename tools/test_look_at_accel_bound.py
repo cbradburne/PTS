@@ -73,7 +73,7 @@ def clear_la_body(src: str) -> str:
 
 # ---- 1. it is derived from the curve, not typed in -------------------------
 print("1. where the limit comes from:")
-setter = code_only(CPP[CPP.index("void MountMotion::setLookAtSubject("):])
+setter = code_only(CPP[CPP.index("void MountMotion::_blendFrom("):])
 setter = setter[:setter.index("\n}\n")]
 assert "_la_blend_accel = LOOK_AT_ACCEL_HEADROOM * 6.0f * travel" in setter, \
     "the acceleration limit is not derived from the blend's own curve; a fixed\n" \
@@ -108,11 +108,12 @@ print("   bounds the braking curve and the stepper together     OK")
 
 # ---- 3. cleared with the blend ---------------------------------------------
 print("\n3. when no switch is running:")
-assert "_la_blend_accel = 0.0f;" in setter, \
-    "a first selection leaves the previous switch's acceleration limit in place"
+take = code_only(CPP[CPP.index("void MountMotion::_takeHead("):])
+assert "_la_blend_accel = 0.0f;" in take[:take.index("\n}\n")], \
+    "a head taken over leaves the previous switch's acceleration limit in place"
 assert "_la_blend_accel = 0.0f;" in clear_la_body(CPP), \
     "dropping the subject leaves the limit behind"
-print("   cleared on first selection and on deselect            OK")
+print("   cleared when the head is taken over and on deselect   OK")
 
 # ---- 4. the numbers across the range ---------------------------------------
 print("\n4. what it actually does:")

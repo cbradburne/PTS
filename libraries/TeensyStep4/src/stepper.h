@@ -33,6 +33,18 @@ namespace TS4
         void stopAsync();
         void stop();
 
+        // From whatever speed the motor has: to `target`, no faster than v
+        // (steps/s), changing speed at a (steps/s²), and stand still exactly
+        // there; or just come to rest at a.  Not limited by setMaxSpeed() and
+        // setAcceleration().
+        void glideTo(int32_t target, float v, float a) { startGlide(target, v, a, false); }
+        void glideStop(float a) { startGlide(0, 1.0f, a, true); }
+
+        // The speed now, steps/s, signed; 0 when the motor stands still.
+        float getSpeed() const { return currentSpeed(); }
+
+        // Up to this speed a glide starts and stops without a ramp, steps/s.
+        static constexpr float startSpeed() { return V_START; }
 
 
         int32_t vMax = vMaxDefault;

@@ -154,17 +154,22 @@ aimnow = body(CPP, "void MountMotion::_laAimNow(")
 assert "aimFixAt(_la_fix, cx, &fp, &ft);" in aimnow, "tracking ignores the subject's miss"
 assert "aimFixAt(_la_blend_from_fix, cx, &fp, &ft);" in aimnow, \
     "a switch leaves its old subject without that subject's miss — a step at the start"
-assert "_subjectAim(cx_now, &pan_deg_now, &tilt_deg_now);" in body(CPP, "bool MountMotion::startLookAtMove("), \
+assert "_subjectAim(cx, &pan_deg, &tilt_deg);" in body(CPP, "bool MountMotion::_swingToSubject(") and \
+       "if (_swingToSubject()) {" in body(CPP, "bool MountMotion::startLookAtMove("), \
     "the pre-aim — the reported jump — aims without the miss"
 assert "_subjectAim(cx, &pan_deg, &tilt_deg);" in body(CPP, "bool MountMotion::aimAtSubject("), \
     "a parked switch aims without the miss"
 sub = body(CPP, "void MountMotion::_subjectAim(")
 assert "aimFixAt(_la_fix, cx, &fp, &ft);" in sub, "_subjectAim leaves the miss out"
 setter = body(CPP, "void MountMotion::setLookAtSubject(")
-assert "aimFixAt(from_fix, cx, &fp, &ft);" in setter and "aimFixAt(fix, cx, &fp, &ft);" in setter, \
+blend  = body(CPP, "void MountMotion::_blendFrom(")
+assert "aimFixAt(from_fix, cx, &fp, &ft);" in blend and "_subjectAim(cx, &pan_b, &tilt_b);" in blend, \
     "a switch's length is measured without the misses it will actually fly"
-assert "_la_fix        = fix;" in setter and "_la_blend_from_fix = from_fix;" in setter
-assert "_laSubjectNow(&from_x, &from_y, &from_z, &from_fix);" in setter
+assert "_la_fix        = fix;" in setter and "_la_blend_from_fix = from_fix;" in blend
+assert "_laSubjectNow(&from_x, &from_y, &from_z, &from_fix);" in setter and \
+       "_blendFrom(from_x, from_y, from_z, from_fix);" in setter
+assert "_subjectAim(cx, &pan_b, &tilt_b);" in body(CPP, "void MountMotion::_takeHead("), \
+    "a head the tracker takes over is judged on the subject, or off it, without the miss"
 now = body(CPP, "void MountMotion::_laSubjectNow(")
 assert "if (fix) *fix = _la_fix;" in now and "if (fix) *fix = SubjectAimFix();" in now, \
     "a switch from a settled subject or from mid-blend picks up the wrong miss"

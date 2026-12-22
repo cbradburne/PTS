@@ -72,25 +72,32 @@ print("   _updateLookAt follows the blended angle            OK")
 print("\n3. when it arms:")
 setter = CPP[CPP.index("void MountMotion::setLookAtSubject("):]
 setter = setter[:setter.index("\n}\n")]
-assert "subject_id != _la_subject_id" in setter, \
-    "re-selecting the SAME subject would start a blend from itself"
-assert "_la_subject_id != 0xFF" in setter, \
-    "the first selection would blend from a subject that was never set"
+assert "if (tracking_now && subject_id == _la_subject_id &&" in setter and \
+       setter.index("memcmp(&fix, &_la_fix, sizeof(fix)) == 0) return;") < setter.index("bool switching"), \
+    "re-selecting the SAME subject gives up the switch to it, or starts another"
+assert "const bool switching = (tracking_now && _hasHead() && _la_subject_id != 0xFF);" in setter, \
+    "the first selection would blend from a subject that was never set, or one\n" \
+    "    the head is not on"
 assert "_look_at_mode &&" in setter, "the blend can arm with look-at disabled"
-assert "if (!switching) {" in setter and \
-       re.search(r"_la_blend_ms\s*=\s*0;", setter), \
-    "a first selection does not cancel any previous blend"
-# and it must drop the blend's speed cap with it, or the next non-blended aim
-# would run under a cap derived from a switch that is over.
-assert re.search(r"_la_blend_brake\s*=\s*0\.0f;", setter), \
-    "a first selection leaves the previous blend's speed cap in force"
-print("   only when already tracking a DIFFERENT subject     OK")
+# Taken over from the joystick, or from wherever it was left, the head has no
+# subject to blend from: _takeHead() blends from where it points.  Whatever is
+# left of an earlier blend goes, its speed cap with it, or the aim would run
+# under a cap derived from a switch that is over.
+assert "} else if (_tracking() && _ref_set) {" in setter and "_takeHead();" in setter, \
+    "a subject chosen after the joystick does not ease the head to it"
+take = CPP[CPP.index("void MountMotion::_takeHead("):]
+take = take[:take.index("\n}\n")]
+for what, code in (("a first selection", setter), ("a head taken over", take)):
+    assert re.search(r"_la_blend_ms\s*=\s*0;", code), f"{what} does not cancel any previous blend"
+    assert re.search(r"_la_blend_brake\s*=\s*0\.0f;", code), \
+        f"{what} leaves the previous blend's speed cap in force"
+assert "_headAimAngles(&hpan, &htilt);" in take and "_blendFrom(x, y, z, SubjectAimFix());" in take, \
+    "a head taken over is not eased from where it points"
+print("   only when already tracking; the SAME one is left be OK")
 
 # A switch during a switch must continue from where the aim actually is.
-# Written as an if/else since re-acquisition joined it, so match the call
-# rather than the one-line form it used to have.
-assert "_laSubjectNow(&from_x, &from_y, &from_z, &from_fix);" in setter and \
-       "if (switching) {" in setter, \
+assert "if (switching) _laSubjectNow(&from_x, &from_y, &from_z, &from_fix);" in setter and \
+       "_blendFrom(from_x, from_y, from_z, from_fix);" in setter, \
     "a switch mid-blend restarts from the old subject — the aim would snap back"
 # _laSubjectNow now reconstructs that point from the live AIM rather than from
 # a position lerp, so it is still the place the camera is actually looking.
@@ -126,9 +133,11 @@ print("   deselecting cancels it                             OK")
 # twitch.  The old fixed rate survives only as the fallback for a dial with no
 # usable speed in it.  test_look_at_dial.py holds the dial law itself.
 print("\n4. duration:")
-assert "float ms = _switchMs(travel);" in setter, \
+blend = CPP[CPP.index("void MountMotion::_blendFrom("):]
+blend = blend[:blend.index("\n}\n")]
+assert "float ms = _switchMs(travel);" in blend, \
     "the duration no longer comes from the pan/tilt dial"
-assert "if (ms < (float)LOOK_AT_BLEND_MIN_MS) ms = (float)LOOK_AT_BLEND_MIN_MS;" in setter, \
+assert "if (ms < (float)LOOK_AT_BLEND_MIN_MS) ms = (float)LOOK_AT_BLEND_MIN_MS;" in blend, \
     "the duration has no floor — a nudge between two people becomes a twitch"
 sw = CPP[CPP.index("float MountMotion::_switchMs("):]
 sw = sw[:sw.index("\n}\n")]

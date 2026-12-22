@@ -24,6 +24,9 @@ blend still to run — 6.8 s at 180 degrees, plus its settle. The timeout has to
 clear that with room to spare, so it only fires if the aim genuinely cannot
 converge, and it says so in the log when it does.
 
+test_look_at_run.py runs such a move, with a switch just before the end of the
+rail, at a fast dial and at the slowest.
+
 Run directly, or via tools/run_tests.sh with the rest.
 """
 import os, sys, pathlib, re
@@ -50,7 +53,7 @@ print("1. what ends a look-at move:")
 upd = code_only(CPP[CPP.index("    if (check_slider_arrival) {"):])
 upd = upd[:upd.index("\n}\n")]
 
-assert "!_stepper[AXIS_SLIDER]->isMoving && sl_err <= GOTO_ARRIVE_STEPS" in upd, \
+assert "if (_glide[AXIS_SLIDER].stage == Glide::NONE) {" in upd, \
     "the slider-arrival test itself has changed; re-read this file"
 assert "bool aim_there" in upd and "bool blending" in upd, \
     "the move still ends on slider arrival alone, so a switch that is still\n" \

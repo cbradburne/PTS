@@ -39,6 +39,12 @@
 #else
   #include "shared/clock_window.h"
 #endif
+// How fast each axis of a move goes, from whatever it is doing when it is asked.
+#if __has_include("../shared/move_plan.h")
+  #include "../shared/move_plan.h"
+#else
+  #include "shared/move_plan.h"
+#endif
 
 // ---------------------------------------------------------------------------
 // Default StallGuard thresholds — also used in EepromConfig initialisation
@@ -58,13 +64,7 @@ constexpr uint8_t DEFAULT_STALL_THRESHOLD[4] = { 100, 100, 80, 80 };
 // 5000 µsteps ≈ 1.17° (pan/tilt at 256µstep, 15:1 gear, 0.9°/step).
 #define LOOK_AT_KP_STEPS  5000.0f
 
-// How long (ms) to maintain reduced slew acceleration after a mid-move subject
-// switch.  The grace period ensures the accel stays gentle even as the error
-// shrinks below the KP threshold during the reposition.  2 s covers a ~1.5 s
-// ramp at LOOK_AT_SLEW_ACCEL_FACTOR=0.10 with margin.
-#define LOOK_AT_SLEW_DURATION_MS  2000
-
-// How long the gentle slew cap outlasts the BLEND, once one is running.
+// How long the gentle slew cap outlasts the BLEND.
 //
 // The cap is a step, not a ramp: when the grace expires _driveTowardTarget()
 // goes from LOOK_AT_SLEW_BRAKE_FACTOR to LOOK_AT_BRAKE_FACTOR, which is a 67%
@@ -353,10 +353,15 @@ public:
     // Motion control
     // -----------------------------------------------------------------------
 
+    // Every command below takes an axis over at the speed it has: nothing is
+    // stopped dead to be started again.
+
     // Continuous jog.  velocities are normalised [-1000, +1000].
     // Zero on all axes = stop jogging.
     // pt_preset (1-4): speed preset for PAN/TILT axes.
     // sz_preset (1-4): speed preset for SLIDER/ZOOM axes.
+    // A move to a position under way is abandoned by pan, tilt or the slider,
+    // and comes to rest; the zoom alone is taken out of it and the rest finishes.
     void jog(int16_t pan, int16_t tilt, int16_t slider, int16_t zoom,
              uint8_t pt_preset = 2, uint8_t sz_preset = 2);
 
@@ -368,41 +373,38 @@ public:
     // Slider/zoom-only jog — drives slider and zoom only, leaving pan/tilt
     // untouched.  Used when CV tracking owns pan/tilt and the operator wants
     // joystick control of the slider simultaneously (axis_mask = 0x0C).
-    // Both: a move to a position under way (STATE_MOVING_TO_POS) is dealt with
-    // as jog() deals with it — abandoned, every axis it left turning stopped.
+    // Both keep jog()'s rules for a move under way.
     void jogSliderZoom(int16_t slider, int16_t zoom, uint8_t sz_preset = 2);
 
-    // Move only the slider to an absolute step position using an individual
-    // moveAsync() call — does NOT use the stepper group and does NOT cancel
-    // any pan/tilt jog that is already running.
+    // Move only the slider to an absolute step position.  Does NOT cancel any
+    // pan/tilt jog that is already running.
     void moveSliderTo(int32_t target, uint8_t sl_preset = 2);
 
+    // Every axis to a position, landing together (sync), from rest or on top of
+    // whatever is running: a second recall blends out of the first.
     void moveTo(int32_t pan, int32_t tilt, int32_t slider, int32_t zoom,
                 uint8_t pt_preset, uint8_t sl_preset = 0, bool sync = true);
 
-    // Relative move — deltas are in logical step space (same frame as moveTo).
-    // Converts current physical positions back to logical before adding deltas,
-    // so orientation inversion is not applied twice.
+    // Relative move — deltas are in logical step space (same frame as moveTo),
+    // from where each axis stands, or would come to rest if it is moving.
     void moveRel(int32_t d_pan, int32_t d_tilt, int32_t d_slider, int32_t d_zoom,
                  uint8_t pt_preset, uint8_t sl_preset = 0);
 
-    // Immediate halt — decelerates as fast as possible.
+    // Stop everything: moves to a position ease to rest, sticks' axes stop.
     void stopAll();
 
     // Hard stop — no deceleration.  Use for E-STOP only.
     void emergencyStop();
-
-    // Smooth mid-move retarget — update the stepper group target without
-    // stopping first.  Safe to call while STATE_MOVING_TO_POS.
-    // If the mount is not moving the call is equivalent to moveTo().
-    void retargetTo(int32_t pan, int32_t tilt, int32_t slider, int32_t zoom,
-                    uint8_t pt_preset, uint8_t sl_preset = 0);
 
     // -----------------------------------------------------------------------
     // Position
     // -----------------------------------------------------------------------
 
     int32_t getPosition(Axis axis) const;
+
+    // Where the axis would come to rest were it to ease off now at that preset,
+    // in logical steps: where it stands, if it stands.
+    int32_t getRestPosition(Axis axis, uint8_t preset) const;
 
     // Zero an axis (sets current position as 0).
     void zeroPosition(Axis axis);
@@ -475,7 +477,7 @@ public:
     // Live position in physical units (pan/tilt: degrees, slider: mm).
     // Zoom has no physical unit — read raw steps from getStatus().pos[AXIS_ZOOM].
     float               positionPhys(uint8_t axis) const;
-    // Bit per axis (0=pan 1=tilt 2=slider 3=zoom): stepper still in motion.
+    // Bit per axis (0=pan 1=tilt 2=slider 3=zoom): turning, or not yet done with a move.
     uint8_t             movingMask() const;
 
     // Print TMC2209 register read-backs to Serial — call after begin()
@@ -513,11 +515,11 @@ public:
                          uint8_t sl_preset, float max_pt_deg_s);
 
     // Point pan/tilt at the current look-at subject from the current slider
-    // position without moving the slider.  Uses a regular moveTo() so the
-    // axes decelerate naturally when they arrive.  Returns false if ref not set.
+    // position without moving the slider: a move to a position, at the pan/tilt
+    // dial.  Returns false if ref not set, or during a limit find.
     bool aimAtSubject(uint8_t pt_preset = 2);
 
-    // Stop the look-at move (decelerates all axes).
+    // Stop the look-at move: the slider eases to rest, jogged axes carry on.
     void stopLookAtMove();
 
     // -----------------------------------------------------------------------
@@ -566,9 +568,9 @@ public:
     uint8_t getLaSubjectId() const { return _la_subject_id; }
     // Dropping the subject cancels any blend with it — otherwise a half-finished
     // ease would still be running when the next subject is chosen.
-    // Drops the subject AND stops pan/tilt if the tracker was driving them —
-    // see MountMotion.cpp. It used to be an inline that only cleared the state,
-    // which left both axes turning.
+    // Drops the subject AND lets go of pan/tilt if the tracker was driving them
+    // — see MountMotion.cpp. It used to be an inline that only cleared the
+    // state, which left both axes turning.
     void    clearLaSubject();
     // Look-at mode itself, not merely "a subject id is set".  The subject id
     // persists across a mode change, so it cannot stand in for the mode: a
@@ -651,39 +653,48 @@ private:
     static volatile bool _stall_isr_fired;
     static void _diag_isr()  { _stall_isr_fired = true; }
 
-    // Jog state
-    int16_t         _jog_vel[4];
-    int8_t          _jog_dir[4];    // -1, 0, +1 — direction currently passed to rotateAsync
-    uint8_t         _jog_preset[4]; // preset index active when rotateAsync() was last called
-    bool            _jogging;
-    uint32_t        _jog_last_ms;   // millis() of the last jog() call (watchdog)
+    // Who moves an axis: see the section of that name in the .cpp.
+    //
+    // A stick.  What it asks for (physical direction), the way the rotation
+    // under it was started (0: there is none), its preset, whether the axis was
+    // faster than that then, and when it was last heard.
+    int16_t         _jog_vel[4]    = {};
+    int8_t          _jog_dir[4]    = {};
+    uint8_t         _jog_preset[4] = {};
+    bool            _jog_fast[4]   = {};
+    uint32_t        _jog_ms[4]     = {};
 
-    // Smooth direction-reversal: when direction changes, the axis soft-stops
-    // first, then _updateJog() starts the new direction once isMoving is false.
-    int8_t          _pending_dir[4];        // queued new direction (0 = none)
-    uint8_t         _pending_preset[4];
-    float           _pending_spd_factor[4];
+    // A move to a position.
+    struct Glide {
+        enum Stage : uint8_t {
+            NONE,         // no move, or it stands on its target
+            STOPPING,     // coming to rest, to set off for the target from there
+            SLOWING,      // still faster than v: then on at the rate it lands at
+            GOING,        // the library has all it needs
+        };
+        Stage       stage   = NONE;
+        uint8_t     starts  = 0;      // times it was set off again from a standstill
+        int32_t     target  = 0;      // physical steps
+        float       v       = 0.0f;   // no faster than this, steps/s
+        float       v_full  = 1.0f;   // its preset, steps/s and steps/s²
+        float       a_full  = 1.0f;
+        float       land_s  = 0.0f;   // the whole move lands so long after sent_ms;
+        uint32_t    sent_ms = 0;      //   0: each axis as soon as it can
+    };
+    Glide           _glide[4];
 
-    // GOTO state — velocity-controlled P-loop (rotateAsync + overrideSpeed)
-    int32_t         _goto_target[4];
-    bool            _has_goto_target;
-    int8_t          _goto_dir[4];         // current rotateAsync direction per axis (0=stopped)
-    // An axis the operator has taken over by jogging while a goto is running.
-    // _updateGoto() skips it entirely — without this it would fight the jog,
-    // because its restart branch relaunches any axis whose _goto_dir is 0 while
-    // the target error is large, which is exactly what a jog creates.
-    bool            _goto_axis_released[4] = { false, false, false, false };
-    uint32_t        _goto_max_spd_st[4];  // ceiling speed set for each axis (µsteps/s)
-    uint32_t        _goto_accel_st[4];    // acceleration for each axis (µsteps/s²)
-    float           _goto_decel_dist[4];  // effective P-controller decel window (µsteps),
-                                          // capped to move distance so short moves start fast
+    // The look-at tracker is turning this axis (pan and tilt only).
+    bool            _la_driving[4] = {};
+
+    // The rate of the preset the axis moves at, steps/s²: what it comes to rest
+    // at when its move is given up.
+    float           _rest_acc[4]   = { 1.0f, 1.0f, 1.0f, 1.0f };
 
     // ── v2 Look-at state ────────────────────────────────────────────────────
     float           _la_subject_x;         // 3D subject coords (mm)
     float           _la_subject_y;
     float           _la_subject_z;
     float           _la_max_steps_s[2];    // max speed per axis: [0]=pan, [1]=tilt (µsteps/s)
-    int8_t          _la_pt_dir[2];         // current rotateAsync direction: PAN[0], TILT[1]
     uint32_t        _la_last_update_ms;    // timestamp of last look-at controller tick
     uint8_t         _la_subject_id;        // currently tracked subject slot (0xFF = none)
     bool            _look_at_mode = false;  // set by setLookAtMode() / EEPROM load
@@ -693,6 +704,7 @@ private:
     float           _la_blend_from[3] = { 0.f, 0.f, 0.f };
     uint32_t        _la_blend_start_ms = 0;
     uint32_t        _la_blend_ms       = 0;
+    uint32_t        _la_blend_wait_ms  = 0;   // and its turn sets off so long after its start
     // Speed cap for the duration of a blend, as a fraction of the look-at max —
     // derived from the blend's own peak rate so the camera can actually follow
     // the curve.  0 when no blend is running.
@@ -700,6 +712,10 @@ private:
     // Peak acceleration this switch's curve actually asks for, deg/s^2,
     // with headroom.  0 = no switch running, so the fixed geometry governs.
     float           _la_blend_accel    = 0.0f;
+    // The speed pan and tilt had when the switch began, deg/s over what the point
+    // it leaves from asks of them, and how long it takes to run out.
+    float           _la_run_on[2]      = { 0.0f, 0.0f };
+    uint32_t        _la_run_on_ms      = 0;
 
     // The subject's sighting miss, and the one belonging to the point the
     // running blend started from (none when that was where the camera already
@@ -735,10 +751,20 @@ private:
 
     // Smoothstep progress through the running blend, 0..1 (1 = finished).
     float    _laBlendPhase() const;
+    // How far each deg/s the head had carries it off that curve (_la_run_on).
+    float    _laRunOn(float e) const;
 
     // Where the head is actually pointing right now, world frame.  The inverse
     // of the target arithmetic in _updateLookAt().
     void     _headAimAngles(float *pan_deg, float *tilt_deg) const;
+    void     _headSpeed(float *pan_dps, float *tilt_dps) const;
+
+    // The tracker has pan and tilt; it takes them, from whoever had them; and it
+    // eases the aim across from one point to the subject.
+    bool     _hasHead() const;
+    void     _takeHead();
+    void     _blendFrom(float from_x, float from_y, float from_z,
+                        const SubjectAimFix &from_fix);
 
     // A point that would be looked at from (wx,wy) at these angles and this
     // horizontal range.  One copy, because two callers need it and a third
@@ -758,8 +784,8 @@ private:
     ClockWindow     _la_slew_grace;
 
     // Pre-aim phase: pan/tilt settle to start position before slider moves
-    int32_t         _la_pre_aim_pan_tgt;   // target step for pre-aim
-    int32_t         _la_pre_aim_tilt_tgt;
+    bool            _swingToSubject();
+    int32_t         _la_stored_s_start = 0;  // where the slider sets off from (phys steps)
     int32_t         _la_stored_s_end;      // slider destination (phys steps, orientation applied)
     uint8_t         _la_stored_sl_preset;  // slider preset to use after pre-aim
 
@@ -786,24 +812,40 @@ private:
     // Helpers
     // -----------------------------------------------------------------------
 
-    void     _applyPreset(uint8_t pt_preset, uint8_t sl_preset);
-    // Sync scale per axis: the fraction of its PRESET speed this move wants.
-    //
-    // The motor's max speed is always the preset.  Synchronisation lives here
-    // and is folded into overrideSpeed()'s factor instead, so a retarget never
-    // has to touch a turning motor — it changes numbers and _updateGoto()
-    // applies them on its next tick, which is what retargetTo() always claimed
-    // to do.  Setting a new max mid-move needs rotateAsync() to take effect,
-    // and rotateAsync() takes a POSITIVE max here (direction is carried by
-    // overrideSpeed's sign), so calling it on an axis travelling negative would
-    // fling it the other way until the next tick corrected it.
-    float    _goto_spd_scale[4] = { 1.f, 1.f, 1.f, 1.f };
+    const SpeedPreset &_presetOf(int i, uint8_t pt_preset, uint8_t sl_preset) const;
+    void     _takeAxis(int i);
+    bool     _atEnd(int i, int dir, int32_t margin) const;
+
+    // Sticks.  mask: the axes their sender has sticks for.
+    void     _jogAxes(uint8_t mask, const int16_t sent[4], uint8_t pt_preset,
+                      uint8_t sz_preset);
+    int16_t  _asked(int i, int16_t stick, uint8_t preset) const;
+    void     _jogAxis(int i, int16_t stick, uint8_t preset);
+    bool     _sticksHeld() const;
+    void     _watchSticks();
+    void     _guardEnds();
+
+    // Moves to a position.
+    void     _send(uint8_t mask, const int32_t target[4], uint8_t pt_preset,
+                   uint8_t sl_preset, bool together);
+    void     _sendSlider(int32_t target, uint8_t sl_preset);
+    AxisMove _whereItIs(int i, int32_t target, float v_full, float a_full) const;
+    void     _setOff(int i, const AxisMove &m);
+    void     _watchGlides();
+    bool     _gliding() const;
+    float    _roomAhead(int i, float speed) const;
+    int32_t  _restPos(int i, uint8_t pt_preset, uint8_t sl_preset) const;
+    int32_t  _easeToRest(int i);
+    void     _dropMove();
+
+    // The look-at tracker.
+    bool     _tracking() const;
+    void     _stopTracker();
+
     int16_t  _applyOrientation(Axis axis, int16_t velocity) const;
     int32_t  _applyOrientationPos(Axis axis, int32_t target) const;
     bool     _checkStall(Axis axis);
     void     _clampToLimits(int32_t &target, Axis axis) const;
-    void     _updateJog();
-    void     _updateGoto();                                // velocity P-loop for position moves
     // Write SGTHRS for one leg of a limit find, compensating for the rail's
     // slope.  Direction is the PHYSICAL sense the leg travels in.
     void     _applyStallThreshold(Axis axis, bool phys_positive);
@@ -830,9 +872,6 @@ private:
     // the slider by hand and there is no commanded destination to arrive at.
     void     _updateLookAt(bool check_slider_arrival = true);
     void     _updatePreAim();                             // v2: wait for pre-aim to settle, then start slider
-    // What a slide (a look-at move with no subject) stops before it starts:
-    // everything emergencyStop() would, except axes being jogged — see the .cpp.
-    void     _stopForSlide();
     void     _driveTowardTarget(int axis, int32_t target, float max_steps_s); // v2: P-follower for one axis
     void     _setFlag(uint8_t flag)   { _flags |= flag; }
     void     _clearFlag(uint8_t flag) { _flags &= ~flag; }

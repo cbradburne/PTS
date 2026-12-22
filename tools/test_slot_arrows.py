@@ -15,8 +15,8 @@ recall, with no joystick involved.
 
 The movement was the visible half. The damaging half was that it left the mount
 in a different state each time the recall arrived — jogging or not, depending on
-how long the button was held — and the firmware chooses moveTo() or
-retargetTo() on exactly that state. Two presses of one slot could take different
+how long the button was held — and the firmware then chose between two ways of
+moving on exactly that state. Two presses of one slot could take different
 code paths, which is what made the zoom fault look like it could not be a goto.
 
 Run directly, or via tools/run_tests.sh with the rest.

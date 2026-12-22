@@ -1,169 +1,204 @@
-"""A jog must never orphan a goto axis mid-flight.
+"""A stick or a tracker during a recall: what it takes over, and what the rest does.
 
-On the rig on 2026-08-19: pan was nudged 10 degrees with Move, the zoom control
-was held before the nudge finished, and pan ran 59 degrees and was still turning
-4.5 seconds later. It stopped only because the next MOVE_REL happened to re-plan
-it. Releasing the zoom did nothing.
+Twice an axis was left turning because somebody jogged another one.
 
-The mechanism is structural, not arithmetic:
+On 2026-08-19 pan was nudged 10 degrees with Move, the zoom control was held
+before the nudge had finished, and pan ran 59 degrees and was still turning 4.5
+seconds later.  And on 2026-12-21, in simulation: a tracker (the PC app's CV
+Track, the multicam tracker) jogs pan and tilt only, axis mask 0x03, and the PC
+app's stick jogs slider and zoom only, 0x0C, while CV Track has the head; either
+one landing during a recall left the other two axes turning.  A person picked
+while that camera was still travelling sent its slider past both ends of the rail.
 
-  moveTo() starts each axis with an UNBOUNDED rotateAsync(). Nothing in the
-  motor stops at the target — _updateGoto()'s P-loop watches the error and calls
-  stopAsync() on arrival. That is the only code that ever parks a goto axis.
+Both were the same fault.  A move started every axis turning with no end, one
+function stopped them at the target, and it ran only while the mount's state was
+"moving to a position", which a jog takes away.  Now a move's end is the step
+library's business, whatever the state, and an axis nobody takes over eases to
+rest or arrives.
 
-  update() calls _updateGoto() only in STATE_MOVING_TO_POS.
+  a stop, of any kind      asks for nothing: the recall arrives, on time
+  a stick barely off its   asks for less than a step a second, which is nothing:
+  centre                   the same.  (The senders count from 0 at the edge of the
+                           dead zone.  It stopped every axis dead, from 33 mm/s.)
+  the zoom alone           is handed over, and the rest of the move arrives
+  pan, tilt or the slider  abandons the recall: the axis is the stick's (or the
+                           tracker's) and the others ease to rest
+  the slider alone         sent somewhere while a tracker has the head: arrives
 
-  jog() set _state = STATE_JOGGING for any jog at all, including a zoom-only
-  one. From that moment _updateGoto() was never called again, so pan kept the
-  rotation it was given and no watchdog covered it: both jog paths only stop
-  axes with _jog_dir[] set, and a goto axis has _goto_dir[] instead.
+played on the mount's own motion code, over both step libraries, with and without
+the pass of loop() that takes 45 ms, and with stops that ramp down; and on the
+code of before, which must run away.  Random sequences of all this are in
+tools/test_motion_random.py.
 
-jog() already had exactly this guard for STATE_LOOK_AT_MOVE — with a comment
-explaining this failure — but the goto path never got it. That comment even
-lists GOTO among the "self-terminating" motions, which is true only while
-_updateGoto() is still being called.
-
-The second half is ownership. Releasing an axis to the jog cannot be done by
-clearing _goto_dir: _updateGoto()'s restart branch relaunches any axis whose
-_goto_dir is 0 while the target error is large, which is what a jog creates. It
-would drive the axis back as fast as the operator jogged it away.
-
-Run directly, or via tools/run_tests.sh with the rest.
+Skips cleanly with no C++ compiler.  Run directly, or via tools/run_tests.sh.
 """
-import os, sys, pathlib, re
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-REPO = pathlib.Path(__file__).resolve().parent.parent
+import pathlib
+import shutil
+import tempfile
 
-CPP = (REPO / "firmware/teensy41_mount/MountMotion.cpp").read_text()
-HDR = (REPO / "firmware/teensy41_mount/MountMotion.h").read_text()
+from mount_motion_rig import CXX, LIB_NAME, LIBS, build, build_both, old_motion, run_all
 
+if not CXX:
+    print("no C++ compiler — skipping the mount's motion code.")
+    print("\nALL CHECKS PASSED")
+    raise SystemExit(0)
 
-def func(name: str) -> str:
-    i = CPP.index(f"void MountMotion::{name}(")
-    j = CPP.index("\n}", i)
-    return CPP[i:j]
+MAIN = r'''
+#include "rig.h"
+static double GAP = 0;
+struct Mount : Rig { Mount() : Rig(0, RAIL_MM, 100, 1000) { gap = GAP; } };
 
+int main(int, char **argv) {
+    GAP = atof(argv[1]);
+    // Every one starts with the same recall and lets it run for 2 s: 30 degrees of
+    // pan, 10 of tilt, to 500 mm and to 7000 on the zoom, at preset 4.  10.9 s.
+    auto part = [](Mount &r) { r.recall(30, 10, 500, 7000, 4); r.run(2); };
+    { Mount r; part(r); r.show("two seconds in"); const double t = r.settle(30); r.show("left alone", t); }
 
-JOG, UPDATE, UPD = func("jog"), func("_updateGoto"), func("update")
+    // Stops.
+    { Mount r; part(r); r.m->jogPanTilt(0, 0, 4); const double t = r.settle(30); r.show("a tracker's stop", t); }
+    { Mount r; part(r); r.m->jogSliderZoom(0, 0, 4); const double t = r.settle(30); r.show("a slider/zoom stop", t); }
+    { Mount r; part(r); r.m->jog(0, 0, 0, 0, 1, 1); const double t = r.settle(30); r.show("a joystick's stop", t); }
+    { Mount r; part(r); r.run(30, [&] { r.m->jog(0, 0, 0, 0, 2, 3); }); r.show("stops all the way"); }
+    { Mount r; part(r); r.m->jog(1, -1, 19, -3, 1, 1); r.run(0.15); r.show("a hair of stick, and then"); r.m->jog(0, 0, 0, 0, 1, 1); const double t = r.settle(30); r.show("a hair of stick", t); }
+    { Mount r; part(r); r.m->jogPanTilt(1, 0, 1); r.m->jogSliderZoom(-19, 3, 1); const double t = r.settle(30); r.show("a hair from a tracker and a slider stick", t); }
 
-# ---- 1. the structural fact that makes this a bug ---------------------------
-print("1. why a stolen state strands the axis:")
-assert re.search(r"if \(_state == STATE_MOVING_TO_POS\) \{\s*\n\s*_updateGoto\(\);", UPD), \
-    "_updateGoto() is no longer gated on STATE_MOVING_TO_POS — re-read this test"
-print("   _updateGoto() runs only in STATE_MOVING_TO_POS      OK")
+    // The zoom alone.
+    { Mount r; part(r); r.run(3, [&] { r.m->jogSliderZoom(0, -900, 4); }); r.m->jogSliderZoom(0, 0, 4); r.show("the zoom let go"); const double t = r.settle(30); r.show("the zoom stick", t); }
+    { Mount r; part(r); r.run(3, [&] { r.m->jog(0, 0, 0, -900, 4, 4); }); r.m->jog(0, 0, 0, 0, 4, 4); r.show("the joystick's zoom let go"); const double t = r.settle(30); r.show("the joystick's zoom", t); }
+    { Mount r; r.nudge(10, 0, 0, 0, 4); r.run(0.5); r.run(4, [&] { r.m->jog(0, 0, 0, 600, 4, 4); }); r.m->jog(0, 0, 0, 0, 4, 4); const double t = r.settle(30); r.show("the 19th of August", t); }
 
-MOVETO = func("moveTo")
-assert "rotateAsync()" in MOVETO, "moveTo no longer starts axes with rotateAsync"
-assert "stopAsync" in UPDATE, "_updateGoto no longer parks arrived axes"
-print("   moveTo starts unbounded; only _updateGoto parks it  OK")
+    // The head.
+    { Mount r; part(r); r.m->jogPanTilt(300, 0, 4); const double t = r.settle(30); r.show("one pan jog", t); }
+    { Mount r; part(r); r.run(28, [&] { r.m->jogPanTilt(60, 0, 4); }); r.show("CV Track all the way"); }
+    { Mount r; part(r); int n = 0;                                      // a pick: the head swings on to them and holds
+      r.run(3, [&] { r.m->jogPanTilt((int16_t)std::max(0, 300 - 8 * n++), 0, 4); });
+      r.m->jogPanTilt(0, 0, 4); const double t = r.settle(30); r.show("a person picked", t); }
+    { Mount r; part(r); r.run(3, [&] { r.m->jog(0, -400, 0, 0, 4, 4); }); r.m->jog(0, 0, 0, 0, 4, 4); const double t = r.settle(30); r.show("the tilt stick", t); }
 
-# ---- 2. a zoom-only jog must not take the state -----------------------------
-print("\n2. zoom-only jog while a goto is running:")
-assert "goto_zoom_only" in JOG, "the goto guard is gone — a zoom nudge will orphan the move"
-m = re.search(r"bool goto_zoom_only = \(_state == STATE_MOVING_TO_POS &&\s*\n\s*"
-              r"pan == 0 && tilt == 0 && slider == 0\);", JOG)
-assert m, "the zoom-only condition changed shape"
-print("   recognised as zoom-only                            OK")
+    // The slider.
+    { Mount r; part(r); r.run(3, [&] { r.m->jogSliderZoom(-900, 0, 4); }); r.m->jogSliderZoom(0, 0, 4); const double t = r.settle(30); r.show("the slider stick", t); }
 
-# It must join the look-at early-return, which leaves _state alone.
-assert re.search(r"if \(_state == STATE_LOOK_AT_MOVE \|\| _state == STATE_LOOK_AT_PRE_AIM \|\|\s*\n\s*"
-                 r"goto_zoom_only\) \{", JOG), \
-    "the goto case does not share the look-at early-return"
-# and the assignment that caused this must come AFTER that return
-guard_at  = JOG.index("goto_zoom_only) {")
-assign_at = JOG.index("_state       = STATE_JOGGING;")
-assert guard_at < assign_at, "_state = STATE_JOGGING is no longer after the guard"
-print("   returns before _state = STATE_JOGGING              OK")
+    // The slider sent somewhere by itself, a tracker on the head.
+    { Mount r; r.rail(500, 4); r.run(13, [&] { r.m->jogPanTilt(60, 0, 4); }); r.m->jogPanTilt(0, 0, 4); const double t = r.settle(30); r.show("slider-only recall under CV Track", t); }
+    { Mount r; r.slide(500, 4); r.run(13, [&] { r.m->jogPanTilt(60, 0, 4); }); r.m->jogPanTilt(0, 0, 4); const double t = r.settle(30); r.show("a slide under CV Track", t); }
+}
+'''
 
-# ---- 3. the zoom axis is handed over, not fought -----------------------------
-print("\n3. ownership of the zoom axis:")
-assert "_goto_axis_released[4]" in HDR, "the released-axis flag is gone"
-assert "if (goto_zoom_only && zoom != 0) _goto_axis_released[AXIS_ZOOM] = true;" in JOG, \
-    "a zoom jog no longer takes the axis from the goto"
-assert "if (_goto_axis_released[i]) continue;" in UPDATE, \
-    "_updateGoto does not skip released axes — it will fight the jog"
-
-# The skip has to come BEFORE the restart branch, or the restart fires first.
-skip_at    = UPDATE.index("_goto_axis_released[i]")
-restart_at = UPDATE.index("if (_goto_dir[i] == 0) {")
-assert skip_at < restart_at, \
-    "the released check sits after the restart branch — the axis is relaunched anyway"
-print("   released axes skipped before the restart branch    OK")
-
-# A released axis must not keep the move alive forever.
-assert UPDATE.index("_goto_axis_released[i]") < UPDATE.index("any_active = true"), \
-    "a released axis still counts as active — the goto would never complete"
-print("   a released axis does not keep the goto active      OK")
-
-# ---- 4. a jog that DOES take over must cancel, not orphan -------------------
-print("\n4. jogging pan/tilt/slider during a goto:")
-assert "if (_goto_dir[i] != 0 && _jog_vel[i] == 0) _stepper[i]->stopAsync();" in JOG, \
-    "axes the goto left turning are not stopped when a jog takes over"
-assert re.search(r"if \(_state == STATE_MOVING_TO_POS\) \{[\s\S]{0,400}?_has_goto_target = false;", JOG), \
-    "the goto is not cancelled when a jog takes over"
-cancel_at = JOG.index("if (_goto_dir[i] != 0 && _jog_vel[i] == 0)")
-assert cancel_at < assign_at, "the cancel runs after _state changes; it must run before"
-print("   orphaned axes stopped, goto cancelled, before the")
-print("   state changes                                     OK")
-
-# ---- 5. the flag must not leak into the next move ---------------------------
-print("\n5. the released flag is cleared again:")
-starts = CPP.count("if (_jog_dir[i] == 0) _goto_axis_released[i] = false;")
-assert starts == 2, f"expected moveTo and retargetTo to re-claim axes, found {starts}"
-print("   moveTo and retargetTo re-claim un-jogged axes      OK")
-stops = CPP.count("for (int i = 0; i < 4; i++) _goto_axis_released[i] = false;")
-assert stops == 3, \
-    f"expected stopAll, emergencyStop and _stopForSlide to clear, found {stops}"
-slide = CPP[CPP.index("void MountMotion::_stopForSlide("):]
-slide = slide[:slide.index("\n}")]
-assert "for (int i = 0; i < 4; i++) _goto_axis_released[i] = false;" in slide, \
-    "a slide cancels a goto without clearing its released axes"
-print("   stopAll, emergencyStop and _stopForSlide clear     OK")
-
-# ---- 6. the failure, simulated ----------------------------------------------
-# The essential loop: an axis under rotateAsync only stops if the P-loop gets to
-# look at it. Model both policies and show what the operator saw.
-print("\n6. what each policy does to the pan axis:")
-
-STEP_HZ, SPD, TARGET = 1000.0, 53333.0, 21333.0   # from the 19:44:54 plan
+AXES = ("pan", "tilt", "slider", "zoom")
+TARGET = (30, 10, 500, 7000)
+NEAR = (0.0005, 0.0005, 0.0063, 1)                  # a step
 
 
-def run(guard: bool, jog_from=0.2, jog_to=3.0, secs=4.5):
-    """Pan's position over time. The zoom is held from jog_from to jog_to —
-    starting DURING the 0.4 s move, which is the case the operator hit.
-    Returns (final position in steps, whether it ever parked)."""
-    pos, state, dt, t = 0.0, "MOVING_TO_POS", 1.0 / STEP_HZ, 0.0
-    while t < secs:
-        if jog_from <= t < jog_to:
-            # A zoom-only jog packet arrives. Old behaviour took the state for
-            # it; the guard leaves it alone.
-            if not guard:
-                state = "JOGGING"
-        elif state == "JOGGING":
-            state = "IDLE"                 # stick released — jog ends, and the
-                                           # goto is NOT resumed by anything
-        if state == "MOVING_TO_POS":
-            err = TARGET - pos
-            if abs(err) <= 10:
-                return pos, True           # _updateGoto() parks it on arrival
-            pos += SPD * dt
-        else:
-            pos += SPD * dt                # nobody is steering; it just turns
-        t += dt
-    return pos, False
+def check(got, soft):
+    t0 = got["two seconds in"]
+    assert t0["turning"] == 15 and 120 < t0["at"][2] < 200, f"the recall is not under way at 2 s: {t0}"
+
+    def rest(name):
+        d = got[name]
+        assert d["took"] >= 0 and not d["turning"] and d["state"] == 0, f"{name}: something is still moving half a minute later: {d}"
+        return d
+
+    def arrives(d, *axes, name, when=None):
+        for a in axes:
+            i = AXES.index(a)
+            assert abs(d["at"][i] - TARGET[i]) <= NEAR[i], f"{name}: the {a} ends at {d['at'][i]}, the recall's is {TARGET[i]}"
+        if when:
+            assert abs(d["took"] - when) < 0.1, f"{name}: it takes {d['took']:.2f} s, left alone {when:.2f}"
+
+    def eases(d, *axes, name):
+        """Came to rest from where the recall was abandoned: at its preset's rate,
+        which is a share of a second's worth of the speed it had; not dead, and
+        not after turning round."""
+        for a in axes:
+            i = AXES.index(a)
+            on = d["at"][i] - t0["at"][i]
+            speed = (TARGET[i] - (0, 0, 100, 1000)[i]) / 9.9      # what this recall gives the axis
+            stop = speed * speed / 2 / (15, 15, 40, 711)[i]
+            assert 0.75 * stop - NEAR[i] <= on <= 1.25 * stop + 0.05 * speed, \
+                f"{name}: the {a} goes on for {on:.3f} after the recall is abandoned, not about {stop:.3f}: {d}"
+            assert d["turned"][i] == 0, f"{name}: the {a} turns round: {d}"
+
+    alone = rest("left alone")
+    arrives(alone, *AXES, name="a recall left alone")
+    for name in ("a tracker's stop", "a slider/zoom stop", "a joystick's stop", "a hair of stick", "a hair from a tracker and a slider stick"):
+        arrives(rest(name), *AXES, name=name, when=alone["took"])
+        assert max(d / most for d, most in zip(got[name]["rate"], (15, 15, 40))) < 1.3, f"{name}: an axis changes speed harder than its preset: {got[name]}"
+    d = got["stops all the way"]
+    assert not d["turning"] and d["state"] == 0, f"stops all the way: {d}"
+    arrives(d, *AXES, name="stops all the way")
+
+    for name, let_go in (("the zoom stick", "the zoom let go"), ("the joystick's zoom", "the joystick's zoom let go")):
+        d = rest(name)
+        arrives(d, "pan", "tilt", "slider", name=name, when=alone["took"])
+        ran = got[let_go]["at"][3] - d["at"][3]
+        assert d["at"][3] < t0["at"][3] - 500 and 0 <= ran <= (400 if soft else 10), \
+            f"{name}: the zoom ends at {d['at'][3]:.0f}; it was at {t0['at'][3]:.0f}, and let go at {got[let_go]['at'][3]:.0f}"
+    d = rest("the 19th of August")
+    assert abs(d["at"][0] - 10) <= NEAR[0] and d["hi"][0] <= 10 + NEAR[0], f"a zoom held during a nudge of 10 degrees: the pan goes to {d['hi'][0]} and ends at {d['at'][0]}"
+    assert d["at"][3] > 1500, f"a zoom held during a nudge does not zoom: {d}"
+
+    # One jog and then silence: half a second at 0.3 of the stick, and the watchdog.
+    d = rest("one pan jog")
+    assert 0.1 < d["at"][0] - t0["at"][0] < 3, f"one pan jog: the pan goes on for {d['at'][0] - t0['at'][0]:.2f} degrees"
+    eases(d, "tilt", "slider", "zoom", name="one pan jog")
+    d = got["CV Track all the way"]
+    assert d["turning"] == 1 and d["at"][0] > t0["at"][0] + 1, f"the head is the tracker's and nothing else moves: {d}"
+    eases(d, "tilt", "slider", "zoom", name="CV Track all the way")
+    d = rest("a person picked")
+    assert d["at"][0] > t0["at"][0] + 1, f"the pick does not turn the head: {d}"
+    eases(d, "tilt", "slider", "zoom", name="a person picked")
+    d = rest("the tilt stick")
+    assert d["at"][1] < t0["at"][1] - 1, f"the stick does not turn the tilt: {d}"
+    eases(d, "pan", "slider", "zoom", name="the tilt stick")
+    d = rest("the slider stick")
+    assert (100 if soft else 120) < d["at"][2] < 140 and d["turned"][2] == 1, f"the stick, 3 s, turns the slider round and pulls it back: it ends at {d['at'][2]} mm"
+    eases(d, "pan", "tilt", "zoom", name="the slider stick")
+
+    for name in ("slider-only recall under CV Track", "a slide under CV Track"):
+        d = rest(name)
+        arrives(d, "slider", name=name)
+        assert d["at"][0] > 1, f"{name}: the tracker does not turn the head: {d}"
+        assert d["turned"][2] == 0 and d["hi"][2] <= 500.007, f"{name}: the slider does not go straight there: {d}"
 
 
-for guard, label in ((False, "before"), (True, "after ")):
-    pos, parked = run(guard)
-    deg = pos * 0.00046875
-    print(f"   {label}: {'parked at target' if parked else 'STILL TURNING'}"
-          f" — {pos:8.0f} steps ({deg:5.1f} deg), target {TARGET*0.00046875:.1f} deg")
+TMP = pathlib.Path(tempfile.mkdtemp(prefix="jogduring-"))
+try:
+    exe = build_both(TMP, "jogs", MAIN)
+    soft = build(TMP, "jogs-soft", MAIN, "-DTS3_SOFT_STOP=1")
+    old_tree = old_motion(TMP)
+    kinds = [(f"{LIB_NAME[lib]}, " + ("with 45 ms passes of loop()" if gap else "loop() every ms"), exe[lib], gap, False)
+             for lib in LIBS for gap in (0, 0.045)] + [("TeensyStep 3, stops that ramp down (TS3_SOFT_STOP=1)", soft, 0, True)]
+    jobs = [(program, gap) for _, program, gap, _ in kinds]
+    if old_tree:
+        jobs.append((build(TMP, "jogs-old", MAIN, tree=old_tree), 0))
+    answers = run_all(jobs)
 
-pos_before, parked_before = run(False)
-pos_after,  parked_after  = run(True)
-assert not parked_before, "the simulation no longer reproduces the fault"
-assert parked_after, "the guard does not let the goto finish"
-assert pos_before > TARGET * 2, "the runaway should be far past the target"
-print("   the guard is what stops it                        OK")
+    print("a recall of all four axes, 2 s in, meets:")
+    for (what, _, _, ramp), got in zip(kinds, answers):
+        check(got, ramp)
+        print(f"   {what}   OK")
+    print("      a stop of any kind, or a hair of stick: it arrives, all four axes, on time\n"
+          "      the zoom's stick: the zoom is the stick's, the rest arrives, on time\n"
+          "      a tracker, the tilt's or the slider's stick: the others ease to rest\n"
+          "   and under a tracker the slider alone arrives where it is sent")
+
+    print("\nthe code of before 2026-12-21:")
+    if old_tree:
+        old = answers[-1]
+        t_old = old["two seconds in"]
+        for name in ("a tracker's stop", "CV Track all the way", "a person picked"):
+            d = old[name]
+            assert d["turning"] & 4 and d["hi"][2] > 900, f"{name}: the slider no longer runs away: {d}"
+        assert old["the slider stick"]["turning"] & 1, "the slider's stick no longer leaves the pan turning"
+        d = old["a hair of stick, and then"]
+        assert d["rate"][2] > 300 and d["at"][2] - t_old["at"][2] < 1, f"a hair of stick no longer stops the slider dead: {d}"
+        print(f"   a person picked during a recall: the slider is at {old['a person picked']['at'][2]:.0f} mm of an 800 mm\n"
+              "   rail half a minute later, and still going; a stick 2 % off its centre stops the slider\n"
+              f"   dead, at {d['rate'][2]:.0f} mm/s2: these scenes show the faults   OK")
+    else:
+        print("   not in this copy's history: skipped")
+finally:
+    shutil.rmtree(TMP, ignore_errors=True)
 
 print("\nALL CHECKS PASSED")

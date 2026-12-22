@@ -54,24 +54,25 @@ print("   so WHEN it happens is what decides if it shows      OK")
 
 # ---- 2. the grace follows the blend ----------------------------------------
 print("\n2. how long the cap is held:")
-setter = CPP[CPP.index("void MountMotion::setLookAtSubject("):]
+setter = CPP[CPP.index("void MountMotion::_blendFrom("):]
 setter = setter[:setter.index("\n}\n")]
 assert "_la_slew_grace.open(millis(), _la_blend_ms + LOOK_AT_SLEW_SETTLE_MS);" in setter, \
     "the grace is no longer tied to the blend duration"
 print("   blend + settle, not a fixed 2 s                     OK")
 
 # It must be armed AFTER the blend length is known, or it uses a stale value.
-blend_set = setter.index("_la_blend_ms       = (uint32_t)ms;")
+blend_set = setter.index("_la_blend_ms       = _la_blend_wait_ms + (uint32_t)ms;")
 grace_set = setter.index("_la_slew_grace.open(millis(), _la_blend_ms")
 assert blend_set < grace_set, \
     "the grace is armed before _la_blend_ms is computed — it would use the\n" \
     "    PREVIOUS switch's duration"
 print("   armed after the blend length is computed            OK")
 
-# A first selection has no blend to cover and keeps the original fixed grace.
-assert "_la_slew_grace.open(millis(), LOOK_AT_SLEW_DURATION_MS);" in setter, \
-    "a first selection lost its grace entirely"
-print("   a first selection keeps the fixed grace             OK")
+# A subject chosen with none before it used to be chased as a step, under a fixed
+# grace of 2 s.  Since 2026-12-22 the tracker takes the head over with a blend of
+# its own (_takeHead), so there is nothing else to cover.
+assert CPP.count("_la_slew_grace.open(") == 1, "a second grace, of some other length"
+print("   and nothing else opens one                          OK")
 
 # ---- 3. the timing, on the rig's own subjects ------------------------------
 # Subj 2 and Subj 5 as solved on 2026-08-24 after the reference was set.

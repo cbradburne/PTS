@@ -88,7 +88,7 @@ print("   startLookAtMove gets the real ceiling, not 90            OK")
 
 # ---- 3. the blend fits underneath it ---------------------------------------
 print("\n3. the blend's duration:")
-setter = CPP[CPP.index("void MountMotion::setLookAtSubject("):]
+setter = CPP[CPP.index("void MountMotion::_blendFrom("):]
 setter = setter[:setter.index("\n}\n")]
 assert "LOOK_AT_BLEND_FILL" in setter, \
     "the blend no longer sizes itself against the ceiling; a big turn will be\n" \
@@ -106,7 +106,7 @@ sw = CPP[CPP.index("float MountMotion::_switchMs("):]
 sw = re.sub(r"//[^\n]*", "", sw[:sw.index("\n}\n")])
 assert "LOOK_AT_BLEND_MAX_MS" in sw, "the fallback has lost its clamp"
 assert "LOOK_AT_BLEND_MAX_MS" not in code, \
-    "the setter clamps the dial's duration — a slow dial would be sped back up"
+    "_blendFrom clamps the dial's duration — a slow dial would be sped back up"
 print("   the fit is applied after the duration, dial or fallback  OK")
 
 FILL = define("LOOK_AT_BLEND_FILL")

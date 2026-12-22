@@ -82,9 +82,9 @@ print("   both endpoints re-derived each tick, pan wrapped       OK")
 print("\n3. where the geometry lives:")
 n = code_only(CPP).count("atan2f(dx, dz)")
 assert n == 1, f"the pan formula appears {n} times; it should exist once"
-setter = code_only(body("void MountMotion::setLookAtSubject("))
-assert "_aimFrom(from_x, from_y, from_z, wx, wy, &pan_a, &tilt_a);" in setter, \
-    "setLookAtSubject computes the angles by hand again, so the travel it sizes\n" \
+sizer = code_only(body("void MountMotion::_blendFrom("))
+assert "_aimFrom(from_x, from_y, from_z, wx, wy, &pan_a, &tilt_a);" in sizer, \
+    "_blendFrom computes the angles by hand again, so the travel it sizes\n" \
     "    the duration from can drift away from the angles actually flown"
 print("   one _aimFrom(), used by the tracker and the sizer      OK")
 

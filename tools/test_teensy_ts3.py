@@ -13,7 +13,9 @@ on TeensyStep 3; everything else is a copy.
    records what it is told: what each TeensyStep4 call becomes, both ways of
    stopping a rotation (TS3_SOFT_STOP), and the TeensyStep4 rules kept on purpose
    (an override only for a rotation, in whole steps/s; acceleration at most v²/2;
-   settings that wait for the next start).
+   settings that wait for the next start).  And our own additions to TeensyStep4,
+   which every move to a position is made with: glideTo(), glideStop(), getSpeed()
+   and startSpeed().  What they do to a motor is tools/test_glide.py's subject.
 4. The library and the build target: TeensyStep 3.0.0 pinned, `teensyts3` in both
    build scripts.
 
@@ -109,11 +111,12 @@ namespace TeensyStep {
     inline void attachErrFunc(void (*f)(errorCode)) { errFunc = f; calls.push_back("attachErrFunc"); }
     class Stepper {
      public:
-        bool moving = false; int32_t pos = 0;
+        bool moving = false; int32_t pos = 0; float speed = 0;
         Stepper(int s, int d) { calls.push_back("Stepper(" + std::to_string(s) + "," + std::to_string(d) + ")"); }
         Stepper(const Stepper&) = delete;
         static std::string f(float v) { char b[32]; snprintf(b, sizeof b, "%g", v); return b; }
         Stepper& setMaxSpeed(float v)      { calls.push_back("setMaxSpeed(" + f(v) + ")"); return *this; }
+        Stepper& setPullInSpeed(float v)   { calls.push_back("setPullInSpeed(" + f(v) + ")"); return *this; }
         Stepper& setAcceleration(float a)  { calls.push_back("setAcceleration(" + f(a) + ")"); return *this; }
         void setPositionCounter(int32_t p) { calls.push_back("setPositionCounter(" + std::to_string(p) + ")"); pos = p; }
         errorCode moveAbsAsync(int32_t p, float = 0) { calls.push_back("moveAbsAsync(" + std::to_string(p) + ")"); moving = true; return errorCode::OK; }
@@ -121,6 +124,7 @@ namespace TeensyStep {
         errorCode stopAsync()              { calls.push_back("stopAsync()"); return errorCode::OK; }
         void emergencyStop()               { calls.push_back("emergencyStop()"); moving = false; }
         int32_t getPosition() const        { return pos; }
+        float getSpeed() const             { return speed; }
         bool isMoving() const              { return moving; }
     };
 }
@@ -178,7 +182,23 @@ int main() {
     s.stopAsync();                                 step("stop-target");
     s.emergencyStop();                             step("estop");
 
+    // Our own additions.
+    s.setMaxSpeed(-2000); s.setAcceleration(9000); s.rotateAsync();  step("rotate-before-glide");
+    s.glideTo(-4321, 1500.5f, 800.25f);            step("glide");
+    s.overrideSpeed(0.5f);                         step("override-during-glide");
+    s.stopAsync();                                 step("stop-glide");
+    s.glideTo(50, 1500, 800);                      step("glide-again");
+    s.glideStop(612.5f);                           step("glide-stop");
+    s.overrideSpeed(0.5f);                         step("override-during-glide-stop");
+    s.rotateAsync();                               step("rotate-after-glide");
+    s.glideStop(700);                              step("glide-stop-rotation");
     inner(s).moving = false;
+    s.glideStop(700);                              step("glide-stop-idle");
+    inner(s).speed = -1234.5f;
+    printf("speed: %g\n", s.getSpeed());
+    printf("start: %g\n", TS4::Stepper::startSpeed());
+    s.setMaxSpeed(-3000); s.setAcceleration(25000);          // as before them
+
     s.setMaxSpeed(0); s.rotateAsync();             step("rotate-zero-idle");
     s.setMaxSpeed(2000); s.rotateAsync();          step("rotate3");
     s.setMaxSpeed(0); s.rotateAsync();             step("rotate-zero-moving");
@@ -228,7 +248,8 @@ def run(soft):
 hard, soft = run(0), run(1)
 for res in (hard, soft):
     assert res["begin"] == "attachErrFunc", f"begin(): {res['begin']}"
-    assert res["make"] == "Stepper(2,3)", f"construction: {res['make']}"
+    assert res["make"] == "Stepper(2,3) setPullInSpeed(100)", \
+        f"construction: {res['make']} — a motor must start without a ramp up to the speed startSpeed() says"
     assert res["settings"] == "", \
         f"setMaxSpeed()/setAcceleration() acted at once on the motor: {res['settings']} — " \
         "TeensyStep4 kept them for the next start"
@@ -262,6 +283,18 @@ for res in (hard, soft):
         f"a stop during a move to a target: {res['stop-target']} — at that move's own " \
         "deceleration, as TeensyStep4"
     assert res["estop"] == "emergencyStop()", f"emergencyStop(): {res['estop']}"
+    assert res["glide"] == "setMaxSpeed(1500.5) setAcceleration(800.25) moveAbsAsync(-4321)", \
+        f"glideTo() on a rotating motor: {res['glide']}"
+    assert res["override-during-glide"] == "" and res["override-during-glide-stop"] == "", \
+        f"an override changed a glide: {res['override-during-glide']!r}, {res['override-during-glide-stop']!r}"
+    assert res["stop-glide"] == "stopAsync()", f"a stop during a glide: {res['stop-glide']} — at the glide's own rate"
+    assert res["glide-stop"] == "setAcceleration(612.5) stopAsync()" and res["glide-stop-idle"] == "", \
+        f"glideStop(): {res['glide-stop']!r}, on a motor standing still {res['glide-stop-idle']!r}"
+    assert res["glide-stop-rotation"] == "setAcceleration(700) stopAsync()", \
+        f"glideStop() on a rotation: {res['glide-stop-rotation']} — it must ramp down, whatever TS3_SOFT_STOP says"
+    assert res["rotate-after-glide"] == "setMaxSpeed(100000) setAcceleration(9000) rotateAsync(-2000)", \
+        f"a rotation after a glide: {res['rotate-after-glide']}"
+    assert res["speed"] == "-1234.5" and res["start"] == "100", f"getSpeed() {res['speed']}, startSpeed() {res['start']}"
     assert res["rotate-zero-idle"] == "", \
         f"rotateAsync() at speed 0 on a motor standing still did {res['rotate-zero-idle']}"
     assert res["accel-limit"].endswith("setAcceleration(20000) rotateAsync(200)"), \
@@ -276,6 +309,7 @@ for res in (hard, soft):
 print("   rotate, override (whole steps/s, of the starting speed), target,")
 print("   emergency stop, position: as TeensyStep4 did them        OK")
 print("   an override only for a running rotation; settings wait for a start  OK")
+print("   our glideTo, glideStop, getSpeed, startSpeed: TeensyStep 3's own     OK")
 
 # The two ways to stop a rotation.
 assert hard["override-to-zero"] == "emergencyStop()" and hard["stop-rotation"] == "emergencyStop()" \
@@ -312,6 +346,8 @@ props = (REPO / "libraries/TeensyStep/library.properties").read_text()
 assert "name=TeensyStep\n" in props and "version=3.0.0\n" in props, \
     "libraries/TeensyStep is not TeensyStep 3.0.0"
 assert '#include <TeensyStep.h>' in ADAPTER
+assert re.search(r"\bsetPullInSpeed\(100\);", (REPO / "libraries/TeensyStep/src/core/Axis.cpp").read_text()), \
+    "TeensyStep 3's own pull-in speed is no longer the 100 steps/s ts4_on_ts3.h says it is"
 sh = (REPO / "tools/build.sh").read_text()
 bat = (REPO / "tools/build.bat").read_text()
 assert 'teensyts3) echo "$REPO/firmware/teensy41_mount_ts3" ;;' in sh and \

@@ -172,22 +172,15 @@ for d in ("teensy41_mount", "teensy41_mount_ts3"):
         f"{d}: MountMotion.h does not include clock_window.h by both paths (the Teensy builds a copy)"
     assert re.search(r"ClockWindow\s+_la_slew_grace;", h), f"{d}: the slew grace is not a ClockWindow"
     assert "_la_slew_until_ms" not in h + cpp, f"{d}: the slew deadline is still there"
-    sel = body(cpp, "void MountMotion::setLookAtSubject(")
-    first = sel[sel.index("if (!switching) {"):]
-    first = first[:first.index("return;")]
-    assert "if (_state == STATE_LOOK_AT_MOVE || _state == STATE_LOOK_AT_PRE_AIM) {\n" \
-           "            _la_slew_grace.open(millis(), LOOK_AT_SLEW_DURATION_MS);" in first, \
-        f"{d}: a first pick mid-move does not open the 2 s grace"
-    assert "_la_slew_grace.open(millis(), _la_blend_ms + LOOK_AT_SLEW_SETTLE_MS);" in sel, \
+    assert "_la_slew_grace.open(millis(), _la_blend_ms + LOOK_AT_SLEW_SETTLE_MS);" in \
+        body(cpp, "void MountMotion::_blendFrom("), \
         f"{d}: a switch does not hold the grace for the blend and its settling"
-    assert sel.count("_la_slew_grace.open(") == 2, f"{d}: the grace is opened somewhere unexpected"
-    look = body(cpp, "void MountMotion::_updateLookAt(bool check_slider_arrival)")
-    assert "if (_la_slew_grace.is_open(millis())) {" in look, \
-        f"{d}: the look-at's axis coordination does not ask the grace"
+    assert cpp.count("_la_slew_grace.open(") == 1, f"{d}: the grace is opened somewhere unexpected"
     drive = body(cpp, "void MountMotion::_driveTowardTarget(int axis, int32_t target, float max_steps_s)")
     assert "|| _la_slew_grace.is_open(millis());" in drive, \
         f"{d}: the slew caps do not ask the grace"
-    print(f"   {d:18} slew grace: a ClockWindow, opened at both picks, asked twice  OK")
+    assert cpp.count("_la_slew_grace.is_open(") == 1, f"{d}: the grace is asked somewhere unexpected"
+    print(f"   {d:18} slew grace: a ClockWindow, opened by each blend, asked by the caps  OK")
 
 # ---- 3. no deadline anywhere else ------------------------------------------------
 print("\n3. the clock compared with a deadline, anywhere in the firmware:")
