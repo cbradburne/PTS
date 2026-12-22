@@ -12,7 +12,9 @@ shows them.
   2. The Teensy fills the report from it and sends it with every result.
   3. The PC keeps it for the dialog and writes it to comms.log.
   4. The dialog says what each leg did and what to change.
-  5. A 9-byte LIMITS_FOUND (older Teensy firmware) still works, with no readings.
+  5. The dialog is big enough to read it, on any screen.
+
+A 9-byte LIMITS_FOUND (older Teensy firmware) still works, with no readings.
 
 The wire format itself is held by tools/check_protocol.py, which builds the
 message in C and decodes it in Python.
@@ -251,5 +253,53 @@ print("   slider in mm, unrun leg left out, no 65535                   OK")
 
 assert run(Axis.ZOOM, 400, 9200, None) == "", "readings invented for older firmware"
 print("   nothing shown when the mount sends none                     OK")
+
+# ---- 5. and they can be read ----------------------------------------------------
+# The result arrives while the popup is up, and an open window does not grow for a
+# word-wrapped label: the readings got 40 px of the 65 they needed, and the last
+# lines were cut off (seen on the rig, 2026-12-22).
+print("\n5. the popup is big enough for them:")
+from PyQt6.QtWidgets import QLabel
+from ui import ui_scale
+
+
+def cut_off(dlg):
+    """The labels that have less room than their text needs."""
+    return [(lb.height(), lb.heightForWidth(lb.width()), lb.text()) for lb in dlg.findChildren(QLabel)
+            if lb.text() and (lb.height() < lb.heightForWidth(lb.width()) if lb.wordWrap()
+                              else lb.width() < lb.sizeHint().width())]
+
+
+TIMED_OUT = [(P.LIMIT_LEG_TIMEOUT, 480000, 410, 380, 120)] * 2
+SEEN = [(P.LIMIT_LEG_STALL, 1344, P.LIMIT_SG_NONE, 12, 8), (P.LIMIT_LEG_STALL, 17728, 30, 6, 8)]
+for height in (800, 1080, 1440, 2160):                # the screen's, which sets the app's scale
+    ui_scale.init_ui_scale(height)
+    for name, axis, lo, hi, legs, thr in (("the one seen", Axis.ZOOM, -17649, -400, SEEN, 20),
+                                          ("a zoom with no end", Axis.ZOOM, 0, 0, FAILED, 80),
+                                          ("a rail with no end", Axis.SLIDER, 0, 0, TIMED_OUT, 60),
+                                          ("older firmware", Axis.ZOOM, 0, 0, None, 80)):
+        fmm = _MM()
+        fmm.st.last_limit_find = None if legs is None else \
+            P.decode_limits_found(payload(axis, lo, hi, legs, thr)).report
+        dlg = FindLimitsDialog(1, fmm, axis, stall_threshold=thr)
+        dlg.show(); app.processEvents()
+        opened = dlg.height()
+        dlg._on_action(); app.processEvents()
+        fmm.limits_found.emit(1, int(axis), lo, hi); app.processEvents()
+        assert dlg._readings.text() or legs is None, "no readings: this checks nothing"
+        assert not cut_off(dlg), f"{name}, on a screen {height} high: cut off (has, needs, text): {cut_off(dlg)}"
+        if legs is SEEN:
+            assert dlg.height() == opened, \
+                f"the usual result resizes the popup, from {opened} to {dlg.height()}: it should open with room for it"
+        # More than it says today: it grows for that too, and stays so for the next run.
+        dlg._readings.setText("\n".join([dlg._readings.text() or "x"] * 6)); dlg._apply_state(); app.processEvents()
+        grown = dlg.height()
+        assert grown > opened and not cut_off(dlg), f"{name}: the popup does not grow with its text: {opened} to {grown}, {cut_off(dlg)}"
+        dlg._on_action(); app.processEvents()
+        assert dlg.height() == grown, f"the popup shrinks between runs, from {grown} to {dlg.height()}"
+        dlg._running = False; dlg.close()
+ui_scale.init_ui_scale(1080)
+print("   every result in full, on small and big screens              OK")
+print("   it opens with room for the usual one, and grows for more    OK")
 
 print("\nALL CHECKS PASSED")

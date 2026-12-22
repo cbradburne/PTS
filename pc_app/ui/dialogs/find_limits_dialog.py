@@ -27,7 +27,9 @@ from PyQt6.QtGui import QFont
 
 from comms.mount_manager import MountManager
 from comms.protocol import Axis, LIMIT_LEG_NOT_RUN, LIMIT_LEG_STALL, LIMIT_LEG_CAP
+from ui.ui_scale import px, qss
 from ui.widgets.slider_travel_anim import SliderTravelAnim
+from ui.widgets.zoom_travel_anim import ZoomTravelAnim
 
 # The firmware has its own timeout; this only stops the UI sitting on
 # "searching" forever if nothing comes back.  10.5 min covers both ends of a
@@ -35,6 +37,17 @@ from ui.widgets.slider_travel_anim import SliderTravelAnim
 _TIMEOUT_MS = 630_000
 
 _AXIS_NAME = {Axis.SLIDER: "Slider", Axis.ZOOM: "Zoom"}
+
+# Wide enough that what a leg measured reads as one line.
+_WIDTH = 600
+
+
+def _bold(size: int) -> QFont:
+    """In pixels like the rest: a point is a third bigger on Windows than on a Mac."""
+    f = QFont("Arial")
+    f.setPixelSize(px(size))
+    f.setBold(True)
+    return f
 
 
 def _h_rule() -> QFrame:
@@ -57,7 +70,7 @@ class FindLimitsDialog(QDialog):
 
         name = _AXIS_NAME.get(axis, "Axis")
         self.setWindowTitle(f"Find {name} Limits — Camera {mount_id}")
-        self.setMinimumWidth(420)
+        self.setMinimumWidth(px(_WIDTH))
         self._build(name)
 
         self._mm.limits_found.connect(self._on_limits_found)
@@ -72,11 +85,11 @@ class FindLimitsDialog(QDialog):
 
     def _build(self, name: str) -> None:
         vl = QVBoxLayout(self)
-        vl.setSpacing(12)
-        vl.setContentsMargins(16, 16, 16, 16)
+        vl.setSpacing(px(12))
+        vl.setContentsMargins(px(16), px(16), px(16), px(16))
 
         self._heading = QLabel(f"Finding {name} Limits")
-        self._heading.setFont(QFont("Arial", 14, QFont.Weight.Bold))
+        self._heading.setFont(_bold(18))
         vl.addWidget(self._heading)
         vl.addWidget(_h_rule())
 
@@ -85,21 +98,22 @@ class FindLimitsDialog(QDialog):
             "Make sure it is clear to move along its whole travel before starting."
         )
         warn.setWordWrap(True)
-        warn.setStyleSheet("color:#FFB74D; font-size:11px;")
+        warn.setStyleSheet(qss("color:#FFB74D; font-size:14px;"))
         vl.addWidget(warn)
 
-        self._anim = SliderTravelAnim()
+        self._anim = (ZoomTravelAnim() if self._axis == Axis.ZOOM
+                      else SliderTravelAnim())
         vl.addWidget(self._anim)
 
         self._status = QLabel("Ready.")
         self._status.setWordWrap(True)
-        self._status.setStyleSheet("font-size:12px; color:#B0BEC5;")
+        self._status.setStyleSheet(qss("font-size:14px; color:#B0BEC5;"))
         vl.addWidget(self._status)
 
         # Measured travel — kept on screen after a run; this is the output.
         self._result = QLabel("")
         self._result.setWordWrap(True)
-        self._result.setFont(QFont("Arial", 11, QFont.Weight.Bold))
+        self._result.setFont(_bold(15))
         self._result.setStyleSheet("color:#4CAF50;")
         vl.addWidget(self._result)
 
@@ -108,7 +122,7 @@ class FindLimitsDialog(QDialog):
         # mount.  Empty for firmware that does not send the readings.
         self._readings = QLabel("")
         self._readings.setWordWrap(True)
-        self._readings.setStyleSheet("font-size:11px; color:#B0BEC5;")
+        self._readings.setStyleSheet(qss("font-size:14px; color:#B0BEC5;"))
         self._readings.setToolTip(
             "SG is the driver's load reading. It falls as the load rises, and\n"
             "the driver calls a stall when it drops to the trip point.\n\n"
@@ -116,23 +130,29 @@ class FindLimitsDialog(QDialog):
             "0.15 s (the approach to the end).\n"
             "Last: the final reading. On a run that pushed into its end\n"
             "without stopping, that is the reading at the end.")
+        # Room for the usual result from the outset, a line a leg and two of
+        # advice, so that nothing moves when it arrives.  _fit() sees to the rest.
+        self._readings.ensurePolished()        # its stylesheet's font size
+        self._readings.setMinimumHeight(4 * self._readings.fontMetrics().lineSpacing())
         vl.addWidget(self._readings)
 
+        vl.addStretch(1)
         vl.addWidget(_h_rule())
 
         row = QHBoxLayout()
         self._action_btn = QPushButton("Start")
-        self._action_btn.setFixedHeight(44)
-        self._action_btn.setStyleSheet(
+        self._action_btn.setFixedHeight(px(44))
+        self._action_btn.setStyleSheet(qss(
             "background:#1565C0; color:white; border:none; border-radius:6px;"
-            "font-size:13px; font-weight:bold;")
+            "font-size:14px; font-weight:bold;"))
         self._action_btn.clicked.connect(self._on_action)
 
         self._close_btn = QPushButton("Close")
-        self._close_btn.setFixedHeight(44)
+        self._close_btn.setFixedHeight(px(44))
+        self._close_btn.setStyleSheet(qss("font-size:14px;"))
         # Wide enough for "Stop & Close" from the outset, so the row doesn't
         # jump when the caption changes mid-run.
-        self._close_btn.setMinimumWidth(130)
+        self._close_btn.setMinimumWidth(px(130))
         self._close_btn.clicked.connect(self._on_close)
 
         row.addWidget(self._action_btn)
@@ -160,6 +180,23 @@ class FindLimitsDialog(QDialog):
         else:
             self._action_btn.setText("Start")
             self._close_btn.setText("Close")
+        self._fit()
+
+    def _fit(self) -> None:
+        """As tall as the text needs.  Every change of text ends in
+        _apply_state(), and so here.
+
+        The result arrives while the popup is up, and Qt does not resize an open
+        window for a word-wrapped label that has grown: it squeezes the labels.
+        The readings lost their last lines that way, and after a find with no
+        end the advice did too (seen 2026-12-22).
+
+        A minimum, and for the narrowest the popup can be: so it holds when it
+        is resized by hand, and the popup does not shrink again between runs.
+        """
+        self.layout().invalidate()
+        need = self.layout().totalHeightForWidth(self.minimumWidth())
+        self.setMinimumHeight(max(self.minimumHeight(), need))
 
     # ------------------------------------------------------------------
     # Actions
@@ -183,7 +220,7 @@ class FindLimitsDialog(QDialog):
         self._running = True
         self._status.setText(
             f"Searching for {_AXIS_NAME.get(self._axis, 'axis').lower()} limits…")
-        self._status.setStyleSheet("font-size:12px; color:#B0BEC5;")
+        self._status.setStyleSheet(qss("font-size:14px; color:#B0BEC5;"))
         self._result.setText("")
         self._readings.setText("")
         self._anim.start(forward=True)
@@ -198,7 +235,7 @@ class FindLimitsDialog(QDialog):
         self._running = False
         self._anim.park(at_far_end=False)
         self._status.setText(message)
-        self._status.setStyleSheet("font-size:12px; color:#EF5350;")
+        self._status.setStyleSheet(qss("font-size:14px; color:#EF5350;"))
         self._apply_state()
 
     # ------------------------------------------------------------------
@@ -223,7 +260,7 @@ class FindLimitsDialog(QDialog):
             # home end at 0.  It used to read "Done. Travel: 0 steps".
             self._anim.park(at_far_end=False)
             self._status.setText("Stopped — no end stop found.")
-            self._status.setStyleSheet("font-size:12px; color:#EF5350;")
+            self._status.setStyleSheet(qss("font-size:14px; color:#EF5350;"))
             self._result.setStyleSheet("color:#FFB74D;")
             self._result.setText(
                 f"The threshold ({self._threshold}) never tripped, so the mount "
@@ -235,7 +272,7 @@ class FindLimitsDialog(QDialog):
             return
         self._anim.park(at_far_end=True)
         self._status.setText("Done.")
-        self._status.setStyleSheet("font-size:12px; color:#B0BEC5;")
+        self._status.setStyleSheet(qss("font-size:14px; color:#B0BEC5;"))
         self._result.setStyleSheet("color:#4CAF50;")
         self._result.setText(self._describe(min_steps, max_steps))
         self._readings.setText(self._describe_readings())
@@ -334,7 +371,7 @@ class FindLimitsDialog(QDialog):
         self._running = False
         self._anim.park(at_far_end=False)
         self._status.setText("Timed out — no response from the mount.")
-        self._status.setStyleSheet("font-size:12px; color:#EF5350;")
+        self._status.setStyleSheet(qss("font-size:14px; color:#EF5350;"))
         self._apply_state()
 
     # ------------------------------------------------------------------
