@@ -176,7 +176,7 @@ for d in ("teensy41_mount", "teensy41_mount_ts3"):
         body(cpp, "void MountMotion::_blendFrom("), \
         f"{d}: a switch does not hold the grace for the blend and its settling"
     assert cpp.count("_la_slew_grace.open(") == 1, f"{d}: the grace is opened somewhere unexpected"
-    drive = body(cpp, "void MountMotion::_driveTowardTarget(int axis, int32_t target, float max_steps_s)")
+    drive = body(cpp, "void MountMotion::_driveTowardTarget(")
     assert "|| _la_slew_grace.is_open(millis());" in drive, \
         f"{d}: the slew caps do not ask the grace"
     assert cpp.count("_la_slew_grace.is_open(") == 1, f"{d}: the grace is asked somewhere unexpected"

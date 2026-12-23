@@ -19,7 +19,7 @@ Companion, and QLab cue stacks.
 
 - **Four axes per mount** — pan, tilt, slider, zoom (stepper or LANC) on
   TMC2209 silent drivers with StallGuard sensorless homing
-- **Look-at tracking** — calibrate a subject's 3D position in two taps; the
+- **Look-at tracking** — calibrate a subject's 3D position in three taps; the
   camera keeps aiming at it while the slider travels, and you can switch
   subjects mid-move from any controller
 - **CV tracking** — the PC app watches the camera's feed and drives pan/tilt

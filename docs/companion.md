@@ -196,8 +196,8 @@ says which is live.
 | `0` | nothing in progress |
 | `1` | moving the slider to the home end |
 | `2` | at home — aim the camera, then Set A |
-| `3` | moving the slider to the far end |
-| `4` | at the far end — re-aim at the same subject, then Set B |
+| `3` | moving the slider to the far end; a second time, to the middle for the third aim |
+| `4` | arrived — re-aim at the same subject, then Set; a second time for the third aim |
 | `5` | solved and stored |
 | `6` | failed — the two observations were too alike |
 

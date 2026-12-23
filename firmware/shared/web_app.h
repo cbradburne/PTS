@@ -1083,7 +1083,11 @@ const CMD_NACK               = 0x83;  // 3B: refused seq(2) + reason(1)
 const NACK_NO_REF            = 0x06;  // reason: no session reference — Set Ref 0/0 first
 const CMD_CONFIG_REPORT      = 0x86;  // 77B: ori(1)+speeds(72)+stall(2)+tilt(2)
 const CMD_REF_CONFIRMED      = 0x92;  // 8B: the reference the mount now holds
-const CMD_CALIB_PROMPT       = 0x93;  // 1B sub-state
+const CMD_CALIB_PROMPT       = 0x93;  // sub-state(1), and since 2026-12-23 which aim(1) + where(1)
+const CALIB_PROMPT_PAYLOAD_LEN = 3;
+const CALIB_AIM_THIRD        = 3;     // the subject is stored, and this one makes it better
+const CALIB_AT_AN_END        = 1;     // taken at an end of the rail; 0 = in the middle
+const SUBJECT_MISS_THIRD_UNFIT = 0x10;  // in SOLVED's flags, its byte [10]: the third was left out
 const CMD_LA_MOVE_DIR        = 0x94;  // hub-injected: direction(1) — 0=min/◀, 1=max/▶, 0xFF=stopped
 // STATUS target_slot: 8/9 mean the look-at arrows, and ONLY in look-at mode —
 // on any other mount they are ordinary position slots 9 and 10.
@@ -1120,7 +1124,7 @@ const NAME_SLOT_CAMERA       = 0xFF;  // NAME_SET slot: the camera's own name
 const CP_MOVING_TO_A = 0x01;  // slider moving to home — wait
 const CP_WAIT_SET_A  = 0x02;  // at home: aim then Set A
 const CP_MOVING_TO_B = 0x03;  // slider moving to far end — wait
-const CP_WAIT_SET_B  = 0x04;  // at far end: aim again then Set B
+const CP_WAIT_SET_B  = 0x04;  // at far end: aim again then Set B; and so for the third aim
 const CP_SOLVED      = 0x05;  // 3D position solved and saved
 const CP_ERROR       = 0x06;  // calibration failed (bad geometry)
 const STATE_JOGGING          = 1;
@@ -2161,12 +2165,18 @@ function _onOnePkt(buf, off) {
 
     if (cmd === CMD_CALIB_PROMPT && plen >= 1 && mountId >= 1 && mountId <= NUM_MOUNTS) {
         const phase = buf[off + 7];
+        // A mount that takes a third aim asks for it as for the second (SOLVED has
+        // something else behind the phase).
+        const third = phase !== CP_SOLVED && plen >= CALIB_PROMPT_PAYLOAD_LEN
+                          && buf[off + 8] === CALIB_AIM_THIRD;
         camSt[mountId].calibPhase = phase;
         if (mountId === selCam) {
             if (phase === CP_MOVING_TO_A || phase === CP_MOVING_TO_B) {
                 // Show "moving" overlay — Cancel only, no Set button
-                updateCalibSheet(phase);
+                updateCalibSheet(phase, third, third && buf[off + 9] === CALIB_AT_AN_END);
                 document.getElementById('calib-sheet').classList.add('show');
+                refreshPosGrid();   // SET is not armed on the way to the third aim
+                if (_extActive && _extPage === 'positions') refreshExtPositions();
             } else if (phase === CP_WAIT_SET_A) {
                 // User was already aimed at the subject when they tapped the slot —
                 // confirm point A automatically, no user action required.
@@ -2175,6 +2185,7 @@ function _onOnePkt(buf, off) {
                 // Slider reached the far end — dismiss overlay so the user can use
                 // the joystick to re-aim.  SET button re-arms to confirm point B.
                 hideCalibSheet();
+                if (third) toast('Aim at the same spot once more, then SET');
                 refreshPosGrid();   // re-arms portrait SET button via calibPhase check
                 // Extended Home page: re-arm SET button for point-B confirmation
                 if (_extActive && _extPage === 'positions') refreshExtPositions();
@@ -2183,6 +2194,11 @@ function _onOnePkt(buf, off) {
                 camSt[mountId].calibSubjectId = -1;
                 camSt[mountId].calibPhase = 0;
                 _extLaSetMode = false; _extSetMode = false;
+                // Done without the third aim, from another screen: on its way there
+                // the overlay is still up.
+                hideCalibSheet();
+                if (plen > 10 && (buf[off + 17] & SUBJECT_MISS_THIRD_UNFIT))
+                    toast('Saved from two aims: the third was not on the same spot');
                 // Auto-select the newly added subject so it shows a green border
                 if (solvedSlot >= 0) camSt[mountId].activeLaSubject = solvedSlot;
                 refreshPosGrid();
@@ -2638,10 +2654,16 @@ function doSetClick() {
     }
 }
 
-function updateCalibSheet(phase) {
+function updateCalibSheet(phase, third, atEnd) {
     const titleEl = document.getElementById('calib-title');
     const detEl   = document.getElementById('calib-detail');
-    if (phase === CP_MOVING_TO_A || phase === CP_MOVING_TO_B) {
+    // From the third aim on the subject is stored, and there is nothing to cancel.
+    document.getElementById('calib-cancel-btn').textContent = third ? 'Skip' : 'Cancel';
+    if (third) {
+        titleEl.textContent = 'Subject saved — one more aim';
+        detEl.textContent   = 'Wait for the slider to reach ' + (atEnd ? 'the other end' : 'the middle') +
+            '. A third aim keeps the camera on it between the ends too. Skip leaves it as it is.';
+    } else if (phase === CP_MOVING_TO_A || phase === CP_MOVING_TO_B) {
         titleEl.textContent = 'Moving slider…';
         detEl.textContent   = 'Wait for the slider to reach the other end.';
     } else if (phase === CP_ERROR) {

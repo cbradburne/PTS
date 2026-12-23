@@ -186,8 +186,8 @@ static uint16_t _slot_occupied = 0;
 
 // Look-at subjects (RAM only — volatile, cleared on power cycle)
 static SubjectRecord _subjects[MAX_SUBJECTS];
-// How far each subject's two sightings missed its solved point (SubjectAimFix
-// in MountMotion.h).  Beside _subjects rather than in it: SubjectRecord is the
+// How far each subject's sightings missed its solved point (SubjectAimFix in
+// shared/subject_aim.h).  Beside _subjects rather than in it: SubjectRecord is the
 // wire format of CMD_SUBJECT_LIST, byte for byte, and this never leaves the
 // mount.  RAM only, like the subjects themselves.
 static SubjectAimFix _subject_fix[MAX_SUBJECTS];
@@ -212,23 +212,30 @@ static uint8_t  _prev_motion_state  = STATE_IDLE;
 
 enum class CalibState : uint8_t {
     IDLE,
-    MOVING_TO_B,   // slider moving to opposite end after obs A recorded
-    WAIT_B,        // waiting for operator to aim and send CMD_ADD_SUBJECT_SET_B
+    MOVING_TO_B,       // slider moving to opposite end after obs A recorded
+    WAIT_B,            // waiting for operator to aim and send CMD_ADD_SUBJECT_SET_B
+    MOVING_TO_THIRD,   // the subject is stored; slider moving to the third place
+    WAIT_THIRD,        // waiting for the third aim: the same command
 };
 
-static int8_t     _la_last_direction = -1;   // direction of last CMD_START_LOOK_AT_MOVE (0=min, 1=max, -1=unknown)
-static CalibState _calib_state      = CalibState::IDLE;
-static int32_t    _calib_dest_phys  = 0;   // physical slider target set by SET_A move
-static uint8_t    _calib_subject_id = 0;
-static char       _calib_name[SUBJECT_NAME_LEN] = {};
+// An aim, as it was taken.  Pan and tilt are LOGICAL steps, orientation inversion
+// undone, which is what getPanDeg() and getTiltDeg() count in: angle = steps *
+// deg/step + reference.  Kept as steps, so that all the aims of a subject are read
+// against one and the same reference, whatever was done to it in between.
+struct CalibAim {
+    float   mm     = 0.0f;   // along the rail
+    int32_t slider = 0;      // the same, in the motor's own steps
+    int32_t pan    = 0;
+    int32_t tilt   = 0;
+};
 
-// Recorded observations (filled at SET_A and SET_B)
-static float   _calib_xa_mm       = 0.0f;
-static int32_t _calib_pan_steps_A = 0;
-static int32_t _calib_tilt_steps_A = 0;
-static float   _calib_xb_mm       = 0.0f;
-static int32_t _calib_pan_steps_B = 0;
-static int32_t _calib_tilt_steps_B = 0;
+static int8_t        _la_last_direction = -1;   // direction of last CMD_START_LOOK_AT_MOVE (0=min, 1=max, -1=unknown)
+static CalibState    _calib_state       = CalibState::IDLE;
+static uint8_t       _calib_subject_id  = 0;
+static char          _calib_name[SUBJECT_NAME_LEN] = {};
+static CalibAim      _calib_aim[3];             // A, B and the third
+static uint8_t       _calib_third_place = CALIB_IN_THE_MIDDLE;
+static SubjectSolved _calib_solved      = {};   // what CALIB_SOLVED tells of it
 
 // ---------------------------------------------------------------------------
 // LANC zoom state
@@ -1009,29 +1016,514 @@ static float look_at_tilt_deg(float cx, float sx, float sy, float sz) {
 }
 
 // ---------------------------------------------------------------------------
-// v2 — Calibration state machine — update() called from loop()
+// v2 — Teaching a subject
 // ---------------------------------------------------------------------------
+//
+// CMD_ADD_SUBJECT_START takes the first aim where the slider stands and sends the
+// slider to the far end.  There CMD_ADD_SUBJECT_SET_B takes the second, and the two
+// make the subject: it is stored, chosen, and can be used.  Then the slider goes to a
+// third place with the camera on the subject, and the same command takes the aim
+// there.  shared/subject_aim.h tells what the third is for.
+//
+// Without a third the subject stays what the two made it: CMD_ADD_SUBJECT_ABORT gives
+// it up, and so does whatever shows that the operator has gone on to something else.
+// Both end in CALIB_SOLVED, like a third aim that was taken, so that every client that
+// was asking for one stops asking.
 
-// Arrival threshold: within 50 motor steps of the destination is "arrived".
-// moveSliderTo() is a jog-context helper that intentionally does not change
-// _state, so we cannot rely on STATE_MOVING_TO_POS.  Position proximity is
-// reliable and fires correctly whether the slider moved a long way or was
-// already near the destination.
-#define CALIB_ARRIVE_STEPS 50
+// A second aim nearer to the first than this is of no use: a tenth of a degree there
+// moves a subject two metres away by 15 cm.
+#define CALIB_MIN_APART_MM   50.0f
 
-static void update_calib() {
+static CalibAim aim_here() {
+    CalibAim a;
+    a.mm     = mount.getSliderMm();
+    a.slider = mount.getPosition(AXIS_SLIDER);
+    a.pan    = _cfg.pan_invert  ? -mount.getPosition(AXIS_PAN)  : mount.getPosition(AXIS_PAN);
+    a.tilt   = _cfg.tilt_invert ? -mount.getPosition(AXIS_TILT) : mount.getPosition(AXIS_TILT);
+    return a;
+}
+
+// What it reads against the session reference, degrees.
+static float aim_pan_deg(const CalibAim &a) {
+    return (float)a.pan * mount.getPanDegPerStep() + mount.getPanRefDeg();
+}
+static float aim_tilt_deg(const CalibAim &a) {
+    return (float)a.tilt * mount.getTiltDegPerStep() + mount.getTiltRefDeg();
+}
+
+// What this aim missed a point by, observed minus worked out: what has to be put back
+// for the camera to point there as it was set.
+static void aim_misses(const CalibAim &a, float sx, float sy, float sz,
+                       float *pan, float *tilt) {
+    *pan  = remainderf(aim_pan_deg(a) - look_at_pan_deg(a.mm, sx, sz), 360.0f);
+    *tilt = aim_tilt_deg(a) - look_at_tilt_deg(a.mm, sx, sy, sz);
+}
+
+static void send_calib_prompt(CalibPrompt sub_state) {
+    const bool third = _calib_state == CalibState::MOVING_TO_THIRD ||
+                       _calib_state == CalibState::WAIT_THIRD;
+    uint8_t p[CALIB_PROMPT_PAYLOAD_LEN];
+    encode_calib_prompt(p, sub_state, third ? CALIB_AIM_THIRD : CALIB_AIM_SECOND,
+                        third ? _calib_third_place : CALIB_IN_THE_MIDDLE);
+    send_packet(CMD_CALIB_PROMPT, p, CALIB_PROMPT_PAYLOAD_LEN);
+}
+
+// SOLVED, with how far the sightings missed and all that was worked out from them.
+static void send_calib_solved() {
+    _calib_state = CalibState::IDLE;
+    uint8_t p[SUBJECT_SOLVED_PAYLOAD_LEN];
+    encode_subject_solved(p, _calib_solved);
+    send_packet(CMD_CALIB_PROMPT, p, SUBJECT_SOLVED_PAYLOAD_LEN);
+}
+
+// The third aim is not going to be taken, and the two will do.  False if none was
+// being waited for.
+static bool leave_third_aim() {
+    if (_calib_state != CalibState::MOVING_TO_THIRD &&
+        _calib_state != CalibState::WAIT_THIRD) return false;
+    Serial.println("[Calib] no third aim — the subject stays as the two made it");
+    send_calib_solved();
+    return true;
+}
+
+// Nothing comes of the teaching that is under way.
+static void drop_teaching() {
     if (_calib_state == CalibState::IDLE) return;
+    send_calib_prompt(CALIB_ERROR);
+    _calib_state = CalibState::IDLE;
+}
 
-    if (_calib_state == CalibState::MOVING_TO_B) {
-        int32_t cur = mount.getPosition(AXIS_SLIDER);
-        if (labs((long)(cur - _calib_dest_phys)) <= CALIB_ARRIVE_STEPS) {
-            _calib_state = CalibState::WAIT_B;
-            uint8_t b = (uint8_t)CALIB_WAIT_SET_B;
-            send_packet(CMD_CALIB_PROMPT, &b, 1);
-            Serial.println("[Calib] Slider arrived — operator: re-aim at subject, then press SET_B");
+// The slider is going to be homed: millimetres from before do not go with any after.
+static void end_teaching() {
+    if (!leave_third_aim()) drop_teaching();
+}
+
+// A subject is deleted, and nothing is left of it.
+static void forget_subject(uint8_t id) {
+    const bool third = _calib_state == CalibState::MOVING_TO_THIRD ||
+                       _calib_state == CalibState::WAIT_THIRD;
+    if (third && id == _calib_subject_id) drop_teaching();
+    memset(&_subjects[id], 0, sizeof(SubjectRecord));
+    _subjects[id].valid = false;
+    _subject_fix[id] = SubjectAimFix();
+    _slot_occupied &= ~(1u << id);
+    if (mount.getLaSubjectId() == id) {
+        mount.clearLaSubject();
+        send_look_at_status();
+    }
+    send_subject_list();
+    send_status();
+}
+
+// The subject as it is stored now, to every client.  And it is chosen, so that all
+// UIs (web app, hub display, PC app) immediately show a green border without the
+// operator having to press the button again.
+static void show_subject() {
+    const SubjectRecord &r = _subjects[_calib_subject_id];
+    send_subject_list();
+    send_status();
+    mount.setLookAtSubject(r.x, r.y, r.z, _calib_subject_id,
+                           _subject_fix[_calib_subject_id]);
+    send_look_at_status();
+}
+
+// From the aims at A and at B: where the subject is.  It is stored; false if they do
+// not make one.
+static bool teach_from_two() {
+    const CalibAim &A = _calib_aim[0], &B = _calib_aim[1];
+    if (fabsf(B.mm - A.mm) < CALIB_MIN_APART_MM) {
+        Serial.printf("[Calib] SOLVE FAILED — both aims from within %.0f mm\n",
+                      CALIB_MIN_APART_MM);
+        return false;
+    }
+
+    // ── Solve for 3D subject position ────────────────────────────
+    float dps_p = mount.getPanDegPerStep();
+    float dps_t = mount.getTiltDegPerStep();
+    Serial.printf("[Calib] using  dps_pan=%.8f  dps_tilt=%.8f  ref_pan=%.4f  ref_tilt=%.4f\n",
+                  dps_p, dps_t, mount.getPanRefDeg(), mount.getTiltRefDeg());
+
+    float pan_A_deg  = aim_pan_deg(A);
+    float tilt_A_deg = aim_tilt_deg(A);
+    float pan_B_deg  = aim_pan_deg(B);
+    float tilt_B_deg = aim_tilt_deg(B);
+
+    // Warn if tilt observations are both near zero — this almost always
+    // means the Manual Ref was set while the camera was already aimed at
+    // the subject (tilted upward), making that direction read as 0°.
+    // Check BEFORE any auto-reference override.
+    if (fabsf(tilt_A_deg) < 3.0f && fabsf(tilt_B_deg) < 3.0f) {
+        Serial.printf("[Calib] WARNING — tilt_A=%.2f° tilt_B=%.2f° are both near zero.\n",
+                      tilt_A_deg, tilt_B_deg);
+        Serial.println("[Calib]   Subject height (Y) will be computed as ~0.");
+        Serial.println("[Calib]   If your subject is above/below the slider, the");
+        Serial.println("[Calib]   Manual Ref was probably set while the camera was");
+        Serial.println("[Calib]   already aimed at the subject. Set the ref with the");
+        Serial.println("[Calib]   camera truly HORIZONTAL and PERPENDICULAR to the rail.");
+    }
+
+    // If the stored reference is zero (or otherwise wrong), the motor's
+    // accumulated step count maps to a pan angle outside ±90°, making
+    // one ray point backward and the solve fail.  Detect this and compute
+    // a self-consistent auto-reference from the midpoint between the two
+    // observations: this centres both angles symmetrically around 0° so
+    // both rays point forward regardless of where the motor home is.
+    // A small residual error (≈ subject X offset from slider midpoint /
+    // depth) remains, but the solve is still usable for storing the subject.
+    if (fabsf(pan_A_deg) > 85.0f || fabsf(pan_B_deg) > 85.0f) {
+        float mid_p = ((float)A.pan  + (float)B.pan)  * 0.5f;
+        float mid_t = ((float)A.tilt + (float)B.tilt) * 0.5f;
+        float ref_p_auto = -mid_p * dps_p;
+        float ref_t_auto = -mid_t * dps_t;
+        pan_A_deg  = (float)A.pan  * dps_p + ref_p_auto;
+        tilt_A_deg = (float)A.tilt * dps_t + ref_t_auto;
+        pan_B_deg  = (float)B.pan  * dps_p + ref_p_auto;
+        tilt_B_deg = (float)B.tilt * dps_t + ref_t_auto;
+        Serial.printf("[Calib] auto-ref: ref_p=%.3f ref_t=%.3f"
+                      "  pan_A=%.2f pan_B=%.2f (stored ref was zero/stale)\n",
+                      ref_p_auto, ref_t_auto, pan_A_deg, pan_B_deg);
+    }
+
+    float sx, sy, sz;
+    bool ok = solve_subject_3d(A.mm, B.mm,
+                                pan_A_deg, tilt_A_deg,
+                                pan_B_deg, tilt_B_deg,
+                                &sx, &sy, &sz);
+
+    if (!ok) {
+        Serial.println("[Calib] SOLVE FAILED — parallel rays (denom~0)");
+        return false;
+    }
+    if (sz < -200.0f) {
+        Serial.printf("[Calib] SOLVE FAILED — sz=%.1fmm (subject far behind slider)\n", sz);
+        return false;
+    }
+
+    // sz is between -200 mm and 10 mm: subject is very close to the
+    // slider rail (nearly beside it).  The geometry is near-degenerate
+    // but usable — clamp to a small positive depth so the look-at maths
+    // can compute valid angles.  Skip dps refinement in this case
+    // because the clamped sz makes the computed true angles unreliable.
+    bool sz_clamped = false;
+    if (sz < 10.0f) {
+        Serial.printf("[Calib] NOTE — sz=%.1fmm (subject very close to rail) — clamped to 10mm\n", sz);
+        Serial.println("[Calib]       Tracking angles will be extreme near this end of slider.");
+        sz = 10.0f;
+        sz_clamped = true;
+    }
+
+    Serial.printf("[Calib] SOLVED  subject=(%d) '%s'  x=%.1f  y=%.1f  z=%.1f mm\n",
+                  (int)_calib_subject_id, _calib_name, sx, sy, sz);
+
+    // Warn if sy is suspiciously small — means tilt wasn't aimed at the
+    // subject during calibration, so tilt tracking will be flat/wrong.
+    if (fabsf(sy) < 50.0f) {
+        Serial.printf("[Calib] WARNING — sy=%.1fmm is nearly zero.\n", sy);
+        Serial.println("[Calib]   Tilt will not track correctly.");
+        Serial.println("[Calib]   Re-calibrate: aim tilt UP/DOWN at the subject");
+        Serial.println("[Calib]   from BOTH slider positions.");
+    }
+
+    // ── Check deg/step against the geometry — REPORT, never apply ──
+    //
+    // The solved position implies what the pan angle should have been at
+    // A and B, and dividing that by the step count gives a deg/step this
+    // one subject is consistent with.  That number used to be WRITTEN
+    // BACK, to _cfg and to MountMotion.
+    //
+    // It cannot be.  deg/step is the global scale from motor steps to
+    // world angles — every subject is tracked through it.  Subjects are
+    // stored as solved 3D POINTS, not as the observations they came from,
+    // so moving the scale re-reads every existing point against different
+    // arithmetic and nothing can re-derive them.  Calibrate a second
+    // subject and the first one stops aiming where it was set.  Reported
+    // on the rig on 2026-08-25: "the 1st subject set a & b is pretty much
+    // lost".
+    //
+    // It was not even self-consistent for the subject being calibrated.
+    // The solve above runs on the OLD scale and the write happened after,
+    // so that subject was stored in one frame and tracked in another —
+    // small enough to look fine, which is why only the second calibration
+    // showed the fault.
+    //
+    // The operator's argument is the right one: the A and B observations
+    // are facts about where the camera was pointed, and the reference is
+    // what ties them to the world.  A later subject is not evidence that
+    // an earlier one was measured wrongly.
+    //
+    // The nominal scale needs no refining anyway.  It is derived from the
+    // tooth counts in MountMotion.h — 270/36 exactly, 0.9 deg per full
+    // step, 256 microsteps — and a toothed belt does not slip.  If those
+    // constants are ever wrong the fix is to correct them, not to have
+    // each calibration quietly bend the frame towards its own subject.
+    //
+    // So the number is still computed and printed, because a large
+    // disagreement would mean the drive geometry is genuinely wrong and
+    // that is worth knowing.  It is not applied.
+    // Skip if sz was clamped — the clamped z would produce unreliable angles.
+    float pan_A_true  = look_at_pan_deg(A.mm, sx, sz);
+    float pan_B_true  = look_at_pan_deg(B.mm, sx, sz);
+    float tilt_A_true = look_at_tilt_deg(A.mm, sx, sy, sz);
+    float tilt_B_true = look_at_tilt_deg(B.mm, sx, sy, sz);
+
+    int32_t pan_step_diff  = B.pan  - A.pan;
+    int32_t tilt_step_diff = B.tilt - A.tilt;
+
+    // How far off nominal is worth mentioning.  Below this it is
+    // measurement noise on one subject; above it, suspect the tooth
+    // counts in MountMotion.h rather than this calibration.
+    const float DPS_REPORT_TOL = 0.05f;   // 5%
+
+    // Minimum angle-variation guard: if the true angle difference across
+    // the slider travel is less than 3°, the dps estimate is unreliable
+    // (tiny step count magnified by floating-point noise).  Specifically,
+    // a near-horizontal subject gives <0.1° tilt variation — accepting
+    // that dps would corrupt all subsequent tilt tracking.  Skip refinement
+    // and keep the current (nominal or previously-refined) value.
+    Serial.printf("[Calib] angle variation: pan=%.3f°  tilt=%.3f°"
+                  "  step_diff: pan=%ld  tilt=%ld\n",
+                  fabsf(pan_B_true - pan_A_true), fabsf(tilt_B_true - tilt_A_true),
+                  (long)pan_step_diff, (long)tilt_step_diff);
+
+    if (!sz_clamped && abs(pan_step_diff) > 100 &&
+            fabsf(pan_B_true - pan_A_true) >= 3.0f) {
+        float implied = (pan_B_true - pan_A_true) / (float)pan_step_diff;
+        float err = fabsf(implied - NOMINAL_PAN_DEG_PER_STEP)
+                    / NOMINAL_PAN_DEG_PER_STEP;
+        if (err > DPS_REPORT_TOL) {
+            Serial.printf("[Calib] NOTE pan deg/step implied by this subject is "
+                          "%.8f, %.1f%% from nominal %.8f — NOT applied. If that "
+                          "persists across subjects, check PAN_DRIVEN_TEETH / "
+                          "PAN_DRIVER_TEETH.\n",
+                          implied, err * 100.0f, NOMINAL_PAN_DEG_PER_STEP);
         }
     }
-    // WAIT_B handled by CMD_ADD_SUBJECT_SET_B in dispatch
+    if (!sz_clamped && abs(tilt_step_diff) > 100 &&
+            fabsf(tilt_B_true - tilt_A_true) >= 3.0f) {
+        float implied = (tilt_B_true - tilt_A_true) / (float)tilt_step_diff;
+        float err = fabsf(implied - NOMINAL_TILT_DEG_PER_STEP)
+                    / NOMINAL_TILT_DEG_PER_STEP;
+        if (err > DPS_REPORT_TOL) {
+            Serial.printf("[Calib] NOTE tilt deg/step implied by this subject is "
+                          "%.8f, %.1f%% from nominal %.8f — NOT applied. If that "
+                          "persists across subjects, check TILT_DRIVEN_TEETH / "
+                          "TILT_DRIVER_TEETH.\n",
+                          implied, err * 100.0f, NOMINAL_TILT_DEG_PER_STEP);
+        }
+    }
+
+    // ── The reference is NOT recalibrated here ─────────────────────
+    //
+    // This used to derive a new pan/tilt reference from the SET_B
+    // position and call mount.setLookAtRef() with it, on the grounds
+    // that the solved geometry knows better than a manual 0/0.
+    //
+    // It is the same fault as the deg/step refinement above, and a
+    // bigger one. The reference is GLOBAL — every stored subject is
+    // aimed at through it — and subjects are kept as solved points, not
+    // as the observations behind them. Moving it re-aims all of them and
+    // nothing can re-derive them. The block's own comment said as much:
+    // "All subjects share this one global reference". That was offered
+    // as the benefit; it is the defect.
+    //
+    // It is also circular. The solve that produces pan_B_true ran on the
+    // CURRENT reference, so deriving a new reference from it feeds the
+    // solve's own error back in as fact, then applies it to every
+    // subject calibrated before it.
+    //
+    // The operator's account of this is the correct one: the reference
+    // is set once, deliberately, with the camera level and square to the
+    // rail, and the A and B observations are facts measured against it.
+    // A later subject is not evidence that an earlier one was wrong.
+    //
+    // The third aim does show how far off the reference is, for this
+    // subject, and there it stays: teach_from_three() keeps it in what is
+    // put back into this subject's aim.
+    //
+    // ── Store subject in RAM (volatile — not persisted to EEPROM) ──
+    SubjectRecord &rec = _subjects[_calib_subject_id];
+    rec.valid = true;
+    rec.x = sx;  rec.y = sy;  rec.z = sz;
+    memcpy(rec.name, _calib_name, SUBJECT_NAME_LEN);
+    _slot_occupied |= (1u << _calib_subject_id);
+
+    Serial.printf("[Calib] Subject %d stored  (%.1f, %.1f, %.1f)mm"
+                  "  against ref (unchanged): pan=%.4f°  tilt=%.4f°\n",
+                  (int)_calib_subject_id, sx, sy, sz,
+                  mount.getPanRefDeg(), mount.getTiltRefDeg());
+
+    // ── How far the sightings missed it, put back into the aim ────
+    //
+    // The solved point is the midpoint of the two sightlines' closest
+    // approach, and two sightlines aimed by hand almost never cross —
+    // so it lies on neither.  Aimed at from where Set B was just
+    // pressed, it pointed the camera somewhere else, and starting a
+    // look-at move from there swung it off the shot the operator had
+    // just set (2026-11-18: "they are absolute values that I created").
+    //
+    // The miss is measured in the frame tracking uses — steps against
+    // the session reference — whatever frame the solve itself ran in,
+    // because it is tracking that has to land on A and B.  An auto-
+    // reference solve (above) therefore shows up here as a large miss
+    // and is refused rather than baked in.
+    float miss_pan_A, miss_tilt_A, miss_pan_B, miss_tilt_B;
+    aim_misses(A, sx, sy, sz, &miss_pan_A, &miss_tilt_A);
+    aim_misses(B, sx, sy, sz, &miss_pan_B, &miss_tilt_B);
+    float worst_miss = fmaxf(fmaxf(fabsf(miss_pan_A), fabsf(miss_tilt_A)),
+                             fmaxf(fabsf(miss_pan_B), fabsf(miss_tilt_B)));
+
+    uint8_t miss_flags;
+    SubjectAimFix fix;            // none, unless it is put back below
+    if (sz_clamped) {
+        // Beside the rail the solved angles swing wildly with position;
+        // a miss measured there says nothing about anywhere else.
+        miss_flags = SUBJECT_MISS_BESIDE_RAIL;
+    } else if (worst_miss > SUBJECT_AIM_FIX_MAX_DEG) {
+        miss_flags = SUBJECT_MISS_TOO_BIG;
+    } else {
+        miss_flags = SUBJECT_MISS_APPLIED;
+        fix.add(A.mm, miss_pan_A, miss_tilt_A);
+        fix.add(B.mm, miss_pan_B, miss_tilt_B);
+    }
+    _subject_fix[_calib_subject_id] = fix;
+    Serial.printf("[Calib] sightings missed the solved point by pan %+.2f° tilt %+.2f° "
+                  "at A, pan %+.2f° tilt %+.2f° at B — %s\n",
+                  miss_pan_A, miss_tilt_A, miss_pan_B, miss_tilt_B,
+                  (miss_flags & SUBJECT_MISS_APPLIED) ? "put back: A and B aim as set"
+                  : (miss_flags & SUBJECT_MISS_TOO_BIG) ? "TOO BIG to be aiming error, NOT put back"
+                  : "subject beside the rail, NOT put back");
+
+    SubjectSolved &told = _calib_solved;
+    told = SubjectSolved();
+    told.slot       = _calib_subject_id;
+    told.flags      = miss_flags;
+    told.miss[0][0] = miss_pan_A;      told.miss[0][1] = miss_tilt_A;
+    told.miss[1][0] = miss_pan_B;      told.miss[1][1] = miss_tilt_B;
+    told.mm[0]      = A.mm;            told.mm[1]      = B.mm;
+    told.seen[0][0] = aim_pan_deg(A);  told.seen[0][1] = aim_tilt_deg(A);
+    told.seen[1][0] = aim_pan_deg(B);  told.seen[1][1] = aim_tilt_deg(B);
+    return true;
+}
+
+// The slider goes to where the third aim is worth most.  That is half-way between
+// the other two, as a rule: it is there that they cannot tell how far off they are.
+// But if they leave out more than a quarter of the rail at one end, because the first
+// was taken well in from it, the camera is further off there, and there it goes.
+static void go_to_third_place() {
+    const int32_t a = _calib_aim[0].slider, b = _calib_aim[1].slider;
+    const int32_t lo = a < b ? a : b, hi = a < b ? b : a;
+    const int32_t mn = mount.getMinLimit(AXIS_SLIDER), mx = mount.getMaxLimit(AXIS_SLIDER);
+    const int32_t below = lo - mn, above = mx - hi;        // what they leave out
+    int32_t dest_phys = lo + (hi - lo) / 2;
+    _calib_third_place = CALIB_IN_THE_MIDDLE;
+    if ((below > above ? below : above) > (mx - mn) / 4) {
+        dest_phys = below > above ? mn + 10 : mx - 10;
+        _calib_third_place = CALIB_AT_AN_END;
+    }
+    const int32_t cur_log  = _cfg.slider_invert ? -b : b;
+    const int32_t dest_log = _cfg.slider_invert ? -dest_phys : dest_phys;
+
+    // As a look-at move, so that the subject stays in the picture and there is little
+    // left to correct.  It is neither arrow's: its end lights none of them.  If the
+    // two aims' misses were not put back, a look-at move would open with a swing off
+    // the shot just set, and the slider goes alone.
+    _la_last_direction = -1;
+    const bool follow = (_calib_solved.flags & SUBJECT_MISS_APPLIED) &&
+                        mount.startLookAtMove(cur_log, dest_log, _active_sl_preset,
+                                              LOOK_AT_MAX_DEG_S);
+    if (!follow) mount.moveSliderTo(dest_log, _active_sl_preset);
+
+    _calib_state = CalibState::MOVING_TO_THIRD;
+    send_calib_prompt(CALIB_MOVING_TO_B);
+    Serial.printf("[Calib] on to the third place: slider %ld -> %ld, %s\n",
+                  (long)b, (long)dest_phys,
+                  _calib_third_place == CALIB_AT_AN_END ? "the end left out" : "the middle");
+}
+
+// The third aim is in: the subject again, and with it how far off square to the rail
+// and off level the reference is.  Both count for this subject only.  They go into
+// what is put back into its aim, along with what each sighting still misses, so the
+// camera points in all three places as it was set there.
+static void teach_from_three() {
+    const CalibAim &C = _calib_aim[2];
+    SubjectSolved  &told = _calib_solved;
+    Serial.printf("[Calib] third aim  x=%.1fmm  pan_steps=%ld  tilt_steps=%ld\n",
+                  C.mm, (long)C.pan, (long)C.tilt);
+
+    // Taken where one of the others was, it is that one taken again.  It would tell
+    // nothing new, and what is put back would change from one's miss to the other's
+    // on the spot, with a jerk.
+    const float near_mm = fabsf(_calib_aim[1].mm - _calib_aim[0].mm) / 20.0f;
+    for (int j = 0; j < 2; j++) {
+        if (fabsf(C.mm - _calib_aim[j].mm) >= near_mm) continue;
+        Serial.printf("[Calib] it is %s taken again\n", j ? "B" : "A");
+        _calib_aim[j] = C;
+        if (!teach_from_two()) told.flags |= SUBJECT_MISS_THIRD_UNFIT;
+        send_calib_solved();
+        show_subject();
+        return;
+    }
+
+    SubjectRecord &rec = _subjects[_calib_subject_id];
+    SubjectSight s[3];
+    for (int j = 0; j < 3; j++) {
+        const CalibAim &a = _calib_aim[j];
+        slider_world_pos(a.mm, &s[j].wx, &s[j].wy);
+        s[j].pan  = told.seen[j][0] = aim_pan_deg(a);
+        s[j].tilt = told.seen[j][1] = aim_tilt_deg(a);
+    }
+
+    // How far the camera would have been off there with the two alone.
+    float put_back_pan, put_back_tilt;
+    aim_misses(C, rec.x, rec.y, rec.z, &told.two[0], &told.two[1]);
+    subject_fix_at(_subject_fix[_calib_subject_id], C.mm, &put_back_pan, &put_back_tilt);
+    told.two[0] -= put_back_pan;
+    told.two[1] -= put_back_tilt;
+    told.mm[2]   = C.mm;
+
+    const SubjectFit f = fit_subject(s, rec.x, rec.y, rec.z);
+    Serial.printf("[Calib] three aims: x=%.1f  y=%.1f  z=%.1f mm  off square %+.2f°  "
+                  "off level %+.2f°  missed by %.2f° at most, cost %.1f\n",
+                  f.x, f.y, f.z, f.square, f.level, f.worst, f.cost);
+
+    if (!subject_fits(f)) {
+        Serial.println("[Calib] the third does not go with the other two: left out");
+        told.flags |= SUBJECT_MISS_THIRD_UNFIT;
+    } else {
+        rec.x = f.x;  rec.y = f.y;  rec.z = f.z;
+        SubjectAimFix fix;
+        for (int j = 0; j < 3; j++) {
+            float pan, tilt;
+            aim_misses(_calib_aim[j], f.x, f.y, f.z, &pan, &tilt);
+            fix.add(_calib_aim[j].mm, pan, tilt);
+            told.miss[j][0] = f.left_pan[j];
+            told.miss[j][1] = f.left_tilt[j];
+        }
+        _subject_fix[_calib_subject_id] = fix;
+        told.square = f.square;
+        told.level  = f.level;
+        told.flags  = SUBJECT_MISS_APPLIED | SUBJECT_MISS_THREE_AIMS;
+    }
+    send_calib_solved();
+    show_subject();
+}
+
+// The slider has come to where the next aim is to be taken, called from loop().
+//
+// Wherever it stands, that is.  It had to be within 50 steps of where it was sent,
+// and the teaching hung there, "moving", if a stick or an E-stop had stopped it on
+// the way.
+static void update_calib() {
+    const bool to_b = _calib_state == CalibState::MOVING_TO_B;
+    if (!to_b && _calib_state != CalibState::MOVING_TO_THIRD) return;
+
+    const MountState st = mount.getState();
+    if ((mount.movingMask() & (1u << AXIS_SLIDER)) || st == STATE_LOOK_AT_MOVE ||
+        st == STATE_LOOK_AT_PRE_AIM || st == STATE_FINDING_LIMITS) return;
+
+    _calib_state = to_b ? CalibState::WAIT_B : CalibState::WAIT_THIRD;
+    send_calib_prompt(CALIB_WAIT_SET_B);
+    Serial.println("[Calib] Slider arrived — operator: re-aim at subject, then press SET_B");
 }
 
 // ---------------------------------------------------------------------------
@@ -1267,6 +1759,7 @@ static void dispatch(const ParsedPacket &pkt) {
             if (axis == AXIS_SLIDER && !_cfg.has_slider) break;  // no slider hardware
             if (axis == AXIS_ZOOM   &&  _cfg.lanc_zoom)  break;  // LANC zoom has no position motor
             take_find_settings(axis, p, len);
+            if (axis == AXIS_SLIDER) end_teaching();
             mount.findLimits(axis, on_limits_found);
             break;
         }
@@ -1277,6 +1770,7 @@ static void dispatch(const ParsedPacket &pkt) {
             if (axis == AXIS_SLIDER && !_cfg.has_slider) break;  // no slider hardware
             if (axis == AXIS_ZOOM   &&  _cfg.lanc_zoom)  break;  // LANC zoom has no position motor
             take_find_settings(axis, p, len);
+            if (axis == AXIS_SLIDER) end_teaching();
             mount.findHome(axis, on_home_complete);
             break;
         }
@@ -1346,6 +1840,8 @@ static void dispatch(const ParsedPacket &pkt) {
                 _slot_occupied = 0;
                 _slot_at       = 0;
                 memset(_subjects, 0, sizeof(_subjects));
+                for (SubjectAimFix &f : _subject_fix) f = SubjectAimFix();
+                drop_teaching();
                 // The SELECTED subject too.  stopAll() does not clear it, and
                 // the id outliving the mode is exactly the staleness the slot
                 // and subject wipes above exist to prevent.
@@ -1449,6 +1945,9 @@ static void dispatch(const ParsedPacket &pkt) {
             // remain under CV control while the slider moves to position.
             uint8_t axis_mask = (len >= 4) ? p[3] : 0x0F;
             if (slot >= NUM_SLOTS || !(_slot_occupied & (1u << slot))) break;
+            // In look-at mode what is stored there is a subject, and _slot_pos holds
+            // nothing: a goto (OSC sends one to any slot) ran every axis to its 0.
+            if (_cfg.look_at_mode) break;
             _target_slot = slot;
             if (axis_mask == 0x04) {
                 // Slider-only: move slider via individual moveAsync so the
@@ -1471,6 +1970,13 @@ static void dispatch(const ParsedPacket &pkt) {
             if (len < 1) break;
             uint8_t slot = p[0];
             if (slot >= NUM_SLOTS) break;
+            // In look-at mode it is a subject.  Only the PC app says so, with
+            // CMD_DELETE_SUBJECT: cleared from anywhere else, it was gone from the
+            // screens and still there to be aimed at.
+            if (_cfg.look_at_mode && slot < MAX_SUBJECTS) {
+                forget_subject(slot);
+                break;
+            }
             _slot_occupied &= ~(1u << slot);
             _slot_at       &= ~(1u << slot);
             memset(_slot_pos[slot], 0, sizeof(_slot_pos[slot]));
@@ -1534,18 +2040,12 @@ static void dispatch(const ParsedPacket &pkt) {
 
         case CMD_DELETE_SUBJECT: {
             if (len < 1) break;
-            uint8_t id = p[0] & 0x07;
-            memset(&_subjects[id], 0, sizeof(SubjectRecord));
-            _subjects[id].valid = false;
-            _subject_fix[id] = SubjectAimFix();
-            _slot_occupied &= ~(1u << id);
-            send_subject_list();
-            send_status();
+            forget_subject(p[0] & 0x07);
             break;
         }
 
         // ------------------------------------------------------------------
-        // CMD_ADD_SUBJECT_START — begin 2-point calibration.
+        // CMD_ADD_SUBJECT_START — begin teaching a subject.
         //   payload: subject_id(1) + name(16) = 17 bytes
         //
         // Operator has already positioned the slider at one end and aimed
@@ -1576,26 +2076,26 @@ static void dispatch(const ParsedPacket &pkt) {
                 ESP_SERIAL.write(nack_buf, nack_len);
                 break;
             }
-            if (_calib_state != CalibState::IDLE) {
-                _calib_state = CalibState::IDLE;  // abort any previous attempt
+            _calib_state = CalibState::IDLE;      // abort any previous attempt
+
+            // The slider is being homed, or measured: it is not to be had, and what
+            // it counts from is about to change.
+            if (mount.getState() == STATE_FINDING_LIMITS) {
+                Serial.println("[Calib] ERROR — the mount is finding its limits");
+                send_calib_prompt(CALIB_ERROR);
+                break;
             }
-            _calib_dest_phys = 0;
 
             _calib_subject_id = p[0] & 0x07;
             memcpy(_calib_name, p + 1, SUBJECT_NAME_LEN);
             _calib_name[SUBJECT_NAME_LEN - 1] = '\0';
 
             // Record observation A at the current position (operator has aimed).
-            // Store LOGICAL steps (orientation inversion applied) so the calibration
-            // solver's angle formula (angle = steps * dps + ref) is consistent with
-            // getTiltDeg() / getPanDeg() which also use logical steps.
-            _calib_xa_mm        = mount.getSliderMm();
-            _calib_pan_steps_A  = _cfg.pan_invert  ? -mount.getPosition(AXIS_PAN)  : mount.getPosition(AXIS_PAN);
-            _calib_tilt_steps_A = _cfg.tilt_invert ? -mount.getPosition(AXIS_TILT) : mount.getPosition(AXIS_TILT);
+            _calib_aim[0] = aim_here();
 
             Serial.printf("[Calib] START  subject=%d  name='%s'  xa=%.1fmm  pan=%ld  tilt=%ld\n",
                           (int)_calib_subject_id, _calib_name,
-                          _calib_xa_mm, (long)_calib_pan_steps_A, (long)_calib_tilt_steps_A);
+                          _calib_aim[0].mm, (long)_calib_aim[0].pan, (long)_calib_aim[0].tilt);
 
             // Move slider to whichever limit is FARTHEST from the current position.
             // This maximises the triangulation baseline regardless of where the
@@ -1621,19 +2121,15 @@ static void dispatch(const ParsedPacket &pkt) {
                               (long)dist_min, (long)dist_max,
                               (long)dest_phys, (long)dest_log, (int)_cfg.slider_invert);
 
-                _calib_dest_phys = dest_phys;
                 mount.moveSliderTo(dest_log, _active_sl_preset);
                 _calib_state = CalibState::MOVING_TO_B;
-                uint8_t b = (uint8_t)CALIB_MOVING_TO_B;
-                send_packet(CMD_CALIB_PROMPT, &b, 1);
+                send_calib_prompt(CALIB_MOVING_TO_B);
             } else {
                 // Slider limits not found — cannot move to opposite end.
                 // Send CALIB_ERROR so the PC shows a clear failure rather than
                 // a misleading "Slider Arrived" with nowhere to have travelled.
                 Serial.println("[Calib] ERROR — slider limits not set; run Find Limits first");
-                _calib_state = CalibState::IDLE;
-                uint8_t b = (uint8_t)CALIB_ERROR;
-                send_packet(CMD_CALIB_PROMPT, &b, 1);
+                send_calib_prompt(CALIB_ERROR);
             }
             break;
         }
@@ -1645,313 +2141,32 @@ static void dispatch(const ParsedPacket &pkt) {
             break;
 
         // ------------------------------------------------------------------
-        // CMD_ADD_SUBJECT_SET_B — record observation B, solve, save
+        // CMD_ADD_SUBJECT_SET_B — record observation B, solve, save, and on to the
+        // third place.  Sent again there: record the third, and solve again.
         // ------------------------------------------------------------------
         case CMD_ADD_SUBJECT_SET_B: {
+            if (_calib_state == CalibState::WAIT_THIRD) {
+                _calib_aim[2] = aim_here();
+                teach_from_three();
+                break;
+            }
             if (_calib_state != CalibState::WAIT_B) break;
 
-            // Store LOGICAL steps — same convention as observation A.
-            _calib_xb_mm        = mount.getSliderMm();
-            _calib_pan_steps_B  = _cfg.pan_invert  ? -mount.getPosition(AXIS_PAN)  : mount.getPosition(AXIS_PAN);
-            _calib_tilt_steps_B = _cfg.tilt_invert ? -mount.getPosition(AXIS_TILT) : mount.getPosition(AXIS_TILT);
-
+            _calib_aim[1] = aim_here();
             Serial.printf("[Calib] SET_B  xb=%.1fmm  pan_steps=%ld  tilt_steps=%ld\n",
-                          _calib_xb_mm, (long)_calib_pan_steps_B, (long)_calib_tilt_steps_B);
-            Serial.printf("[Calib] using  dps_pan=%.8f  dps_tilt=%.8f  ref_pan=%.4f  ref_tilt=%.4f\n",
-                          mount.getPanDegPerStep(), mount.getTiltDegPerStep(),
-                          mount.getPanRefDeg(), mount.getTiltRefDeg());
-
-            _calib_state = CalibState::IDLE;
-
-            // ── Solve for 3D subject position ────────────────────────────
-            float dps_p = mount.getPanDegPerStep();
-            float dps_t = mount.getTiltDegPerStep();
-            float ref_p = mount.getPanRefDeg();
-            float ref_t = mount.getTiltRefDeg();
-
-            float pan_A_deg  = (float)_calib_pan_steps_A  * dps_p + ref_p;
-            float tilt_A_deg = (float)_calib_tilt_steps_A * dps_t + ref_t;
-            float pan_B_deg  = (float)_calib_pan_steps_B  * dps_p + ref_p;
-            float tilt_B_deg = (float)_calib_tilt_steps_B * dps_t + ref_t;
-
-            // Warn if tilt observations are both near zero — this almost always
-            // means the Manual Ref was set while the camera was already aimed at
-            // the subject (tilted upward), making that direction read as 0°.
-            // Check BEFORE any auto-reference override.
-            if (fabsf(tilt_A_deg) < 3.0f && fabsf(tilt_B_deg) < 3.0f) {
-                Serial.printf("[Calib] WARNING — tilt_A=%.2f° tilt_B=%.2f° are both near zero.\n",
-                              tilt_A_deg, tilt_B_deg);
-                Serial.println("[Calib]   Subject height (Y) will be computed as ~0.");
-                Serial.println("[Calib]   If your subject is above/below the slider, the");
-                Serial.println("[Calib]   Manual Ref was probably set while the camera was");
-                Serial.println("[Calib]   already aimed at the subject. Set the ref with the");
-                Serial.println("[Calib]   camera truly HORIZONTAL and PERPENDICULAR to the rail.");
-            }
-
-            // If the stored reference is zero (or otherwise wrong), the motor's
-            // accumulated step count maps to a pan angle outside ±90°, making
-            // one ray point backward and the solve fail.  Detect this and compute
-            // a self-consistent auto-reference from the midpoint between the two
-            // observations: this centres both angles symmetrically around 0° so
-            // both rays point forward regardless of where the motor home is.
-            // A small residual error (≈ subject X offset from slider midpoint /
-            // depth) remains, but the solve is still usable for storing the subject.
-            if (fabsf(pan_A_deg) > 85.0f || fabsf(pan_B_deg) > 85.0f) {
-                float mid_p = ((float)_calib_pan_steps_A  + (float)_calib_pan_steps_B)  * 0.5f;
-                float mid_t = ((float)_calib_tilt_steps_A + (float)_calib_tilt_steps_B) * 0.5f;
-                float ref_p_auto = -mid_p * dps_p;
-                float ref_t_auto = -mid_t * dps_t;
-                pan_A_deg  = (float)_calib_pan_steps_A  * dps_p + ref_p_auto;
-                tilt_A_deg = (float)_calib_tilt_steps_A * dps_t + ref_t_auto;
-                pan_B_deg  = (float)_calib_pan_steps_B  * dps_p + ref_p_auto;
-                tilt_B_deg = (float)_calib_tilt_steps_B * dps_t + ref_t_auto;
-                Serial.printf("[Calib] auto-ref: ref_p=%.3f ref_t=%.3f"
-                              "  pan_A=%.2f pan_B=%.2f (stored ref was zero/stale)\n",
-                              ref_p_auto, ref_t_auto, pan_A_deg, pan_B_deg);
-            }
-
-            float sx, sy, sz;
-            bool ok = solve_subject_3d(_calib_xa_mm, _calib_xb_mm,
-                                        pan_A_deg, tilt_A_deg,
-                                        pan_B_deg, tilt_B_deg,
-                                        &sx, &sy, &sz);
-
-            if (!ok) {
-                Serial.println("[Calib] SOLVE FAILED — parallel rays (denom~0)");
-                uint8_t b = (uint8_t)CALIB_ERROR;
-                send_packet(CMD_CALIB_PROMPT, &b, 1);
-                break;
-            }
-            if (sz < -200.0f) {
-                Serial.printf("[Calib] SOLVE FAILED — sz=%.1fmm (subject far behind slider)\n", sz);
-                uint8_t b = (uint8_t)CALIB_ERROR;
-                send_packet(CMD_CALIB_PROMPT, &b, 1);
-                break;
-            }
-
-            // sz is between -200 mm and 10 mm: subject is very close to the
-            // slider rail (nearly beside it).  The geometry is near-degenerate
-            // but usable — clamp to a small positive depth so the look-at maths
-            // can compute valid angles.  Skip dps refinement in this case
-            // because the clamped sz makes the computed true angles unreliable.
-            bool sz_clamped = false;
-            if (sz < 10.0f) {
-                Serial.printf("[Calib] NOTE — sz=%.1fmm (subject very close to rail) — clamped to 10mm\n", sz);
-                Serial.println("[Calib]       Tracking angles will be extreme near this end of slider.");
-                sz = 10.0f;
-                sz_clamped = true;
-            }
-
-            Serial.printf("[Calib] SOLVED  subject=(%d) '%s'  x=%.1f  y=%.1f  z=%.1f mm\n",
-                          (int)_calib_subject_id, _calib_name, sx, sy, sz);
-
-            // Warn if sy is suspiciously small — means tilt wasn't aimed at the
-            // subject during calibration, so tilt tracking will be flat/wrong.
-            if (fabsf(sy) < 50.0f) {
-                Serial.printf("[Calib] WARNING — sy=%.1fmm is nearly zero.\n", sy);
-                Serial.println("[Calib]   Tilt will not track correctly.");
-                Serial.println("[Calib]   Re-calibrate: aim tilt UP/DOWN at the subject");
-                Serial.println("[Calib]   from BOTH slider positions.");
-            }
-
-            // ── Check deg/step against the geometry — REPORT, never apply ──
-            //
-            // The solved position implies what the pan angle should have been at
-            // A and B, and dividing that by the step count gives a deg/step this
-            // one subject is consistent with.  That number used to be WRITTEN
-            // BACK, to _cfg and to MountMotion.
-            //
-            // It cannot be.  deg/step is the global scale from motor steps to
-            // world angles — every subject is tracked through it.  Subjects are
-            // stored as solved 3D POINTS, not as the observations they came from,
-            // so moving the scale re-reads every existing point against different
-            // arithmetic and nothing can re-derive them.  Calibrate a second
-            // subject and the first one stops aiming where it was set.  Reported
-            // on the rig on 2026-08-25: "the 1st subject set a & b is pretty much
-            // lost".
-            //
-            // It was not even self-consistent for the subject being calibrated.
-            // The solve above runs on the OLD scale and the write happened after,
-            // so that subject was stored in one frame and tracked in another —
-            // small enough to look fine, which is why only the second calibration
-            // showed the fault.
-            //
-            // The operator's argument is the right one: the A and B observations
-            // are facts about where the camera was pointed, and the reference is
-            // what ties them to the world.  A later subject is not evidence that
-            // an earlier one was measured wrongly.
-            //
-            // The nominal scale needs no refining anyway.  It is derived from the
-            // tooth counts in MountMotion.h — 270/36 exactly, 0.9 deg per full
-            // step, 256 microsteps — and a toothed belt does not slip.  If those
-            // constants are ever wrong the fix is to correct them, not to have
-            // each calibration quietly bend the frame towards its own subject.
-            //
-            // So the number is still computed and printed, because a large
-            // disagreement would mean the drive geometry is genuinely wrong and
-            // that is worth knowing.  It is not applied.
-            // Skip if sz was clamped — the clamped z would produce unreliable angles.
-            float pan_A_true  = look_at_pan_deg(_calib_xa_mm, sx, sz);
-            float pan_B_true  = look_at_pan_deg(_calib_xb_mm, sx, sz);
-            float tilt_A_true = look_at_tilt_deg(_calib_xa_mm, sx, sy, sz);
-            float tilt_B_true = look_at_tilt_deg(_calib_xb_mm, sx, sy, sz);
-
-            int32_t pan_step_diff  = _calib_pan_steps_B  - _calib_pan_steps_A;
-            int32_t tilt_step_diff = _calib_tilt_steps_B - _calib_tilt_steps_A;
-
-            // How far off nominal is worth mentioning.  Below this it is
-            // measurement noise on one subject; above it, suspect the tooth
-            // counts in MountMotion.h rather than this calibration.
-            const float DPS_REPORT_TOL = 0.05f;   // 5%
-
-            // Minimum angle-variation guard: if the true angle difference across
-            // the slider travel is less than 3°, the dps estimate is unreliable
-            // (tiny step count magnified by floating-point noise).  Specifically,
-            // a near-horizontal subject gives <0.1° tilt variation — accepting
-            // that dps would corrupt all subsequent tilt tracking.  Skip refinement
-            // and keep the current (nominal or previously-refined) value.
-            Serial.printf("[Calib] angle variation: pan=%.3f°  tilt=%.3f°"
-                          "  step_diff: pan=%ld  tilt=%ld\n",
-                          fabsf(pan_B_true - pan_A_true), fabsf(tilt_B_true - tilt_A_true),
-                          (long)pan_step_diff, (long)tilt_step_diff);
-
-            if (!sz_clamped && abs(pan_step_diff) > 100 &&
-                    fabsf(pan_B_true - pan_A_true) >= 3.0f) {
-                float implied = (pan_B_true - pan_A_true) / (float)pan_step_diff;
-                float err = fabsf(implied - NOMINAL_PAN_DEG_PER_STEP)
-                            / NOMINAL_PAN_DEG_PER_STEP;
-                if (err > DPS_REPORT_TOL) {
-                    Serial.printf("[Calib] NOTE pan deg/step implied by this subject is "
-                                  "%.8f, %.1f%% from nominal %.8f — NOT applied. If that "
-                                  "persists across subjects, check PAN_DRIVEN_TEETH / "
-                                  "PAN_DRIVER_TEETH.\n",
-                                  implied, err * 100.0f, NOMINAL_PAN_DEG_PER_STEP);
-                }
-            }
-            if (!sz_clamped && abs(tilt_step_diff) > 100 &&
-                    fabsf(tilt_B_true - tilt_A_true) >= 3.0f) {
-                float implied = (tilt_B_true - tilt_A_true) / (float)tilt_step_diff;
-                float err = fabsf(implied - NOMINAL_TILT_DEG_PER_STEP)
-                            / NOMINAL_TILT_DEG_PER_STEP;
-                if (err > DPS_REPORT_TOL) {
-                    Serial.printf("[Calib] NOTE tilt deg/step implied by this subject is "
-                                  "%.8f, %.1f%% from nominal %.8f — NOT applied. If that "
-                                  "persists across subjects, check TILT_DRIVEN_TEETH / "
-                                  "TILT_DRIVER_TEETH.\n",
-                                  implied, err * 100.0f, NOMINAL_TILT_DEG_PER_STEP);
-                }
-            }
-
-            // ── The reference is NOT recalibrated here ─────────────────────
-            //
-            // This used to derive a new pan/tilt reference from the SET_B
-            // position and call mount.setLookAtRef() with it, on the grounds
-            // that the solved geometry knows better than a manual 0/0.
-            //
-            // It is the same fault as the deg/step refinement above, and a
-            // bigger one. The reference is GLOBAL — every stored subject is
-            // aimed at through it — and subjects are kept as solved points, not
-            // as the observations behind them. Moving it re-aims all of them and
-            // nothing can re-derive them. The block's own comment said as much:
-            // "All subjects share this one global reference". That was offered
-            // as the benefit; it is the defect.
-            //
-            // It is also circular. The solve that produces pan_B_true ran on the
-            // CURRENT reference, so deriving a new reference from it feeds the
-            // solve's own error back in as fact, then applies it to every
-            // subject calibrated before it.
-            //
-            // The operator's account of this is the correct one: the reference
-            // is set once, deliberately, with the camera level and square to the
-            // rail, and the A and B observations are facts measured against it.
-            // A later subject is not evidence that an earlier one was wrong.
-            //
-            // ── Store subject in RAM (volatile — not persisted to EEPROM) ──
-            SubjectRecord &rec = _subjects[_calib_subject_id];
-            rec.valid = true;
-            rec.x = sx;  rec.y = sy;  rec.z = sz;
-            memcpy(rec.name, _calib_name, SUBJECT_NAME_LEN);
-            _slot_occupied |= (1u << _calib_subject_id);
-
-            Serial.printf("[Calib] Subject %d stored  (%.1f, %.1f, %.1f)mm"
-                          "  against ref (unchanged): pan=%.4f°  tilt=%.4f°\n",
-                          (int)_calib_subject_id, sx, sy, sz,
-                          mount.getPanRefDeg(), mount.getTiltRefDeg());
-
-            // ── How far the sightings missed it, put back into the aim ────
-            //
-            // The solved point is the midpoint of the two sightlines' closest
-            // approach, and two sightlines aimed by hand almost never cross —
-            // so it lies on neither.  Aimed at from where Set B was just
-            // pressed, it pointed the camera somewhere else, and starting a
-            // look-at move from there swung it off the shot the operator had
-            // just set (2026-11-18: "they are absolute values that I created").
-            //
-            // The miss is measured in the frame tracking uses — steps against
-            // the session reference — whatever frame the solve itself ran in,
-            // because it is tracking that has to land on A and B.  An auto-
-            // reference solve (above) therefore shows up here as a large miss
-            // and is refused rather than baked in.
-            float miss_pan_A  = (float)_calib_pan_steps_A  * dps_p + ref_p
-                              - look_at_pan_deg(_calib_xa_mm, sx, sz);
-            float miss_tilt_A = (float)_calib_tilt_steps_A * dps_t + ref_t
-                              - look_at_tilt_deg(_calib_xa_mm, sx, sy, sz);
-            float miss_pan_B  = (float)_calib_pan_steps_B  * dps_p + ref_p
-                              - look_at_pan_deg(_calib_xb_mm, sx, sz);
-            float miss_tilt_B = (float)_calib_tilt_steps_B * dps_t + ref_t
-                              - look_at_tilt_deg(_calib_xb_mm, sx, sy, sz);
-            while (miss_pan_A >  180.0f) miss_pan_A -= 360.0f;
-            while (miss_pan_A < -180.0f) miss_pan_A += 360.0f;
-            while (miss_pan_B >  180.0f) miss_pan_B -= 360.0f;
-            while (miss_pan_B < -180.0f) miss_pan_B += 360.0f;
-            float worst_miss = fmaxf(fmaxf(fabsf(miss_pan_A), fabsf(miss_tilt_A)),
-                                     fmaxf(fabsf(miss_pan_B), fabsf(miss_tilt_B)));
-
-            uint8_t miss_flags;
-            SubjectAimFix fix;            // none, unless it is put back below
-            if (sz_clamped) {
-                // Beside the rail the solved angles swing wildly with position;
-                // a miss measured there says nothing about anywhere else.
-                miss_flags = SUBJECT_MISS_BESIDE_RAIL;
-            } else if (worst_miss > SUBJECT_AIM_FIX_MAX_DEG) {
-                miss_flags = SUBJECT_MISS_TOO_BIG;
+                          _calib_aim[1].mm, (long)_calib_aim[1].pan, (long)_calib_aim[1].tilt);
+            if (teach_from_two()) {
+                show_subject();
+                go_to_third_place();
             } else {
-                miss_flags  = SUBJECT_MISS_APPLIED;
-                fix.xa_mm   = _calib_xa_mm;
-                fix.xb_mm   = _calib_xb_mm;
-                fix.pan_a   = miss_pan_A;
-                fix.tilt_a  = miss_tilt_A;
-                fix.pan_b   = miss_pan_B;
-                fix.tilt_b  = miss_tilt_B;
+                drop_teaching();
             }
-            _subject_fix[_calib_subject_id] = fix;
-            Serial.printf("[Calib] sightings missed the solved point by pan %+.2f° tilt %+.2f° "
-                          "at A, pan %+.2f° tilt %+.2f° at B — %s\n",
-                          miss_pan_A, miss_tilt_A, miss_pan_B, miss_tilt_B,
-                          (miss_flags & SUBJECT_MISS_APPLIED) ? "put back: A and B aim as set"
-                          : (miss_flags & SUBJECT_MISS_TOO_BIG) ? "TOO BIG to be aiming error, NOT put back"
-                          : "subject beside the rail, NOT put back");
-
-            // Notify all clients — SOLVED, and how far the sightings missed.
-            uint8_t solved[SUBJECT_MISS_PAYLOAD_LEN];
-            encode_subject_miss(solved, miss_pan_A, miss_tilt_A, miss_pan_B, miss_tilt_B,
-                                _calib_subject_id, miss_flags);
-            send_packet(CMD_CALIB_PROMPT, solved, SUBJECT_MISS_PAYLOAD_LEN);
-            send_subject_list();
-            send_status();
-
-            // Auto-select the newly stored subject so all UIs (web app, hub
-            // display, PC app) immediately show a green border without the
-            // operator having to press the button again.
-            mount.setLookAtSubject(sx, sy, sz, _calib_subject_id,
-                                   _subject_fix[_calib_subject_id]);
-            send_look_at_status();
             break;
         }
 
         case CMD_ADD_SUBJECT_ABORT: {
-            _calib_state = CalibState::IDLE;
             mount.stopAll();
+            if (!leave_third_aim()) _calib_state = CalibState::IDLE;
             Serial.println("[Calib] ABORTED");
             break;
         }
@@ -1995,7 +2210,7 @@ static void dispatch(const ParsedPacket &pkt) {
                 // Its sighting miss too, or the reference would be set against
                 // a slightly different aim from the one tracking then flies.
                 float fix_pan, fix_tilt;
-                MountMotion::aimFixAt(_subject_fix[subj_id], cx, &fix_pan, &fix_tilt);
+                subject_fix_at(_subject_fix[subj_id], cx, &fix_pan, &fix_tilt);
                 exp_pan  += fix_pan;
                 exp_tilt += fix_tilt;
 
@@ -2077,6 +2292,7 @@ static void dispatch(const ParsedPacket &pkt) {
             int32_t cur_phys, phys_dest, cur_log, dest_log;
             arrow_dest(direction, &cur_phys, &phys_dest, &cur_log, &dest_log);
 
+            leave_third_aim();
             const SubjectRecord &r = _subjects[subj_id];
             mount.setLookAtSubject(r.x, r.y, r.z, subj_id, _subject_fix[subj_id]);
 
@@ -2146,6 +2362,8 @@ static void dispatch(const ParsedPacket &pkt) {
                 break;
             }
 
+            leave_third_aim();
+
             // Aim at nothing.  A subject still held is let go, and with it
             // any pan/tilt the tracker was driving; every client hears it.
             if (mount.getLaSubjectId() != 0xFF) {
@@ -2203,6 +2421,7 @@ static void dispatch(const ParsedPacket &pkt) {
                 send_look_at_status();
                 break;
             }
+            if (subj_id != _calib_subject_id) leave_third_aim();
             const SubjectRecord &r = _subjects[subj_id];
             mount.setLookAtSubject(r.x, r.y, r.z, subj_id, _subject_fix[subj_id]);
             if (mount.getState() == STATE_LOOK_AT_MOVE ||

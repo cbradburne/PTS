@@ -22,6 +22,8 @@ ends of the blend are recomputed from the rail position every tick.
      (how it goes is run by test_look_at_run.py, at all four dials).
   4. A model of the controller, closed-loop, on a deliberately hard case: with
      tracking's allowances it follows and lands; without them it falls behind.
+     (How the head keeps up with the rail outside a switch is flown on the real
+     code in test_look_at_run.py: "close and fast".)
 
 Run directly, or via tools/run_tests.sh with the rest.
 """
@@ -114,6 +116,8 @@ FAST = float(re.search(r"LOOK_AT_BRAKE_FACTOR\s*=\s*([\d.]+)f", drive).group(1))
 SLOW = float(re.search(r"LOOK_AT_SLEW_BRAKE_FACTOR\s*=\s*([\d.]+)f", drive).group(1))
 BOOST = float(re.search(r"LOOK_AT_SLEW_ACCEL_BOOST\s*=\s*([\d.]+)f", drive).group(1))
 assert "float blend_brake  = fmaxf(_la_blend_brake, LOOK_AT_BRAKE_FACTOR);" in drive
+assert "float speed = rail_steps_s;" in drive and "speed += abs_speed;" in drive, \
+    "the slider's share of the speed is no longer what this model adds"
 DPS = 0.9 / (256 * (270 / 36))
 MAX = define("AXIS_MAX_STEPS_S") * DPS
 KP = define("LOOK_AT_KP_STEPS") * DPS
@@ -136,11 +140,13 @@ def run(floors, dial, s1, s2, v_slide, x0, t_switch, extra=4.0):
         acc_lim = max(acc_lim, TRACK_MIN)
 
     def setpoint(t):
-        x = x_at(t)
-        if t < t_switch:
-            return pan(s1, x)
-        u = min((t - t_switch) / T, 1.0)
-        e = u * u * (3 - 2 * u)
+        return aim(x_at(t), phase(t))
+
+    def phase(t):
+        u = min(max(t - t_switch, 0.0) / T, 1.0)
+        return u * u * (3 - 2 * u)
+
+    def aim(x, e):
         return pan(s1, x) + e * (pan(s2, x) - pan(s1, x))
 
     cam, vel, t, dt = setpoint(0.0), 0.0, 0.0, 0.001
@@ -170,7 +176,9 @@ def run(floors, dial, s1, s2, v_slide, x0, t_switch, extra=4.0):
             stepper_acc = acc * BOOST if slew else acc
             v_p = abs(err) / KP * MAX
             v_sqrt = min(math.sqrt(2 * acc * abs(err)), vmaxb)
-            cmd = math.copysign(min(v_p, v_sqrt), err)
+            # On top of how fast the slider turns the aim at this point of the switch.
+            rail = (aim(x_at(t + 0.02), phase(t)) - setpoint(t)) / 0.02
+            cmd = max(-MAX, min(MAX, rail + math.copysign(min(v_p, v_sqrt), err)))
         step = stepper_acc * dt                # the motor ramps to the command
         vel = cmd if abs(cmd - vel) <= step else vel + math.copysign(step, cmd - vel)
         cam += vel * dt
@@ -190,9 +198,9 @@ print(f"   with tracking's allowances:    worst following error {worst_new:5.2f}
       f"then {final_new:.3f}° off")
 print(f"   capped at the dial's peak only: worst following error {worst_old:5.2f}°, "
       f"then {final_old:.3f}° off")
-# The P-loop on its own trails anything moving by speed / 20 per second of
-# gain — about half a degree here — so that is the bar, not zero.
-assert worst_new < 0.6, \
+# The P-loop trails a switch by a twentieth of a second of its own speed, 5 deg/s
+# here: a quarter of a degree, so that is the bar, not zero.
+assert worst_new < 0.3, \
     f"the camera trails the switch by {worst_new:.2f}° even with tracking's room"
 assert final_new < 0.05, f"it does not land on the new subject ({final_new:.3f}° off)"
 assert worst_old > 4 * worst_new and worst_old > 1.0, \

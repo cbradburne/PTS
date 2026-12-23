@@ -155,13 +155,18 @@ print("   anything else still does a plain relative move    OK")
 assert "LOOK_AT_MAX_DEG_S" in rel, \
     "the nudge asks for a different pan/tilt speed limit than every other look-at move"
 starts = len(re.findall(r"mount\.startLookAtMove\(", INO))
-assert starts == 3, \
+assert starts == 4, \
     f"{starts} call sites for startLookAtMove — expected the rail-end command, " \
-    "the slide (◀/▶ with no subject) and the nudge"
+    "the slide (◀/▶ with no subject), the nudge, and the ride to where a subject's " \
+    "third aim is taken"
 slide = INO[INO.index("case CMD_START_SLIDE: {"):]
 slide = slide[:slide.index("\n        }\n")]
 assert "mount.startLookAtMove(cur_log, dest_log, preset," in slide and \
        "LOOK_AT_MAX_DEG_S" in slide, "the slide does not start through the same entry point"
+third = INO[INO.index("static void go_to_third_place() {"):]
+third = third[:third.index("\n}\n")]
+assert "mount.startLookAtMove(cur_log, dest_log, _active_sl_preset," in third and \
+       "LOOK_AT_MAX_DEG_S" in third, "the ride to the third aim does not start through the same entry point"
 print("   same entry point and speed cap as a rail-end move  OK")
 
 # Tapping the same button twice must not restart the move: a move already running

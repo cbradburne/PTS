@@ -200,8 +200,8 @@
     <h2>Look-at tracking</h2>
     <p class="lead">The signature move: the camera keeps aiming at a fixed
     subject while the slider travels. Calibrate a subject once — aim at it from
-    both ends of the rail, two taps — and the mount solves its 3D position by
-    triangulation. From then on, pan and tilt become <i>derived</i> values,
+    both ends of the rail and the middle, three taps — and the mount solves its 3D
+    position by triangulation. From then on, pan and tilt become <i>derived</i> values,
     computed continuously from the slider position, and the shot stays locked
     on the presenter while the camera orbits past.</p>
 
@@ -209,15 +209,17 @@
       <svg viewBox="0 0 860 300" font-family="-apple-system,Segoe UI,Roboto,sans-serif">
         <!-- rail -->
         <line x1="80" y1="240" x2="640" y2="240" stroke="#4f6b8f" stroke-width="5" stroke-linecap="round"/>
-        <text x="360" y="270" fill="#8a97a8" font-size="12" text-anchor="middle">slider rail (X)</text>
+        <text x="470" y="270" fill="#8a97a8" font-size="12" text-anchor="middle">slider rail (X)</text>
         <!-- camera positions -->
         <g>
           <circle cx="140" cy="240" r="9" fill="#1565C0"/>
-          <circle cx="580" cy="240" r="9" fill="#1565C0" opacity=".45"/>
-          <circle cx="360" cy="240" r="9" fill="#4f9ce8"/>
-          <text x="140" y="222" fill="#8fb3dd" font-size="11" text-anchor="middle">cal A</text>
-          <text x="580" y="222" fill="#8fb3dd" font-size="11" text-anchor="middle">cal B</text>
-          <text x="360" y="220" fill="#cfe2f7" font-size="11" text-anchor="middle">camera</text>
+          <circle cx="360" cy="240" r="9" fill="#1565C0"/>
+          <circle cx="580" cy="240" r="9" fill="#1565C0"/>
+          <circle cx="250" cy="240" r="9" fill="#4f9ce8"/>
+          <text x="132" y="222" fill="#8fb3dd" font-size="11" text-anchor="middle">cal A</text>
+          <text x="354" y="222" fill="#8fb3dd" font-size="11" text-anchor="middle">cal C</text>
+          <text x="572" y="222" fill="#8fb3dd" font-size="11" text-anchor="middle">cal B</text>
+          <text x="250" y="276" fill="#cfe2f7" font-size="11" text-anchor="middle">camera</text>
         </g>
         <!-- subject -->
         <circle cx="700" cy="80" r="13" fill="#d4b83a"/>
@@ -226,14 +228,16 @@
         <!-- sight lines -->
         <g stroke-dasharray="6 5" stroke-width="1.6" fill="none">
           <line x1="140" y1="240" x2="700" y2="80" stroke="#7fbf72" opacity=".8"/>
+          <line x1="360" y1="240" x2="700" y2="80" stroke="#7fbf72" opacity=".8"/>
           <line x1="580" y1="240" x2="700" y2="80" stroke="#7fbf72" opacity=".8"/>
-          <line x1="360" y1="240" x2="700" y2="80" stroke="#e0e6ee"/>
+          <line x1="250" y1="240" x2="700" y2="80" stroke="#e0e6ee"/>
         </g>
-        <text x="250" y="130" fill="#7fbf72" font-size="12">two calibration rays → 3D solve</text>
-        <text x="490" y="215" fill="#e0e6ee" font-size="12">live: pan/tilt derived from slider X</text>
+        <text x="250" y="125" fill="#7fbf72" font-size="12">three calibration rays → 3D solve</text>
+        <text x="652" y="180" fill="#e0e6ee" font-size="12">live: pan/tilt derived</text>
+        <text x="652" y="197" fill="#e0e6ee" font-size="12">from slider X</text>
         <!-- travel arrow -->
         <g stroke="#4f9ce8" stroke-width="2.4" fill="none">
-          <path d="M 300 252 L 430 252" marker-end="url(#arr2)"/>
+          <path d="M 205 254 L 310 254" marker-end="url(#arr2)"/>
         </g>
         <defs>
           <marker id="arr2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">

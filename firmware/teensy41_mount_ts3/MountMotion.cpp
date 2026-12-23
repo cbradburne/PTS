@@ -2162,6 +2162,25 @@ void MountMotion::_headSpeed(float *pan_dps, float *tilt_dps) const {
     if (_tilt_invert) *tilt_dps = -*tilt_dps;
 }
 
+// How fast the slider, at the speed it has, turns the aim at a point, deg/s: from
+// here to where it will be at the next tick.
+void MountMotion::_railTurns(float cx, float sx, float sy, float sz,
+                             const SubjectAimFix &fix,
+                             float *pan_dps, float *tilt_dps) const {
+    const float dt   = 0.001f * LOOK_AT_INTERVAL_MS;
+    const float next = cx + dt * _stepper[AXIS_SLIDER]->getSpeed() *
+                            (_slider_invert ? -_slider_mm_per_step : _slider_mm_per_step);
+    float wx, wy, pan, tilt, fp, ft, pan_next, tilt_next, fp_next, ft_next;
+    _railWorldPos(cx, &wx, &wy);
+    _aimFrom(sx, sy, sz, wx, wy, &pan, &tilt);
+    subject_fix_at(fix, cx, &fp, &ft);
+    _railWorldPos(next, &wx, &wy);
+    _aimFrom(sx, sy, sz, wx, wy, &pan_next, &tilt_next);
+    subject_fix_at(fix, next, &fp_next, &ft_next);
+    *pan_dps  = (pan_next  + fp_next - pan  - fp) / dt;
+    *tilt_dps = (tilt_next + ft_next - tilt - ft) / dt;
+}
+
 // One copy of "a point looked at from here, at these angles, this far away".
 // Two callers need it, and a third hand-rolled projection is exactly how the
 // aim geometry drifted apart before.
@@ -2174,24 +2193,12 @@ void MountMotion::_pointFromAim(float wx, float wy, float pan_deg, float tilt_de
     *sz =      h * cosf(pan_r);
 }
 
-// A subject's sighting miss at one rail position: A's at and before A, B's at
-// and beyond B, faded in between.  A and B pressed in the same place leave no
-// span to fade across, so they share their average.
-void MountMotion::aimFixAt(const SubjectAimFix &f, float cx_mm,
-                           float *dpan_deg, float *dtilt_deg) {
-    float span = f.xb_mm - f.xa_mm;
-    float u    = (fabsf(span) < 1.0f) ? 0.5f
-                                      : constrain((cx_mm - f.xa_mm) / span, 0.0f, 1.0f);
-    *dpan_deg  = f.pan_a  + (f.pan_b  - f.pan_a)  * u;
-    *dtilt_deg = f.tilt_a + (f.tilt_b - f.tilt_a) * u;
-}
-
 void MountMotion::_subjectAim(float cx, float *pan_deg, float *tilt_deg) const {
     float wx, wy;
     _railWorldPos(cx, &wx, &wy);
     _aimFrom(_la_subject_x, _la_subject_y, _la_subject_z, wx, wy, pan_deg, tilt_deg);
     float fp, ft;
-    aimFixAt(_la_fix, cx, &fp, &ft);
+    subject_fix_at(_la_fix, cx, &fp, &ft);
     *pan_deg  += fp;
     *tilt_deg += ft;
 }
@@ -2202,7 +2209,7 @@ void MountMotion::_laAimNow(float cx, float wx, float wy,
     _aimFrom(_la_subject_x, _la_subject_y, _la_subject_z, wx, wy,
              &pan_b, &tilt_b);
     float fp, ft;
-    aimFixAt(_la_fix, cx, &fp, &ft);           // so A and B aim as they were set
+    subject_fix_at(_la_fix, cx, &fp, &ft);     // so where it was taught it aims as it was set
     pan_b  += fp;
     tilt_b += ft;
 
@@ -2217,7 +2224,7 @@ void MountMotion::_laAimNow(float cx, float wx, float wy,
              &pan_a, &tilt_a);
     // The side the blend leaves from keeps ITS miss too, or the first tick of
     // a switch would step the aim by it — the very jump the blend is for.
-    aimFixAt(_la_blend_from_fix, cx, &fp, &ft);
+    subject_fix_at(_la_blend_from_fix, cx, &fp, &ft);
     pan_a  += fp;
     tilt_a += ft;
 
@@ -2364,21 +2371,28 @@ void MountMotion::_takeHead() {
     const float runs = plan_run_on(fmaxf(fabsf(pan_dps), fabsf(tilt_dps)), dial_a, INFINITY);
     if (off <= LOOK_AT_AIM_ARRIVE_DEG && runs <= LOOK_AT_AIM_ARRIVE_DEG) return;
 
-    // As far ahead of a turning head as the tracker keeps the aim of one at
-    // that speed, or its first tick would brake it: _driveTowardTarget()'s
-    // two profiles, turned round.
-    const float kp_s = _la_max_steps_s[0] > 0.0f
-                     ? LOOK_AT_KP_STEPS / _la_max_steps_s[0] : 0.0f;
-    hpan  += pan_dps  * fmaxf(kp_s, fabsf(pan_dps)  / (2.0f * LOOK_AT_TRACK_ACCEL_MIN));
-    htilt += tilt_dps * fmaxf(kp_s, fabsf(tilt_dps) / (2.0f * LOOK_AT_TRACK_ACCEL_MIN));
-
     // At the subject's range: the blend interpolates angles, so the range only
     // has to be sane, and matching the destination keeps the start and end of
     // the turn the same distance away.
     float wx, wy, x, y, z;
     _railWorldPos(cx, &wx, &wy);
     const float bx = _la_subject_x - wx, bz = _la_subject_z;
-    _pointFromAim(wx, wy, hpan, htilt, sqrtf(bx * bx + bz * bz), &x, &y, &z);
+    const float range = sqrtf(bx * bx + bz * bz);
+    _pointFromAim(wx, wy, hpan, htilt, range, &x, &y, &z);
+
+    // As far ahead of a turning head as the tracker keeps the aim of one at
+    // that speed, or its first tick would brake it: _driveTowardTarget()'s
+    // two profiles, turned round.  They have nothing to do with the share of the
+    // speed that the slider calls for.
+    float pan_rail, tilt_rail;
+    _railTurns(cx, x, y, z, SubjectAimFix(), &pan_rail, &tilt_rail);
+    pan_dps  -= pan_rail;
+    tilt_dps -= tilt_rail;
+    const float kp_s = _la_max_steps_s[0] > 0.0f
+                     ? LOOK_AT_KP_STEPS / _la_max_steps_s[0] : 0.0f;
+    hpan  += pan_dps  * fmaxf(kp_s, fabsf(pan_dps)  / (2.0f * LOOK_AT_TRACK_ACCEL_MIN));
+    htilt += tilt_dps * fmaxf(kp_s, fabsf(tilt_dps) / (2.0f * LOOK_AT_TRACK_ACCEL_MIN));
+    _pointFromAim(wx, wy, hpan, htilt, range, &x, &y, &z);
     _blendFrom(x, y, z, SubjectAimFix());
 }
 
@@ -2401,22 +2415,17 @@ void MountMotion::_blendFrom(float from_x, float from_y, float from_z,
     // included, on both sides, exactly as _laAimNow() will fly them.
     float pan_a, tilt_a, pan_b, tilt_b, fp, ft;
     _aimFrom(from_x, from_y, from_z, wx, wy, &pan_a, &tilt_a);
-    aimFixAt(from_fix, cx, &fp, &ft);
+    subject_fix_at(from_fix, cx, &fp, &ft);
     pan_a += fp;  tilt_a += ft;
     _subjectAim(cx, &pan_b, &tilt_b);
 
     // The speed the head has over what it takes to stay on the point it leaves
     // from: on a moving rail that is a speed too, and it is in the aim already.
-    float pan_dps, tilt_dps;
+    float pan_dps, tilt_dps, pan_rail, tilt_rail;
     _headSpeed(&pan_dps, &tilt_dps);
-    float cx_soon = cx + 0.1f * _stepper[AXIS_SLIDER]->getSpeed() *
-                         (_slider_invert ? -_slider_mm_per_step : _slider_mm_per_step);
-    float pan_soon, tilt_soon;
-    _railWorldPos(cx_soon, &wx, &wy);
-    _aimFrom(from_x, from_y, from_z, wx, wy, &pan_soon, &tilt_soon);
-    aimFixAt(from_fix, cx_soon, &fp, &ft);
-    _la_run_on[0] = pan_dps  - (pan_soon  + fp - pan_a)  / 0.1f;
-    _la_run_on[1] = tilt_dps - (tilt_soon + ft - tilt_a) / 0.1f;
+    _railTurns(cx, from_x, from_y, from_z, from_fix, &pan_rail, &tilt_rail);
+    _la_run_on[0] = pan_dps  - pan_rail;
+    _la_run_on[1] = tilt_dps - tilt_rail;
 
     // It runs out as in any other move: at the dial's acceleration, within a
     // second at a gentle one, and up to twice as hard for a subject just ahead,
@@ -2838,13 +2847,31 @@ void MountMotion::_updateLookAt(bool check_slider_arrival) {
     float pan_deg, tilt_deg;
     _laAimNow(cx, wx, wy, &pan_deg, &tilt_deg);
 
+    //    And how fast the slider is turning them, which in a switch goes over from
+    //    the one to the other like the angles do.
+    float pan_rail = 0.0f, tilt_rail = 0.0f;
+    if (aiming) {
+        _railTurns(cx, _la_subject_x, _la_subject_y, _la_subject_z, _la_fix,
+                   &pan_rail, &tilt_rail);
+        const float e = _laBlendPhase();
+        if (e < 1.0f) {
+            float p, t;
+            _railTurns(cx, _la_blend_from[0], _la_blend_from[1], _la_blend_from[2],
+                       _la_blend_from_fix, &p, &t);
+            pan_rail  = p + (pan_rail  - p) * e;
+            tilt_rail = t + (tilt_rail - t) * e;
+        }
+    }
+
     // 4. Convert world-frame angles to target step counts via session reference
     int32_t pan_target  = (int32_t)((pan_deg  - _pan_ref_deg)  / _pan_deg_per_step);
     int32_t tilt_target = (int32_t)((tilt_deg - _tilt_ref_deg) / _tilt_deg_per_step);
+    pan_rail  /= _pan_deg_per_step;
+    tilt_rail /= _tilt_deg_per_step;
 
     // Apply orientation inversions
-    if (_pan_invert)  pan_target  = -pan_target;
-    if (_tilt_invert) tilt_target = -tilt_target;
+    if (_pan_invert)  { pan_target  = -pan_target;   pan_rail  = -pan_rail;  }
+    if (_tilt_invert) { tilt_target = -tilt_target;  tilt_rail = -tilt_rail; }
 
     // ── Rate-limited serial debug (every 500 ms) ─────────────────────────────
     static uint32_t _la_dbg_ms = 0;
@@ -2877,8 +2904,8 @@ void MountMotion::_updateLookAt(bool check_slider_arrival) {
     //    behind than the tracker otherwise does, so the tilt dipped and surged as
     //    a switch took over a head that was moving: 9.2 deg/s, 4.6, 8.8.
     if (aiming) {
-        _driveTowardTarget(AXIS_PAN,  pan_target,  _la_max_steps_s[0]);
-        _driveTowardTarget(AXIS_TILT, tilt_target, _la_max_steps_s[1]);
+        _driveTowardTarget(AXIS_PAN,  pan_target,  _la_max_steps_s[0], pan_rail);
+        _driveTowardTarget(AXIS_TILT, tilt_target, _la_max_steps_s[1], tilt_rail);
     }
 
     // 6. Detect slider arrival — transition to IDLE when slider finishes.
@@ -2956,8 +2983,7 @@ void MountMotion::_updateLookAt(bool check_slider_arrival) {
 //   v_sqrt = sqrt(2 × acc × |err|)            [constant-deceleration stopping]
 //
 //   • For small errors (< ~156 steps): v_p < v_sqrt → P wins.
-//     Motor speed is proportional to error — steady-state tracking of a
-//     slowly-moving geometric target.
+//     Motor speed is proportional to error.
 //
 //   • For large errors (subject switch, > ~156 steps): v_sqrt < v_p → sqrt wins.
 //     Speed is exactly what is needed to decelerate and arrive at the target
@@ -2981,13 +3007,21 @@ void MountMotion::_updateLookAt(bool check_slider_arrival) {
 // Both v_max_braking and acc scale down proportionally so the profile stays
 // self-consistent — the motor moves slower but still stops cleanly.
 // (Reducing motor_acc while keeping v_max_braking the same would break stopping.)
+//
+// All of that is about an error to be closed.  How fast the slider's own motion
+// turns the aim, rail_steps_s, is known and is no error: it is added as it is.
+// Until 2026-12-23 it was not, and the head had to be behind to move at all, by
+// 0.05 s of whatever the slider asked of it.  From 0.6 degrees of that on it was
+// taken for a switch of subject and held to 13.5 deg/s.  A subject 20 cm from the
+// rail, passed at 100 mm/s, asks for 27: the camera was left 28 degrees behind.
 // ---------------------------------------------------------------------------
 
-void MountMotion::_driveTowardTarget(int axis, int32_t target, float max_steps_s) {
+void MountMotion::_driveTowardTarget(int axis, int32_t target, float max_steps_s,
+                                     float rail_steps_s) {
     float err     = (float)(target - _stepper[axis]->getPosition());
     float abs_err = fabsf(err);
 
-    // Proportional speed: tracks a slowly-moving target; clamped to max.
+    // Proportional speed, clamped to max.
     float v_p = (abs_err / (float)LOOK_AT_KP_STEPS) * max_steps_s;
     if (v_p > max_steps_s) v_p = max_steps_s;
 
@@ -2996,7 +3030,7 @@ void MountMotion::_driveTowardTarget(int axis, int32_t target, float max_steps_s
     //
     // LOOK_AT_BRAKE_FACTOR caps the peak speed for subject switches / large
     // corrections as a fraction of max_pt_dps (90 deg/s).  Tracking during
-    // a slider move is governed by the P-gain, not this cap, so raising it
+    // a slider move is not under this cap (rail_steps_s), so raising it
     // does not make continuous tracking feel faster or more jerky.
     //   0.10 → ~9 deg/s,   very smooth (but can't track fast sliders)
     //   0.20 → ~18 deg/s,  smooth broadcast pan
@@ -3151,10 +3185,10 @@ void MountMotion::_driveTowardTarget(int axis, int32_t target, float max_steps_s
     // Use the smaller of the two: P for steady tracking, sqrt for large-error braking.
     float abs_speed = (v_p < v_sqrt) ? v_p : v_sqrt;
 
-    int32_t signed_spd;
-    if      (err >  0.5f) signed_spd =  (int32_t)abs_speed;
-    else if (err < -0.5f) signed_spd = -(int32_t)abs_speed;
-    else                  signed_spd = 0;
+    float speed = rail_steps_s;
+    if      (err >  0.5f) speed += abs_speed;
+    else if (err < -0.5f) speed -= abs_speed;
+    const int32_t signed_spd = (int32_t)constrain(speed, -max_steps_s, max_steps_s);
 
     _takeAxis(axis);
     _la_driving[axis] = true;

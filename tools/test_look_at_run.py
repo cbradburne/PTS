@@ -34,6 +34,13 @@ What the operator asked for, a piece at a time, and what has gone wrong with it:
                    move it changes.  It set off at once, the head landed where
                    the slider had been, was snapped after it, and the slider then
                    went to the end it had been given first
+  close and fast   a subject 21 cm from the rail, passed at 100 mm/s, turns the head
+                   at 27 degrees/s, and it stays on it: in a look-at move, by hand,
+                   turned round half-way, and through a switch, to it or from it.  Until 2026-12-23 the
+                   head went by its distance from the aim alone.  It trailed by 0.05 s
+                   at any speed, and past 12 degrees/s it was held to 13.5, as if that
+                   were a switch: 28 degrees behind, and at the end of the rail it was
+                   still catching up
   standing still   a subject chosen on a parked mount: pan and tilt land together
                    (2026-08-27: 5.8 s apart), and nothing else moves
 
@@ -57,8 +64,9 @@ if not CXX:
 MAIN = r'''
 #include "rig.h"
 static double GAP = 0;
-static const float WHO[8][3] = {{400, 100, 1500}, {900, -150, 2000}, {-500, 200, 1200}, {1500, 200, 1500},    // mm: along the rail, up, away
-                                {400,   0, 1500}, {900,    0, 2000}, {-500,   0, 1200}, {1500,   0, 1500}};   // and all of them level with the camera
+static const float WHO[10][3] = {{400, 100, 1500}, {900, -150, 2000}, {-500, 200, 1200}, {1500, 200, 1500},    // mm: along the rail, up, away
+                                {400,   0, 1500}, {900,    0, 2000}, {-500,   0, 1200}, {1500,   0, 1500},    // and all of them level with the camera
+                                {400, -214, 211}, {400, 0, 100}};                                             // close: Subj 5 of the bench mount; and closer still
 static void aimOf(int who, double mm, double &pan, double &tilt) {
     const double x = WHO[who][0] - mm, y = WHO[who][1], z = WHO[who][2];
     pan = std::atan2(x, z) * 180 / M_PI; tilt = std::atan2(y, std::sqrt(x * x + z * z)) * 180 / M_PI;
@@ -244,6 +252,24 @@ int main(int, char **argv) {
       r.fresh(); auto rail = [&] { r.stick(0, 0, 1000, 0); }; r.go(0.25, rail, [&] { least = std::min(least, r.speed(1) * UNIT[1]); return false; });
       r.go(5, rail); const double off = r.error(); r.say("by hand in a parked turn", off); printf("{\"name\":\"  its tilt\",\"at\":[%.3f,%.3f]}\n", had, least); }
 
+    // Close and fast.
+    for (int inv : {0, 1}) { Mount r(inv ? -100 : 100); const double way = inv ? -1 : 1; const std::string n = inv ? "close, inverted: " : "close: ";
+        // Inverted, all three motors run the other way for the same shot.
+        if (inv) { r.m->setOrientation(true, true, true); r.m->setLimits(AXIS_SLIDER, Rig::st(2, -RAIL_MM), 0); }
+        r.m->_sl_presets[4] = {100, 40}; const auto off = [&] { double p, t; aimOf(8, way * r.at(2), p, t); return std::max(std::fabs(way * r.at(0) - p), std::fabs(way * r.at(1) - t)); };
+        double worst = 0; const auto look = [&] { worst = std::max(worst, off()); return false; };
+        const auto to = [&](double mm) { r.m->startLookAtMove((int32_t)(way * r.m->getPosition(AXIS_SLIDER)), Rig::st(2, mm), 4, 47); };
+        const auto stands = [&] { look(); return r.m->getState() == STATE_IDLE && !r.turning(); };
+        r.m->setLookAtSubject(WHO[8][0], WHO[8][1], WHO[8][2], 8); to(790); r.go(60, nullptr, [&] { return r.m->getState() != STATE_LOOK_AT_PRE_AIM; });
+        r.fresh(); worst = 0; const double t = r.go(60, nullptr, stands); r.say(n + "a look-at move", t); printf("{\"name\":\"%soff\",\"at\":[%.4f]}\n", n.c_str(), worst);
+        to(20); r.go(4.6, nullptr, look); worst = 0; r.fresh(); to(790); r.go(3, nullptr, look); r.say(n + "turned round"); printf("{\"name\":\"%sturned round, off\",\"at\":[%.4f]}\n", n.c_str(), worst);
+        r.go(60, nullptr, stands); worst = 0; r.fresh(); r.go(7, [&] { r.m->jogSliderZoom(-1000, 0, 4); }, look); r.say(n + "by hand"); printf("{\"name\":\"%sby hand, off\",\"at\":[%.4f]}\n", n.c_str(), worst); }
+    { Mount r; r.m->_sl_presets[4] = {100, 40}; r.lookAt(0, 790); r.go(60, nullptr, [&] { return r.at(2) > 250; }); r.choose(8); r.fresh(); const double t = r.end(30); r.say("close: a switch to it", t); }
+    // Chosen on a slide, with the head standing; left for another; and one that asks for more than the head has, 57 degrees/s.
+    { Mount r; r.m->_sl_presets[4] = {100, 40}; r.slide(790, 4); r.go(60, nullptr, [&] { return r.at(2) > 300; }); r.choose(8); r.fresh(); const double t = r.end(30); r.say("close: chosen on a slide", t); }
+    { Mount r; r.m->_sl_presets[4] = {100, 40}; r.lookAt(8, 790); r.go(60, nullptr, [&] { return r.at(2) > 380; }); const double had = r.speed(0) * UNIT[0]; r.choose(0); r.fresh(); const double t = r.end(30); r.say("close: a switch from it", t); printf("{\"name\":\"  the pan had\",\"at\":[%.3f]}\n", had); }
+    { Mount r; r.m->_sl_presets[4] = {100, 40}; r.lookAt(9, 790); r.go(60, nullptr, [&] { return r.m->getState() != STATE_LOOK_AT_PRE_AIM; }); r.fresh(); const double t = r.end(60); r.say("closer still", t); }
+
     // Parked.
     for (int w = 0; w < 4; w++) { Mount r(250); double landed[2] = {}; const double t0 = g_now; r.choose(w);
         const double t = r.go(60, nullptr, [&] { for (int i = 0; i < 2; i++) if (r.turning(i)) landed[i] = g_now - t0; return r.m->getState() == STATE_IDLE && !r.turning(); });
@@ -253,6 +279,7 @@ int main(int, char **argv) {
 '''
 
 DIAL = {1: 1, 2: 5, 3: 10, 4: 15}                   # degrees/s, and /s2
+TRAILS = 0.05                                       # degrees: most of it the 50 steps the swing ends with
 
 
 def takes(d, v):
@@ -285,7 +312,7 @@ def check(got, gap):
         d = ends(f"dial {n}: the move")
         assert d["hi"][0] < 11.3125, f"dial {n}: the slider sets off, and the head turns away from where the subject goes: {d}"
         assert abs(d["at"][2] - 700) < 7e-3 and abs(d["took"] - 16) < 0.5, f"dial {n}: 600 mm at 40 mm/s: {d}"
-        assert d["off"] < 0.15, f"dial {n}: the head trails the subject by {d['off']} degrees"
+        assert d["off"] < TRAILS, f"dial {n}: the head trails the subject by {d['off']} degrees"
         assert got[f"dial {n}: straight back"]["slow"] < -5, f"dial {n}: already on the subject, and the slider waits: {got[f'dial {n}: straight back']}"
     d = got["a look-at move on top of a recall"]
     assert d["took"] == 0 and d["state"] == 5 and d["rate"] < 40, f"a look-at move sent during a recall jolts the head: {d['rate']} degrees/s2"
@@ -293,7 +320,7 @@ def check(got, gap):
     assert 15 < mm < 22 and 250 < zoom < 380, f"a look-at move sent during a recall: the slider runs on for {mm} mm before the head is there, the zoom for {zoom} steps"
     ends("  its end")
     d = got["sent on in a look-at move"]
-    assert d["took"] > 39.9 and d["off"] < 0.15 and d["state"] == 5, f"a look-at move sent further on its way: the slider slows to {d['took']} mm/s, the head is {d['off']} degrees off"
+    assert d["took"] > 39.9 and d["off"] < TRAILS and d["state"] == 5, f"a look-at move sent further on its way: the slider slows to {d['took']} mm/s, the head is {d['off']} degrees off"
     assert abs(ends("  to the new end")["at"][2] - 750) < 7e-3, got["  to the new end"]
     # 0.02 degrees short of it: firmly to a stop in 0.5 s, and 3.75 degrees back.  Past it: at the dial, 1 s, and 7.5.
     d = got["sent as the head goes past"]
@@ -331,9 +358,9 @@ def check(got, gap):
     d = got["handed about: and two more"]
     assert abs(d["at"][0] - d["aim"][0]) < 0.3, f"a switch in the middle of a switch does not get there: {d}"
     d = ends("centred sticks all the way")
-    assert d["off"] < 0.15 and abs(d["at"][2] - 700) < 7e-3 and d["held"] == 0, f"centred sticks disturb a look-at move: {d}"
+    assert d["off"] < TRAILS and abs(d["at"][2] - 700) < 7e-3 and d["held"] == 0, f"centred sticks disturb a look-at move: {d}"
     d = ends("the slider's stick on a look-at move")
-    assert abs(d["at"][2] - 700) < 7e-3 and d["turned"][2] == 0 and d["off"] < 0.15, f"the slider's stick takes the slider from a look-at move: {d}"
+    assert abs(d["at"][2] - 700) < 7e-3 and d["turned"][2] == 0 and d["off"] < TRAILS, f"the slider's stick takes the slider from a look-at move: {d}"
     d = got["the pan's stick on a look-at move"]
     assert not d["kept"] and d["held"] == 255, f"the pan's stick takes the head from a look-at move, which keeps the subject: {d}"
     assert d["state"] == 5 and d["at"][2] > 200 and d["at"][0] > d["lo"][0] + 5, f"...the head turns with the stick, and the slider goes on: {d}"
@@ -349,13 +376,13 @@ def check(got, gap):
 
     # ---- nudges
     d = ends("three taps")
-    assert abs(d["at"][2] - 211) < 1 + 40 * gap and d["turned"][2] == 0 and d["off"] < 0.15, f"three slider nudges with a subject: {d}"
+    assert abs(d["at"][2] - 211) < 1 + 40 * gap and d["turned"][2] == 0 and d["off"] < TRAILS, f"three slider nudges with a subject: {d}"
     assert min(b - a for a, b in zip(d["rail"][10:], d["rail"][11:17])) > 3.9 - 40 * gap, f"the slider hesitates between nudges: {d['rail']}"
 
     # ---- by hand
     for name in ("a slide by hand", "a slide by hand, just switched on"):
         d = got[name]
-        assert d["at"][2] > 380 and d["off"] < 0.15, f"{name}: the head trails the subject by {d['off']} degrees: {d}"
+        assert d["at"][2] > 380 and d["off"] < TRAILS, f"{name}: the head trails the subject by {d['off']} degrees: {d}"
     ends("  let go")
     for name in ("by hand, look-at mode off", "by hand, no reference"):
         d = got[name]
@@ -404,7 +431,7 @@ def check(got, gap):
             else:
                 assert abs(float(w) + d["took"] - takes(43.03, 15)) < 0.1 + late, f"{n}: the same one pressed again takes {float(w) + d['took']:.2f} s"
             d = got[n + ": the move"]
-            assert d["off"] < 0.15 and d["at"][2] > 130, f"{n}: and then: {d}"
+            assert d["off"] < TRAILS and d["at"][2] > 130, f"{n}: and then: {d}"
 
     # ---- the slider sent somewhere else in the swing
     for w in ("0.3", "1.0"):
@@ -415,7 +442,7 @@ def check(got, gap):
             assert d["top"] < 15.5 and d["rate"] < 20, f"{n}: it jolts the head: {d}"
             d = ends(n + ": the move")
             assert abs(d["at"][2] - 250) < 7e-3 and d["turned"][2] == 0, f"{n}: the slider goes to {d['at'][2]}, it was sent to 250"
-            assert d["off"] < 0.15 and d["rate"] < 40, f"{n}: the head does not stay on the subject: {d}"
+            assert d["off"] < TRAILS and d["rate"] < 40, f"{n}: the head does not stay on the subject: {d}"
 
     # ---- a slide by hand with the head somewhere else
     d = got["by hand from a shot, dial 4"]
@@ -425,6 +452,23 @@ def check(got, gap):
     d, (had, least) = got["by hand in a parked turn"], got["  its tilt"]["at"]
     assert d["took"] < 0.15 and d["rate"] < 40, f"a slide by hand in the turn to a subject: {d}"
     assert had > 7 and least > 0.85 * had, f"...the tilt, at {had:.1f} degrees/s, falters to {least:.1f} as the slide takes the turn over"
+
+    # ---- close and fast
+    for n in ("close: ", "close, inverted: "):
+        d = got[n + "a look-at move"]
+        assert d["took"] > 0 and 26 < d["top"] < 28, f"{n}the scene is not what it should be: {d}"
+        for what in ("off", "turned round, off", "by hand, off"):
+            off, = got[n + what]["at"]
+            assert off < 0.05 + 2 * gap, f"{n}{what}: the head is up to {off:.2f} degrees off a subject that asks for 27 degrees/s"
+        assert abs(got[n + "by hand"]["at"][2]) < 300, f"{n}by hand: {got[n + 'by hand']}"
+    d = ends("close: a switch to it")
+    assert d["rate"] < 60 and d["top"] < 47, f"a switch to a close subject on a fast slide: {d}"
+    d = ends("close: chosen on a slide")
+    assert d["rate"] < 60 and d["top"] < 25, f"a close subject chosen on a fast slide, the head standing, jolts it: {d}"
+    d, (had,) = ends("close: a switch from it"), got["  the pan had"]["at"]
+    assert had < -26 and d["rate"] < 60 and d["top"] < 30, f"a switch from a close subject on a fast slide, the pan at {had:.0f} degrees/s, jolts it: {d}"
+    d = ends("closer still")
+    assert 46 < d["top"] < 48 and d["off"] < 8, f"a subject 10 cm from the rail asks for more than the head has: {d}"
 
     # ---- parked
     for w in range(4):
@@ -452,7 +496,8 @@ try:
           "   a switch near the end of the rail finished; one slide handed to a subject, CV\n"
           "   Track, the joystick and three subjects more, the slider none the wiser; taps\n"
           "   on the way; slides by hand; subjects chosen with the head moving, in the swing\n"
-          "   and on a parked mount; the slider sent elsewhere in the swing")
+          "   and on a parked mount; the slider sent elsewhere in the swing; and a close\n"
+          "   subject passed at 100 mm/s")
 
     print("\nthe code of before 2026-12-21:")
     if old_tree:
@@ -465,7 +510,8 @@ try:
         twice = old["pressed twice at dial 1"]["top"]
         snapped = max(old[f"sent elsewhere in the swing {w} 0: the move"]["rate"] for w in ("0.3", "1.0"))
         thrown = old["by hand from a shot, dial 1"]["top"]
-        assert snapped > 100 and thrown > 12, f"these scenes no longer show the faults: {snapped}, {thrown}"
+        behind = old["close: off"]["at"][0]
+        assert snapped > 100 and thrown > 12 and behind > 25, f"these scenes no longer show the faults: {snapped}, {thrown}, {behind}"
         assert trails > 8 and least < 5 and far > 30 and jolt > 120 and swung > 200 and twice > 12, \
             f"these scenes no longer show the faults: {trails}, {least}, {far}, {jolt}, {swung}, {twice}"
         print(f"   by hand, just switched on, the subject gets {trails:.0f} degrees away; one chosen in a slide by\n"
@@ -473,8 +519,8 @@ try:
               f"   {far:.0f} degrees off; one chosen with the head moving jolts it at {jolt:.0f} degrees/s2, in\n"
               f"   the swing at {swung:.0f}, and pressed twice at 1 degree/s sends it at {twice:.1f}; the slider\n"
               f"   sent elsewhere in the swing snaps the head after it at {snapped:.0f}; and a slide by hand\n"
-              f"   from a recalled shot throws it across at {thrown:.1f}, the dial at 1: these scenes show the\n"
-              f"   faults   OK")
+              f"   from a recalled shot throws it across at {thrown:.1f}, the dial at 1.  A close subject\n"
+              f"   passed at 100 mm/s gets {behind:.0f} degrees away: these scenes show the faults   OK")
     else:
         print("   not in this copy's history: skipped")
 finally:

@@ -56,6 +56,12 @@
 #else
   #include "shared/move_plan.h"
 #endif
+// Where a look-at subject is, and what puts the camera on it where it was taught.
+#if __has_include("../shared/subject_aim.h")
+  #include "../shared/subject_aim.h"
+#else
+  #include "shared/subject_aim.h"
+#endif
 
 // ---------------------------------------------------------------------------
 // Default StallGuard thresholds — also used in EepromConfig initialisation
@@ -70,7 +76,8 @@ constexpr uint8_t DEFAULT_STALL_THRESHOLD[4] = { 100, 100, 80, 80 };
 // Update rate for the look-at controller (ms).  50 Hz is comfortable for smooth tracking.
 #define LOOK_AT_INTERVAL_MS  20
 
-// P-gain for the look-at follower.  At this many steps of angular error the
+// P-gain for the look-at follower: how it closes what is left between the head and
+// the aim, on top of how fast the slider turns that.  At this many steps of error the
 // motor runs at full look-at speed; below it the speed scales proportionally.
 // 5000 µsteps ≈ 1.17° (pan/tilt at 256µstep, 15:1 gear, 0.9°/step).
 #define LOOK_AT_KP_STEPS  5000.0f
@@ -155,10 +162,12 @@ constexpr uint8_t DEFAULT_STALL_THRESHOLD[4] = { 100, 100, 80, 80 };
 // Why 100: the controller will only move as fast as it could stop within its
 // error, so with acceleration A it trails anything faster than A/10 deg/s by
 // more than its own P-loop does (the P-loop's gain is 20/s).  At 100 that is
-// 10 deg/s — a subject half a metre from the rail passing at 80 mm/s; one 3 m
-// out turns the camera at under 2.  Modelled closed-loop in
-// tools/test_look_at_dial.py: 20 left the camera trailing a slow switch on a
-// fast slide by 1.9 degrees, 100 brings it down to the P-loop's own 0.44.
+// 10 deg/s, dial 3's own peak.  How fast the slider turns the aim is not part of
+// that error since 2026-12-23, it is added as it is (_driveTowardTarget); but the
+// motor has to be able to change its speed as fast as that changes, 10 to
+// 20 deg/s^2 for a subject 20 cm from the rail passing at 100 mm/s.  Modelled
+// closed-loop in tools/test_look_at_dial.py: a dial-2 switch on a fast slide
+// trails by 0.19 degrees, and by 2.4 without this and the cap's floor.
 // Kept below what big fast switches' curves ask for, so their soft arrival
 // (test_look_at_accel_bound.py) is untouched.  The setpoint is smooth, so
 // neither floor lets the switch itself run faster than it asks.
@@ -305,33 +314,10 @@ struct SpeedPreset {
 
 using LimitsFoundCb = void (*)(Axis axis, int32_t min_steps, int32_t max_steps);
 
-// How far a subject's two calibration sightings missed the point solved from
-// them, so the aim can put the miss back.
-//
-// The solver stores the midpoint of the two sightlines' closest approach, and
-// two sightlines aimed by hand almost never cross exactly — a fraction of a
-// degree of tilt is enough.  So the solved point lies on NEITHER, and aiming at
-// it from where Set A or Set B was pressed moved the camera off the shot the
-// operator had just set: "the look-at move shouldn't suddenly move the
-// pan-tilt when the pan-tilt is actually at the set position I just stored...
-// they are absolute values that I created" (2026-11-18).
-//
-// The aim at a rail position is the solved point's, plus this miss faded along
-// the rail from A's to B's, held flat beyond either end.  At A and at B it is
-// therefore exactly what was set; between them the point does the tracking and
-// the fade only removes what the two observations disagreed by.
-struct SubjectAimFix {
-    float xa_mm  = 0.0f;   // along the rail where Set A was pressed
-    float xb_mm  = 0.0f;   //  and Set B
-    float pan_a  = 0.0f;   // observed minus solved, degrees, at A
-    float tilt_a = 0.0f;
-    float pan_b  = 0.0f;   //  and at B
-    float tilt_b = 0.0f;
-};
-
-// The biggest miss put back.  Two careful sightings of one subject disagree by
-// a fraction of a degree; several degrees is not aiming error but a wrong
-// reference or two different targets, and baking that into the aim would hide
+// The biggest miss that is put back for a subject taught with two aims (see
+// SubjectAimFix in shared/subject_aim.h).  Two careful sightings of one subject
+// disagree by a fraction of a degree; several degrees is not aiming error but a
+// wrong reference or two different targets, and baking that into the aim would hide
 // it.  Beyond this the miss is reported and NOT applied.
 #define SUBJECT_AIM_FIX_MAX_DEG   3.0f
 using MoveCompleteCb = void (*)();
@@ -522,12 +508,6 @@ public:
     // and acceleration — the same as a switch with the slider parked, which
     // always has (aimAtSubject).  Mirrored from the .ino's _active_pt_preset.
     void setActivePtPreset(uint8_t preset) { _la_pt_preset = constrain(preset, 1, 4); }
-
-    // The miss a subject's sightings leave at one rail position: SubjectAimFix
-    // faded from A to B, held flat outside them.  The .ino needs it for a Set
-    // Ref against a subject, which must agree with what tracking aims at.
-    static void aimFixAt(const SubjectAimFix &fix, float cx_mm,
-                         float *dpan_deg, float *dtilt_deg);
 
     // Start a look-at move: slider travels from slider_start_steps to
     // slider_end_steps at sl_preset speed; pan/tilt continuously aim at the
@@ -823,6 +803,8 @@ private:
     // of the target arithmetic in _updateLookAt().
     void     _headAimAngles(float *pan_deg, float *tilt_deg) const;
     void     _headSpeed(float *pan_dps, float *tilt_dps) const;
+    void     _railTurns(float cx, float sx, float sy, float sz, const SubjectAimFix &fix,
+                        float *pan_dps, float *tilt_dps) const;
 
     // The tracker has pan and tilt; it takes them, from whoever had them; and it
     // eases the aim across from one point to the subject.
@@ -955,7 +937,8 @@ private:
     // the slider by hand and there is no commanded destination to arrive at.
     void     _updateLookAt(bool check_slider_arrival = true);
     void     _updatePreAim();                             // v2: wait for pre-aim to settle, then start slider
-    void     _driveTowardTarget(int axis, int32_t target, float max_steps_s); // v2: P-follower for one axis
+    // v2: follower for one axis.  rail_steps_s: how fast the slider turns the aim anyway.
+    void     _driveTowardTarget(int axis, int32_t target, float max_steps_s, float rail_steps_s);
     void     _setFlag(uint8_t flag)   { _flags |= flag; }
     void     _clearFlag(uint8_t flag) { _flags &= ~flag; }
 };

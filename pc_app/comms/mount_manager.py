@@ -41,8 +41,8 @@ from .protocol import (
     MOUNT_BROADCAST, NUM_MOUNTS, NUM_SLOTS,
     # v2 — look-at tracking
     decode_subject_list, decode_look_at_status, decode_ref_confirmed,
-    decode_calib_prompt, decode_position,
-    SubjectRecord, LookAtStatusPayload, RefConfirmedPayload, CalibPrompt,
+    decode_calib_step, decode_position,
+    SubjectRecord, LookAtStatusPayload, RefConfirmedPayload,
     pkt_get_subjects, pkt_add_subject_start, pkt_add_subject_set_a,
     pkt_add_subject_set_b, pkt_add_subject_abort, pkt_delete_subject,
     pkt_set_ref, pkt_set_slider_move, pkt_start_look_at_move, pkt_start_slide,
@@ -180,6 +180,54 @@ def describe_subject_miss(mount_id: int, m) -> str:
     return (f"SUBJECT MISS cam{mount_id} slot {m.slot}: the sightings missed the "
             f"solved point by pan {m.pan_a:+.2f}° tilt {m.tilt_a:+.2f}° at A, "
             f"pan {m.pan_b:+.2f}° tilt {m.tilt_b:+.2f}° at B — {verdict}")
+
+
+def describe_subject_solved(mount_id: int, s) -> list[str]:
+    """What a mount that takes a third aim made of a subject (SubjectSolved):
+
+    SUBJECT MISS cam1 slot 4: the sightings missed the solved point by pan -0.10°
+    tilt +0.11° at A, pan +0.02° tilt +0.05° at B, pan +0.08° tilt -0.16° at the
+    third — put back, so all three aim exactly as set
+    SUBJECT REF cam1 slot 4: the aims look as if Set Ref had been pressed 1.70°
+    towards ▶ from square to the rail and 0.35° above level — allowed for, in this
+    subject alone. With two aims the camera would have pointed 3.72° towards ◀ and
+    1.63° low at the third place
+    SUBJECT AIMS cam1 slot 4: A at 5.0 mm pan +45.26° tilt +27.99°, B at 1265.0 mm
+    pan -64.22° tilt +18.98°, the third at 637.5 mm pan -23.17° tilt +36.17°
+
+    The last are what the camera read against the reference, so that the sums can
+    be done again.  "As if", because whatever else is not quite true about a mount
+    (the lens beside the axis it turns about, a rail that climbs) ends up in the
+    same two numbers.
+    """
+    who = f"cam{mount_id} slot {s.slot}"
+
+    def side(deg: float, plus: str, minus: str) -> str:
+        return f"{abs(deg):.2f}° {plus if deg >= 0 else minus}"
+
+    lines = []
+    if s.three:
+        missed = ", ".join(f"pan {p:+.2f}° tilt {t:+.2f}° at {at}"
+                           for (p, t), at in zip(s.miss, ("A", "B", "the third")))
+        lines.append(f"SUBJECT MISS {who}: the sightings missed the solved point by "
+                     f"{missed} — put back, so all three aim exactly as set")
+        # The reference adds to every angle what the camera was turned away by when
+        # Set Ref was pressed, the other way round.
+        lines.append(f"SUBJECT REF {who}: the aims look as if Set Ref had been pressed "
+                     f"{side(-s.square, 'towards ▶', 'towards ◀')} from square to the rail "
+                     f"and {side(-s.level, 'above', 'below')} level — allowed for, in this "
+                     f"subject alone. With two aims the camera would have pointed "
+                     f"{side(-s.two[0], 'towards ▶', 'towards ◀')} and "
+                     f"{side(-s.two[1], 'high', 'low')} at the third place")
+    elif s.third_left_out:
+        lines.append(f"SUBJECT THIRD {who}: the third aim is pan {s.two[0]:+.2f}° tilt "
+                     f"{s.two[1]:+.2f}° from where the two put the subject, and does "
+                     f"not go with them: LEFT OUT — check that it was on the same spot")
+    aims = [f"{at} at {mm:.1f} mm pan {p:+.2f}° tilt {t:+.2f}°"
+            for at, mm, (p, t) in zip(("A", "B", "the third"), s.mm, s.seen)]
+    lines.append(f"SUBJECT AIMS {who}: "
+                 + ", ".join(aims if s.three or s.third_left_out else aims[:2]))
+    return lines
 
 
 def _cmd_name(cmd) -> str:
@@ -638,7 +686,7 @@ class MountManager(QObject):
     # not to it repeating itself every few seconds.
     cam_recording_changed  = pyqtSignal(int, bool)     # mount_id, recording
     look_at_status_updated = pyqtSignal(int)           # mount_id — LookAtStatusPayload updated
-    calib_prompt_received  = pyqtSignal(int, int)      # mount_id, CalibPrompt value
+    calib_prompt_received  = pyqtSignal(int, object)   # mount_id, CalibStep
     ref_confirmed          = pyqtSignal(int, float, float)  # mount_id, pan_deg, tilt_deg
     la_move_dir_received   = pyqtSignal(int, int)      # mount_id, direction (0=◀, 1=▶, 0xFF=stopped)
     position_updated       = pyqtSignal(int, object)   # mount_id, PositionPayload
@@ -1922,18 +1970,22 @@ class MountManager(QObject):
 
         elif pkt.cmd == Cmd.CALIB_PROMPT:
             try:
-                prompt = decode_calib_prompt(pkt.payload)
+                step = decode_calib_step(pkt.payload)
                 # Subject calibration is a handshake — the mount prompts, the
                 # operator acts, the app answers — and only the app's half was
                 # ever recorded.  A setup that stalls therefore shows SET_B with
                 # no SET_A before it and nothing to say why, which is exactly
                 # what the 2026-08-19 attempt left behind.
-                log.info("CALIB PROMPT cam%d: %s", mid,
-                         getattr(prompt, "name", None) or f"value {int(prompt)}")
+                log.info("CALIB PROMPT cam%d: %s%s", mid, step.prompt.name,
+                         "" if not step.third else
+                         " (for the third aim, at the end left out)" if step.at_end else
+                         " (for the third aim, in the middle)")
                 miss = decode_subject_miss(pkt.payload)
-                if miss is not None:
+                if miss is not None and not (step.solved and step.solved.three):
                     log.info(describe_subject_miss(mid, miss))
-                self.calib_prompt_received.emit(mid, int(prompt))
+                for line in describe_subject_solved(mid, step.solved) if step.solved else ():
+                    log.info(line)
+                self.calib_prompt_received.emit(mid, step)
             except Exception as e:
                 log.warning(f"Bad CALIB_PROMPT from mount {mid}: {e}")
 

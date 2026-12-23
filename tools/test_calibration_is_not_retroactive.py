@@ -29,6 +29,11 @@ once, deliberately, with the camera level and square to the rail. The A and B
 observations are facts measured against it. A later subject is not evidence that
 an earlier one was measured wrongly.
 
+Since 2026-12-23 a third aim, between the two, does tell how far off square and off
+level the reference is. It is used for the subject it was taken at, and kept with it.
+The reference and the others still stay as they are, which tools/test_teach_subject.py
+sees on the running sketch ("the others").
+
 Run directly, or via tools/run_tests.sh with the rest.
 """
 import os, sys, pathlib, re
@@ -39,6 +44,13 @@ INO = (REPO / "firmware/teensy41_mount/teensy41_mount.ino").read_text()
 
 setb = INO[INO.index("case CMD_ADD_SUBJECT_SET_B:"):]
 setb = setb[:setb.index("\n        case ")]
+for step in ("teach_from_two()", "teach_from_three()", "show_subject()", "go_to_third_place()"):
+    assert step in setb, f"SET_B no longer goes through {step}: re-read this file"
+# All of which stand together, in front of the check that the slider has arrived.
+setb += INO[INO.index("static CalibAim aim_here() {"):INO.index("static void update_calib() {")]
+for step in ("static bool teach_from_two() {", "static void teach_from_three() {",
+             "static void show_subject() {", "static void go_to_third_place() {"):
+    assert step in setb, f"{step} has moved out of what this file reads"
 
 # ---- 1. a calibration changes no global scale ------------------------------
 print("1. what SET_B writes:")
@@ -68,6 +80,13 @@ assert "rec.x = sx;  rec.y = sy;  rec.z = sz;" in setb, "SET_B no longer stores 
 assert "_slot_occupied |= (1u << _calib_subject_id);" in setb, \
     "the subject is not marked occupied"
 print("   still solves and stores the subject                 OK")
+
+# What the third aim finds out about the reference is this subject's alone.
+assert "rec.x = f.x;  rec.y = f.y;  rec.z = f.z;" in setb, "the third aim changes nothing"
+written = set(re.findall(r"_subject(?:s|_fix)\[(\w+)\]", code_only(setb)))
+assert written == {"_calib_subject_id", "id"}, \
+    f"teaching a subject touches others than its own ('id' is the one being deleted): {written}"
+print("   a third aim changes that subject and no other       OK")
 
 # ---- 2. the manual reference still works -----------------------------------
 print("\n2. the manual reference:")

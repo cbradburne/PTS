@@ -46,7 +46,7 @@ from comms.bridge import Bridge
 from comms.mount_manager import MountManager
 from comms.protocol import (TARGET_SLOT_LA_MIN, TARGET_SLOT_LA_MAX,
                             SLOT_LA_LEFT_END, SLOT_LA_RIGHT_END)
-from comms.protocol import MountState, MountFlag, Axis
+from comms.protocol import MountState, MountFlag, Axis, CalibPrompt, NackError
 from comms.protocol import STATUS_RUN_POSITIONS, STATUS_RUN_LOOK_AT
 from comms.protocol import LIMIT_FIND_STOPPED
 from config.mount_config import AppConfig, save_config
@@ -597,6 +597,7 @@ class MainWindow(QMainWindow):
         # v2 — subject/calib signals from mount manager
         self._mm.subject_list_received.connect(self._on_subjects_updated)
         self._mm.calib_prompt_received.connect(self._on_calib_prompt)
+        self._mm.nack_received.connect(self._on_nack)
         self._mm.config_report_received.connect(self._on_config_report)
         self._mm.look_at_status_updated.connect(self._on_look_at_status_from_mount)
 
@@ -1527,27 +1528,39 @@ class MainWindow(QMainWindow):
 
     @pyqtSlot(int, int)
     def _on_calibrate_subject(self, mount_id: int, slot: int) -> None:
-        """SET + subject button: record obs A at current position, move to far end."""
+        """SET + subject button: the first aim at it is taken where the slider stands,
+        and the slider sets off for the far end."""
         if not self._config.mount(mount_id).has_slider:
             return
         name = f"Subj {slot + 1}"
         self._mm.send_add_subject_start(mount_id, slot, name)
         self._disarm_set()
 
-        # Open (or reuse) the calibration popup for this mount
-        popup = self._calib_popups.get(mount_id)
-        if popup and popup.isVisible():
-            popup.close()
-        popup = _CalibPopup(mount_id, name, self._mm, self)
-        popup.finished.connect(lambda _: self._calib_popups.pop(mount_id, None))
+        # One popup a mount.  The mount has just been told about this subject, so an
+        # old one goes without a word to it: a Cancel would be taken for this one's.
+        old = self._calib_popups.pop(mount_id, None)
+        if old:
+            old.dismiss()
+        popup = _CalibPopup(mount_id, slot, name, self._mm, self)
         self._calib_popups[mount_id] = popup
+
+        def forget(_result) -> None:
+            if self._calib_popups.get(mount_id) is popup:
+                del self._calib_popups[mount_id]
+        popup.finished.connect(forget)
         popup.show()
 
-    @pyqtSlot(int, int)
-    def _on_calib_prompt(self, mount_id: int, prompt_int: int) -> None:
+    @pyqtSlot(int, object)
+    def _on_calib_prompt(self, mount_id: int, step) -> None:
         popup = self._calib_popups.get(mount_id)
         if popup:
-            popup.update_prompt(prompt_int)
+            popup.update_step(step)
+
+    @pyqtSlot(int, int, int)
+    def _on_nack(self, mount_id: int, _seq: int, error: int) -> None:
+        popup = self._calib_popups.get(mount_id)
+        if popup and error == NackError.NO_REF:
+            popup.refused_no_ref()
 
     @pyqtSlot(int)
     def _on_subjects_updated(self, mount_id: int) -> None:
@@ -1645,33 +1658,39 @@ class MainWindow(QMainWindow):
 
 class _CalibPopup(QDialog):
     """
-    Simple non-blocking dialog that guides the operator through point-B
-    subject calibration.
+    Leads the operator through the aims at a subject.  It is not modal.
 
-    State machine (driven by CALIB_PROMPT packets):
-      MOVING_TO_B  → "Slider moving to far end…"  (Set button disabled)
+    The first is taken as it opens.  From then on the mount says what comes next, in
+    CALIB_PROMPT packets:
+      MOVING_TO_B  → "Slider moving to far end…"     (Set button disabled)
       WAIT_SET_B   → "Aim at subject and press Set"  (Set button enabled)
-      SOLVED       → success label, auto-closes after 1.5 s
+      SOLVED       → success label, closes by itself after 1.5 s
       ERROR        → error label, stays open for dismissal
+
+    A mount that takes a third aim (since 2026-12-23) goes through the first two once
+    more for it.  The subject is stored by then, and can be used: the other button says
+    Skip instead of Cancel.
+
+    Closed before it is done, by whatever button or key, it tells the mount, so that
+    neither the mount nor any other client goes on waiting for an aim.
 
     The travel animation runs only while the slider is actually moving, and is
     removed — not parked — the moment it arrives.  This popup is small and the
     operator's next job is to aim the camera; a carriage still sitting in the
-    middle of it is something to look at that has nothing left to say.  The
-    fuller SubjectCalibrationDialog parks its copy instead, because there the
-    picture keeps meaning something: it shows which end the slider is at while
-    waiting for Set A or Set B.
+    middle of it is something to look at that has nothing left to say.
     """
 
-    def __init__(self, mount_id: int, subject_name: str,
+    def __init__(self, mount_id: int, slot: int, subject_name: str,
                  mm, parent=None):
         super().__init__(parent)
-        from comms.protocol import CalibPrompt
         self._mm           = mm
         self._mount_id     = mount_id
+        self._slot         = slot
         self._subject_name = subject_name
-        self._CalibPrompt  = CalibPrompt
         self._can_set      = False
+        self._begun        = False      # the mount has said something
+        self._third        = False      # ...about the third aim
+        self._over         = False      # and it waits for nothing any more
 
         self.setWindowTitle(f"Calibrate — {subject_name}")
         self.setMinimumWidth(_px(360))
@@ -1682,9 +1701,8 @@ class _CalibPopup(QDialog):
         vl.setSpacing(_px(12))
         vl.setContentsMargins(_px(16), _px(16), _px(16), _px(16))
 
-        self._info = QLabel("Slider moving to far end…")
+        self._info = QLabel()
         self._info.setWordWrap(True)
-        self._info.setStyleSheet(_qss("font-size: 14px;"))
         vl.addWidget(self._info)
 
         # The same carriage sketch Find Limits uses.  Both are "the mount is
@@ -1693,9 +1711,7 @@ class _CalibPopup(QDialog):
         self._anim = SliderTravelAnim()
         vl.addWidget(self._anim)
 
-        self._detail = QLabel(
-            f"Camera {mount_id}  ·  {subject_name}\n"
-            "Observation A recorded at current position.")
+        self._detail = QLabel()
         self._detail.setWordWrap(True)
         self._detail.setStyleSheet(_qss("color: #90A4AE; font-size: 11px;"))
         vl.addWidget(self._detail)
@@ -1703,73 +1719,133 @@ class _CalibPopup(QDialog):
         btns = QDialogButtonBox()
         self._set_btn    = btns.addButton("Set",    QDialogButtonBox.ButtonRole.AcceptRole)
         self._cancel_btn = btns.addButton("Cancel", QDialogButtonBox.ButtonRole.RejectRole)
-        self._set_btn.setEnabled(False)
+        # Enter is Set, and nothing while there is nothing to set.
+        self._set_btn.setDefault(True)
+        self._cancel_btn.setAutoDefault(False)
         self._set_btn.clicked.connect(self._on_set)
-        self._cancel_btn.clicked.connect(self._on_cancel)
+        self._cancel_btn.clicked.connect(self.reject)
         vl.addWidget(btns)
+
+        self._closing = QTimer(self)
+        self._closing.setSingleShot(True)
+        self._closing.timeout.connect(self.accept)
 
         # This popup opens because the slider has ALREADY started travelling to
         # the far end, so start moving rather than waiting for a MOVING_TO_B
         # that has in all likelihood already arrived.
-        self._anim.start(forward=True)
+        self._say("Slider moving to far end…", moving=True,
+                  detail="First aim taken where the slider stood.")
 
-    def update_prompt(self, prompt_int: int) -> None:
-        CP = self._CalibPrompt
-        try:
-            prompt = CP(prompt_int)
-        except ValueError:
+    # ── what the mount says ─────────────────────────────────────────
+    def update_step(self, step) -> None:
+        """A CalibStep from this popup's mount."""
+        if self._over:
             return
+        prompt, moving = step.prompt, step.prompt == CalibPrompt.MOVING_TO_B
+        # Somebody at another screen has begun to teach this mount another subject.
+        if (self._third and not step.third and (moving or prompt == CalibPrompt.WAIT_SET_B)
+                or step.solved and step.solved.slot != self._slot):
+            self.dismiss()
+            return
+        name, begun, self._begun = self._subject_name, self._begun, True
 
-        if prompt == CP.MOVING_TO_B:
-            self._info.setText("Slider moving to far end…")
-            self._info.setStyleSheet(_qss("font-size: 14px;"))
-            self._set_btn.setEnabled(False)
-            self._anim.show()
-            self._anim.start(forward=True)
+        if step.third and not self._third:
+            self._third = True
+            self._cancel_btn.setText("Skip")
 
-        elif prompt == CP.WAIT_SET_B:
-            self._info.setText(
-                f"Slider arrived.\n\nAim at  {self._subject_name}  then press Set.")
-            self._info.setStyleSheet(_qss("font-size: 14px; font-weight: bold;"))
-            self._set_btn.setEnabled(True)
+        if moving and step.third:
+            where = "the other end" if step.at_end else "the middle"
+            self._say(f"{name} is saved.\n\nSlider moving to {where} for one more aim…",
+                      moving=True,
+                      detail="It keeps the camera on the subject between the ends too, "
+                             "even with Set Ref a little off. Skip does without.")
+
+        elif moving:
+            self._say("Slider moving to far end…", moving=True)
+
+        elif prompt == CalibPrompt.WAIT_SET_B:
+            self._say(f"Slider arrived.\n\nAim at  {name}  "
+                      + ("once more, at the same spot,  then press Set." if step.third
+                         else "then press Set."), "font-weight: bold;")
             self._can_set = True
-            self._hide_anim()
+            self._set_btn.setEnabled(True)
 
-        elif prompt == CP.SOLVED:
-            self._info.setText("✓  Subject saved.")
-            self._info.setStyleSheet(_qss("font-size: 14px; color: #4CAF50; font-weight: bold;"))
-            self._set_btn.setEnabled(False)
-            self._cancel_btn.setText("Close")
-            self._hide_anim()
+        elif prompt == CalibPrompt.SOLVED and step.solved and step.solved.third_left_out:
+            self._end(f"{name} is saved from the first two aims.\n\n"
+                      "The third did not go with them and was left out. Was it on the "
+                      "same spot? To try again, press Set and the subject's button.",
+                      "color: #FFB74D;")
+
+        elif prompt == CalibPrompt.SOLVED:
+            self._end("✓  Subject saved.", "color: #4CAF50; font-weight: bold;")
             # Refresh subject list on the manager
             self._mm.send_get_subjects(self._mount_id)
-            QTimer.singleShot(1500, self.accept)
+            self._closing.start(1500)
 
-        elif prompt == CP.ERROR:
-            self._info.setText(
-                "✗  Could not solve 3D position.\n"
-                "Try with a longer slider travel and aim more precisely.")
-            self._info.setStyleSheet(_qss("font-size: 14px; color: #EF5350;"))
-            self._set_btn.setEnabled(False)
-            self._cancel_btn.setText("Close")
-            self._hide_anim()
+        elif prompt == CalibPrompt.ERROR:
+            self._end("✗  The subject is gone: it was deleted, or look-at was switched off."
+                      if step.third else
+                      "✗  Could not solve 3D position.\n"
+                      "Try with a longer slider travel and aim more precisely."
+                      if begun else
+                      "✗  The mount cannot move the slider.\n"
+                      "It needs the slider's limits: run Find Limits, or wait until it "
+                      "is done.",
+                      "color: #EF5350;")
 
-    def _hide_anim(self) -> None:
-        """Stop AND hide.  park() alone leaves a 48 px carriage sitting in the
-        dialog with nothing to report, and hide() alone leaves the 2 fps timer
-        repainting a widget nobody can see."""
-        self._anim.park()
-        self._anim.hide()
+    def refused_no_ref(self) -> None:
+        """The mount does not take aims before Set Ref."""
+        if not self._over and not self._begun:
+            self._end("✗  Set Ref first.\n"
+                      "Until then the mount does not know where the camera points.",
+                      "color: #EF5350;")
 
+    # ── what it shows ───────────────────────────────────────────────
+    def _say(self, text: str, style: str = "", *, moving: bool = False,
+             detail: str | None = None) -> None:
+        """What the operator reads, and nothing to set, until update_step() says so."""
+        self._info.setText(text)
+        self._info.setStyleSheet(_qss(f"font-size: 14px; {style}"))
+        if detail is not None:
+            self._detail.setText(f"Camera {self._mount_id}  ·  {self._subject_name}\n{detail}".rstrip())
+        self._can_set = False
+        self._set_btn.setEnabled(False)
+        if moving:
+            self._anim.show()
+            self._anim.start(forward=not self._third)     # for the third it comes back
+        else:
+            # Stop AND hide.  park() alone leaves a 48 px carriage sitting in the
+            # dialog with nothing to report, and hide() alone leaves the 2 fps timer
+            # repainting a widget nobody can see.
+            self._anim.park()
+            self._anim.hide()
+        # As tall as that needs.  Qt does not resize an open window for a label that
+        # has grown, it squeezes it; and it does not get smaller again, so that it
+        # does not jump about under the operator's hand.
+        self.layout().invalidate()
+        need = self.layout().totalHeightForWidth(self.minimumWidth())
+        self.setMinimumHeight(max(self.minimumHeight(), need))
+
+    def _end(self, text: str, style: str) -> None:
+        self._over = True
+        self._say(text, style, detail="")
+        self._cancel_btn.setText("Close")
+
+    # ── what the operator does ──────────────────────────────────────
     def _on_set(self) -> None:
         if self._can_set:
             self._mm.send_add_subject_set_b(self._mount_id)
-            self._can_set = False
-            self._set_btn.setEnabled(False)
-            self._info.setText("Solving…")
-            self._info.setStyleSheet(_qss("font-size: 14px;"))
-            self._hide_anim()
+            self._say("Solving…")
 
-    def _on_cancel(self) -> None:
-        self._mm.send_add_subject_abort(self._mount_id)
+    def reject(self) -> None:
+        """Cancel, Skip and Close, Escape and the window's own button all end here."""
+        if not self._over:
+            self._over = True
+            self._mm.send_add_subject_abort(self._mount_id)
+        self._closing.stop()
+        super().reject()
+
+    def dismiss(self) -> None:
+        """Gone, and the mount need not be told."""
+        self._over = True
         self.reject()

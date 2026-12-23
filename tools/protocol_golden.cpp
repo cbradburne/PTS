@@ -351,6 +351,21 @@ static int do_emit() {
                                 7, SUBJECT_MISS_APPLIED);
     emit_pkt("calib_solved_miss", buf, n);
 
+    // q: which aim is asked for, and where; and SOLVED with all it came from.
+    {
+        uint8_t p[SUBJECT_SOLVED_PAYLOAD_LEN];
+        encode_calib_prompt(p, CALIB_WAIT_SET_B, CALIB_AIM_THIRD, CALIB_AT_AN_END);
+        n = build_packet(buf, 5, 0x3334, CMD_CALIB_PROMPT, p, CALIB_PROMPT_PAYLOAD_LEN);
+        emit_pkt("calib_step", buf, n);
+        const SubjectSolved s = { 6, SUBJECT_MISS_APPLIED | SUBJECT_MISS_THREE_AIMS,
+                                  { { 0.01f, -0.02f }, { 0.03f, -0.04f }, { 0.05f, -0.06f } },
+                                  -1.70f, 0.40f, { 2.47f, 0.70f }, { 5.25f, 1265.5f, -637.75f },
+                                  { { 45.26f, 27.99f }, { -64.22f, 18.98f }, { -23.17f, 36.17f } } };
+        encode_subject_solved(p, s);
+        n = build_packet(buf, 5, 0x3536, CMD_CALIB_PROMPT, p, SUBJECT_SOLVED_PAYLOAD_LEN);
+        emit_pkt("calib_solved", buf, n);
+    }
+
     return 0;
 }
 

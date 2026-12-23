@@ -1,4 +1,4 @@
-"""A subject aims exactly where Set A and Set B were pressed.
+"""A subject aims exactly where Set A and Set B were pressed, and the third one.
 
 Reported on 2026-11-18: right after calibrating a subject, starting a look-at
 move swung pan/tilt before the slider moved, with the camera already on the
@@ -14,9 +14,11 @@ move's pre-aim drove the camera to it.
 The fix keeps the point (it is what tracks between the two) and puts back how
 far each sighting missed it: the aim at a rail position is the point's, plus
 the miss faded from A's to B's along the rail and held flat beyond.  At A and
-at B the aim is then exactly what was set.
+at B the aim is then exactly what was set.  A third aim, between them since
+2026-12-23, is kept in the same way, and the fade goes by way of it.
 
   1. The geometry, ported: the old jump, and that the fix removes it exactly.
+     (What the mount itself makes of it: "as set" in test_teach_subject.py.)
   2. The Teensy sketch measures the miss in tracking's frame and keeps it.
   3. The motion code applies it everywhere the subject's aim is computed.
   4. A switch carries the old subject's miss across, so it does not step.
@@ -24,13 +26,14 @@ at B the aim is then exactly what was set.
 
 Run directly, or via tools/run_tests.sh with the rest.
 """
-import os, sys, pathlib, re, math, logging
+import os, sys, pathlib, re, math, logging, struct
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 REPO = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "pc_app"))
 CPP = (REPO / "firmware/teensy41_mount/MountMotion.cpp").read_text()
 HDR = (REPO / "firmware/teensy41_mount/MountMotion.h").read_text()
+AIM = (REPO / "firmware/shared/subject_aim.h").read_text()
 INO = (REPO / "firmware/teensy41_mount/teensy41_mount.ino").read_text()
 
 
@@ -41,7 +44,8 @@ def body(src, signature):
 
 # ---- 1. the geometry --------------------------------------------------------
 # A level rail; the camera at x along it; z into the room, y up.  These are
-# solve_subject_3d(), look_at_pan_deg/tilt_deg and aimFixAt() in Python.
+# solve_subject_3d(), look_at_pan_deg/tilt_deg and, for two aims, subject_fix_at()
+# in Python.
 def ray(pan, tilt):
     p, t = math.radians(pan), math.radians(tilt)
     return (math.sin(p) * math.cos(t), math.sin(t), math.cos(p) * math.cos(t))
@@ -107,29 +111,37 @@ print("   faded between, held beyond, averaged if A and B coincide  OK")
 
 # ---- 2. the sketch measures it in tracking's frame, and keeps it ------------
 print("\n2. the Teensy sketch:")
-setb = INO[INO.index("case CMD_ADD_SUBJECT_SET_B: {"):]
-setb = re.sub(r"//[^\n]*", "", setb[:setb.index("case CMD_ADD_SUBJECT_ABORT")])
-for want, why in (
-        ("(float)_calib_pan_steps_A  * dps_p + ref_p", "A's pan miss is not taken in tracking's frame"),
-        ("(float)_calib_tilt_steps_B * dps_t + ref_t", "B's tilt miss is not taken in tracking's frame"),
-        ("look_at_tilt_deg(_calib_xb_mm, sx, sy, sz)", "the miss is not measured against the solved point"),
-        ("worst_miss > SUBJECT_AIM_FIX_MAX_DEG", "a miss too big to be aiming error is baked in"),
-        ("if (sz_clamped) {", "a subject beside the rail has its miss baked in"),
-        ("_subject_fix[_calib_subject_id] = fix;", "the miss is not kept with the subject"),
-        ("send_packet(CMD_CALIB_PROMPT, solved, SUBJECT_MISS_PAYLOAD_LEN);",
+two   = body(INO, "static bool teach_from_two() {")
+three = body(INO, "static void teach_from_three() {")
+shows = body(INO, "static void show_subject() {")
+for src, want, why in (
+        (body(INO, "static float aim_pan_deg("), "(float)a.pan * mount.getPanDegPerStep() + mount.getPanRefDeg()",
+         "a pan miss is not taken in tracking's frame"),
+        (body(INO, "static float aim_tilt_deg("), "(float)a.tilt * mount.getTiltDegPerStep() + mount.getTiltRefDeg()",
+         "a tilt miss is not taken in tracking's frame"),
+        (body(INO, "static void aim_misses("), "aim_tilt_deg(a) - look_at_tilt_deg(a.mm, sx, sy, sz)",
+         "the miss is not measured against the solved point"),
+        (two, "aim_misses(A, sx, sy, sz, &miss_pan_A, &miss_tilt_A);", "A's miss is not measured"),
+        (two, "aim_misses(B, sx, sy, sz, &miss_pan_B, &miss_tilt_B);", "B's miss is not measured"),
+        (two, "worst_miss > SUBJECT_AIM_FIX_MAX_DEG", "a miss too big to be aiming error is baked in"),
+        (two, "if (sz_clamped) {", "a subject beside the rail has its miss baked in"),
+        (two, "_subject_fix[_calib_subject_id] = fix;", "the miss is not kept with the subject"),
+        (three, "aim_misses(_calib_aim[j], f.x, f.y, f.z, &pan, &tilt);", "the three misses are not measured against the new point"),
+        (three, "fix.add(_calib_aim[j].mm, pan, tilt);", "a third aim's miss is not put back"),
+        (three, "_subject_fix[_calib_subject_id] = fix;", "the three misses are not kept with the subject"),
+        (body(INO, "static void send_calib_solved() {"), "send_packet(CMD_CALIB_PROMPT, p, SUBJECT_SOLVED_PAYLOAD_LEN);",
          "SOLVED goes out without the miss, so the PC never sees it"),
-        ("mount.setLookAtSubject(sx, sy, sz, _calib_subject_id,\n"
-         "                                   _subject_fix[_calib_subject_id]);",
+        (shows, "mount.setLookAtSubject(r.x, r.y, r.z, _calib_subject_id,\n"
+                "                           _subject_fix[_calib_subject_id]);",
          "the new subject is selected without its miss — the very jump reported")):
-    assert want in setb, why
-applied = setb[setb.index("miss_flags  = SUBJECT_MISS_APPLIED;"):setb.index("_subject_fix[_calib_subject_id] = fix;")]
-for f, v in (("xa_mm", "_calib_xa_mm"), ("xb_mm", "_calib_xb_mm"), ("pan_a", "miss_pan_A"),
-             ("tilt_a", "miss_tilt_A"), ("pan_b", "miss_pan_B"), ("tilt_b", "miss_tilt_B")):
-    assert re.search(rf"fix\.{f}\s*=\s*{v};", applied), \
-        f"the correction kept with the subject leaves out its {f}"
+    assert want in src, why
+applied = two[two.index("miss_flags = SUBJECT_MISS_APPLIED;"):two.index("_subject_fix[_calib_subject_id] = fix;")]
+for side in "AB":
+    assert f"fix.add({side}.mm, miss_pan_{side}, miss_tilt_{side});" in applied, \
+        f"the correction kept with the subject leaves out {side}'s"
 # The midpoint is computed BEFORE the store, the miss after it: an auto-
 # reference solve shows up as a large miss in tracking's frame and is refused.
-assert setb.index("bool ok = solve_subject_3d(") < setb.index("float miss_pan_A"), \
+assert two.index("bool ok = solve_subject_3d(") < two.index("float miss_pan_A"), \
     "the miss is measured before the point it is measured against exists"
 print("   measured against the solved point, in tracking's frame    OK")
 print("   refused when too big or beside the rail, kept otherwise   OK")
@@ -140,19 +152,19 @@ assert calls and all("_subject_fix[" in c for c in calls), \
 assert "_subject_fix[id] = SubjectAimFix();" in INO, "a deleted subject keeps its miss"
 ref = INO[INO.index("Compute expected pan/tilt at current slider position for this subject"):]
 ref = ref[:ref.index("mount.setLookAtRef(")]
-assert "MountMotion::aimFixAt(_subject_fix[subj_id], cx, &fix_pan, &fix_tilt);" in ref \
+assert "subject_fix_at(_subject_fix[subj_id], cx, &fix_pan, &fix_tilt);" in ref \
     and "exp_pan  += fix_pan;" in ref and "exp_tilt += fix_tilt;" in ref, \
     "Set Ref against a subject ignores its miss — the reference and tracking disagree"
 print(f"   every selection ({len(calls)}) carries it; delete and Set Ref agree  OK")
 
 # ---- 3. the motion code applies it wherever the subject's aim is computed ---
 print("\n3. the motion code:")
-fixat = body(CPP, "void MountMotion::aimFixAt(")
-assert "constrain((cx_mm - f.xa_mm) / span, 0.0f, 1.0f)" in fixat and \
-       "(fabsf(span) < 1.0f) ? 0.5f" in fixat, "aimFixAt is not the fade ported above"
+fixat = body(AIM, "static inline void subject_fix_at(")
+assert "span < 1.0f ? 0.5f : fmaxf(0.0f, fminf(1.0f, (mm - a.mm) / span))" in fixat and \
+       "*pan  = a.pan  + (b.pan  - a.pan)  * u;" in fixat, "subject_fix_at is not the fade ported above"
 aimnow = body(CPP, "void MountMotion::_laAimNow(")
-assert "aimFixAt(_la_fix, cx, &fp, &ft);" in aimnow, "tracking ignores the subject's miss"
-assert "aimFixAt(_la_blend_from_fix, cx, &fp, &ft);" in aimnow, \
+assert "subject_fix_at(_la_fix, cx, &fp, &ft);" in aimnow, "tracking ignores the subject's miss"
+assert "subject_fix_at(_la_blend_from_fix, cx, &fp, &ft);" in aimnow, \
     "a switch leaves its old subject without that subject's miss — a step at the start"
 assert "_subjectAim(cx, &pan_deg, &tilt_deg);" in body(CPP, "bool MountMotion::_swingToSubject(") and \
        "if (_swingToSubject()) {" in body(CPP, "bool MountMotion::startLookAtMove("), \
@@ -160,10 +172,10 @@ assert "_subjectAim(cx, &pan_deg, &tilt_deg);" in body(CPP, "bool MountMotion::_
 assert "_subjectAim(cx, &pan_deg, &tilt_deg);" in body(CPP, "bool MountMotion::aimAtSubject("), \
     "a parked switch aims without the miss"
 sub = body(CPP, "void MountMotion::_subjectAim(")
-assert "aimFixAt(_la_fix, cx, &fp, &ft);" in sub, "_subjectAim leaves the miss out"
+assert "subject_fix_at(_la_fix, cx, &fp, &ft);" in sub, "_subjectAim leaves the miss out"
 setter = body(CPP, "void MountMotion::setLookAtSubject(")
 blend  = body(CPP, "void MountMotion::_blendFrom(")
-assert "aimFixAt(from_fix, cx, &fp, &ft);" in blend and "_subjectAim(cx, &pan_b, &tilt_b);" in blend, \
+assert "subject_fix_at(from_fix, cx, &fp, &ft);" in blend and "_subjectAim(cx, &pan_b, &tilt_b);" in blend, \
     "a switch's length is measured without the misses it will actually fly"
 assert "_la_fix        = fix;" in setter and "_la_blend_from_fix = from_fix;" in blend
 assert "_laSubjectNow(&from_x, &from_y, &from_z, &from_fix);" in setter and \
@@ -213,7 +225,7 @@ class FakeHubLink:
 class Lines(logging.Handler):
     def __init__(self): super().__init__(); self.got = []
     def emit(self, rec):
-        if rec.getMessage().startswith("SUBJECT MISS"):
+        if rec.getMessage().startswith(("SUBJECT ", "CALIB PROMPT")):
             self.got.append(rec.getMessage())
 
 
@@ -224,12 +236,21 @@ link = FakeHubLink()
 mm = MM.MountManager(link)
 
 
-def solved(flags, tail=True):
+def says(payload):
+    """The lines that a CALIB_PROMPT leaves in the log, but for the prompt's own."""
+    lines.got = []
+    link.cb(Packet(mount_id=5, seq=0, cmd=Cmd.CALIB_PROMPT, payload=payload))
+    assert lines.got and lines.got[0].startswith("CALIB PROMPT cam5: "), lines.got
+    prompt, *rest = lines.got
+    lines.got = rest
+    return prompt.removeprefix("CALIB PROMPT cam5: ")
+
+
+def solved(flags, tail=True, more=b""):
     p = bytes([int(P.CalibPrompt.SOLVED)])
     if tail:
-        import struct
         p += struct.pack(">hhhh", 12, -45, -10, 41) + bytes([7, flags])
-    link.cb(Packet(mount_id=5, seq=0, cmd=Cmd.CALIB_PROMPT, payload=p))
+    assert says(p + more) == "SOLVED"
 
 
 solved(P.SUBJECT_MISS_APPLIED)
@@ -237,15 +258,40 @@ want = ("SUBJECT MISS cam5 slot 7: the sightings missed the solved point by pan 
         "tilt -0.45° at A, pan -0.10° tilt +0.41° at B — put back, so A and B aim "
         "exactly as set")
 assert lines.got == [want], f"the log reads {lines.got}"
-lines.got = []
 solved(P.SUBJECT_MISS_TOO_BIG)
 assert len(lines.got) == 1 and "TOO BIG" in lines.got[0] and "NOT put back" in lines.got[0], lines.got
-lines.got = []
 solved(P.SUBJECT_MISS_BESIDE_RAIL)
 assert len(lines.got) == 1 and "beside the rail" in lines.got[0], lines.got
-lines.got = []
 solved(0, tail=False)
 assert lines.got == [], "a 1-byte SOLVED from older firmware logged a miss it does not have"
 print("   'SUBJECT MISS' line for each verdict; none from older firmware  OK")
+
+# From a mount that takes a third aim: what that was good for, and all it was
+# worked out from.
+B = P.CalibPrompt
+for payload, text in (([B.MOVING_TO_B], "MOVING_TO_B"), ([B.WAIT_SET_B, P.CALIB_AIM_SECOND, 0], "WAIT_SET_B"),
+                      ([B.MOVING_TO_B, P.CALIB_AIM_THIRD, P.CALIB_IN_THE_MIDDLE], "MOVING_TO_B (for the third aim, in the middle)"),
+                      ([B.WAIT_SET_B, P.CALIB_AIM_THIRD, P.CALIB_AT_AN_END], "WAIT_SET_B (for the third aim, at the end left out)")):
+    assert says(bytes(map(int, payload))) == text and not lines.got, f"{payload}: {text}, {lines.got}"
+assert not P.decode_calib_step(bytes([int(B.SOLVED), P.CALIB_AIM_THIRD, P.CALIB_AT_AN_END])).third, "SOLVED has something else there"
+tail = lambda third, off, two: (struct.pack(">6h", *third, *off, *two) + struct.pack(">3f", 5, 1265, 637.5)
+                                + struct.pack(">6h", 4526, 2799, -6422, 1898, -2317, 3617))
+aims = ("SUBJECT AIMS cam5 slot 7: A at 5.0 mm pan +45.26° tilt +27.99°, "
+        "B at 1265.0 mm pan -64.22° tilt +18.98°")
+third = ", the third at 637.5 mm pan -23.17° tilt +36.17°"
+solved(P.SUBJECT_MISS_APPLIED | P.SUBJECT_MISS_THREE_AIMS, more=tail((3, -7), (-170, 35), (372, -163)))
+assert lines.got == [
+    "SUBJECT MISS cam5 slot 7: the sightings missed the solved point by pan +0.12° tilt -0.45° at A, "
+    "pan -0.10° tilt +0.41° at B, pan +0.03° tilt -0.07° at the third — put back, so all three aim exactly as set",
+    "SUBJECT REF cam5 slot 7: the aims look as if Set Ref had been pressed 1.70° towards ▶ from square to the "
+    "rail and 0.35° below level — allowed for, in this subject alone. With two aims the camera would have "
+    "pointed 3.72° towards ◀ and 1.63° high at the third place", aims + third], f"three aims: the log reads {lines.got}"
+solved(P.SUBJECT_MISS_APPLIED, more=tail((0, 0), (0, 0), (0, 0)))
+assert lines.got == [want, aims], f"no third aim: the log reads {lines.got}"
+solved(P.SUBJECT_MISS_APPLIED | P.SUBJECT_MISS_THIRD_UNFIT, more=tail((0, 0), (0, 0), (1200, -30)))
+assert lines.got == [want, "SUBJECT THIRD cam5 slot 7: the third aim is pan +12.00° tilt -0.30° from where the two put "
+                     "the subject, and does not go with them: LEFT OUT — check that it was on the same spot",
+                     aims + third], f"a third that does not fit: the log reads {lines.got}"
+print("   a third aim: what it told, without one, and one that does not fit  OK")
 
 print("\nALL CHECKS PASSED")

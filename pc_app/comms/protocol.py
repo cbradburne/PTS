@@ -120,11 +120,23 @@ LF_RUN_PASSED  = 4               # so far past that the last one was no stop
 LF_RUN_SHORT   = 5               # before it: a stall on the way
 
 # CALIB_SOLVED's tail since 2026-11-18: how far the subject's two sightings
-# missed its solved point, which the Teensy now puts back into the aim.
-SUBJECT_MISS_PAYLOAD_LEN = 11
-SUBJECT_MISS_APPLIED     = 0x01   # put back: A and B aim exactly as set
+# missed its solved point, which the Teensy now puts back into the aim.  The
+# longer one since 2026-12-23, with a third aim, has all that went into it.
+SUBJECT_MISS_PAYLOAD_LEN   = 11
+SUBJECT_SOLVED_PAYLOAD_LEN = 47
+SUBJECT_MISS_APPLIED     = 0x01   # put back: it aims exactly as set
 SUBJECT_MISS_TOO_BIG     = 0x02   # bigger than aiming error: NOT put back
 SUBJECT_MISS_BESIDE_RAIL = 0x04   # subject beside the rail: NOT put back
+SUBJECT_MISS_THREE_AIMS  = 0x08   # solved from three
+SUBJECT_MISS_THIRD_UNFIT = 0x10   # the third does not go with the two: left out
+
+# What follows the prompt in CALIB_PROMPT since then: which aim it is about, and
+# where the third is taken.  The third is asked for with the second's prompts.
+CALIB_PROMPT_PAYLOAD_LEN = 3
+CALIB_AIM_SECOND         = 2
+CALIB_AIM_THIRD          = 3
+CALIB_IN_THE_MIDDLE      = 0
+CALIB_AT_AN_END          = 1
 
 # v2 look-at subject constants
 MAX_SUBJECTS           = 8
@@ -285,8 +297,8 @@ class CalibPrompt(IntEnum):
     """Sub-state codes sent in Cmd.CALIB_PROMPT."""
     MOVING_TO_A = 0x01   # slider moving to home — wait
     WAIT_SET_A  = 0x02   # at home: aim camera then confirm
-    MOVING_TO_B = 0x03   # slider moving to max — wait
-    WAIT_SET_B  = 0x04   # at max: re-aim camera then confirm
+    MOVING_TO_B = 0x03   # slider moving to the far end, or for the third aim — wait
+    WAIT_SET_B  = 0x04   # it is there: re-aim camera then confirm
     SOLVED      = 0x05   # 3D position solved and saved
     ERROR       = 0x06   # calibration failed (bad geometry)
 
@@ -1977,7 +1989,7 @@ def decode_ref_confirmed(payload: bytes) -> RefConfirmedPayload:
 
 
 def decode_calib_prompt(payload: bytes) -> CalibPrompt:
-    """Decode CMD_CALIB_PROMPT (1-byte payload)."""
+    """Which prompt a CMD_CALIB_PROMPT is; see decode_calib_step for the rest."""
     if len(payload) < 1:
         raise ParseError("CALIB_PROMPT payload empty")
     return CalibPrompt(payload[0])
@@ -2007,12 +2019,71 @@ def decode_subject_miss(payload: bytes) -> Optional[SubjectMiss]:
                        slot=payload[9], flags=payload[10])
 
 
+@dataclass
+class SubjectSolved:
+    """All a mount worked a subject out from, carried by CALIB_SOLVED since a
+    third aim is taken (shared/protocol.h).  Degrees and mm.  A pair is (pan,
+    tilt); three of anything are A, B and the third, all 0 without a third."""
+    slot:   int
+    flags:  int                        # SUBJECT_MISS_*
+    miss:   list[tuple[float, float]]  # what each aim is off the solved point
+    square: float                      # what the reference adds to every pan...
+    level:  float                      # ...and to every tilt
+    two:    tuple[float, float]        # how far off the first two alone were at the third
+    mm:     list[float]                # where along the rail each was taken
+    seen:   list[tuple[float, float]]  # what each read against the reference
+
+    @property
+    def three(self) -> bool:
+        return bool(self.flags & SUBJECT_MISS_THREE_AIMS)
+
+    @property
+    def third_left_out(self) -> bool:
+        return bool(self.flags & SUBJECT_MISS_THIRD_UNFIT)
+
+
+def decode_subject_solved(payload: bytes) -> Optional[SubjectSolved]:
+    """The long tail of a SOLVED prompt, or None: any other prompt, or a SOLVED
+    from firmware that takes two aims."""
+    if len(payload) < SUBJECT_SOLVED_PAYLOAD_LEN or payload[0] != CalibPrompt.SOLVED:
+        return None
+    def pairs(at: int, n: int) -> list[tuple[float, float]]:
+        v = [c / 100.0 for c in struct.unpack_from(f">{2 * n}h", payload, at)]
+        return list(zip(v[0::2], v[1::2]))
+    (square, level), two = pairs(15, 2)
+    return SubjectSolved(slot=payload[9], flags=payload[10],
+                         miss=pairs(1, 2) + pairs(11, 1),
+                         square=square, level=level, two=two,
+                         mm=list(struct.unpack_from(">fff", payload, 23)),
+                         seen=pairs(35, 3))
+
+
+@dataclass
+class CalibStep:
+    """A CALIB_PROMPT in full: how far the teaching of a subject has come."""
+    prompt: CalibPrompt
+    third:  bool = False                     # it is about the third aim; firmware
+                                             # that takes two has none
+    at_end: bool = False                     # which is taken at an end of the rail
+    solved: Optional[SubjectSolved] = None   # with SOLVED, from firmware that tells
+
+
+def decode_calib_step(payload: bytes) -> CalibStep:
+    prompt = decode_calib_prompt(payload)
+    # SOLVED carries something else behind the prompt.
+    third = (prompt != CalibPrompt.SOLVED and len(payload) >= CALIB_PROMPT_PAYLOAD_LEN
+             and payload[1] == CALIB_AIM_THIRD)
+    return CalibStep(prompt, third, third and payload[2] == CALIB_AT_AN_END,
+                     decode_subject_solved(payload))
+
+
 # ---------------------------------------------------------------------------
 # v2 — Convenience packet constructors
 # ---------------------------------------------------------------------------
 
 def pkt_add_subject_start(mount_id: int, subject_id: int, name: str) -> bytes:
-    """Begin 2-point subject calibration for slot subject_id."""
+    """Begin teaching the subject in slot subject_id: the first aim is taken here
+    and now, and the slider goes to the far end for the second."""
     return build_packet(mount_id, Cmd.ADD_SUBJECT_START,
                         encode_add_subject_start(subject_id, name))
 
@@ -2023,12 +2094,14 @@ def pkt_add_subject_set_a(mount_id: int) -> bytes:
 
 
 def pkt_add_subject_set_b(mount_id: int) -> bytes:
-    """Record observation B (slider at max, pan/tilt at current position)."""
+    """Take the aim the mount is waiting for: the second at the far end, then the
+    third."""
     return build_packet(mount_id, Cmd.ADD_SUBJECT_SET_B)
 
 
 def pkt_add_subject_abort(mount_id: int) -> bytes:
-    """Abort an in-progress subject calibration."""
+    """Give up teaching a subject.  Once the second aim is taken it is stored, and
+    this only does without the third."""
     return build_packet(mount_id, Cmd.ADD_SUBJECT_ABORT)
 
 

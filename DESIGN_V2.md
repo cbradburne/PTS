@@ -96,6 +96,21 @@ This is a standard ray-ray closest-point problem solved with a 2×2 linear
 system.  The midpoint of the shortest segment between the two rays is the
 estimated subject position.
 
+### The third aim (December 2026)
+
+That is as good as the reference, and Set Ref is pressed with the camera squared up
+to the rail by eye.  A degree or two off square, the camera is on the subject at both
+ends and beside it in between, the more so the closer the subject is.  Two aims have
+four angles for three coordinates and cannot tell.
+
+So the subject is stored from two aims, and then the slider goes to the middle for a
+third.  Six angles are enough for the point *and* for how far off square and off level
+the reference is: the five that make all the misses together least likely are looked
+for with Levenberg–Marquardt steps (`firmware/shared/subject_aim.h`).  They count for
+this subject alone.  What each aim still misses is put back where it was taken and
+faded in between, so the camera points in all three places exactly as it was set.
+A third aim that does not go with the other two is left out.
+
 ---
 
 ## New firmware state machine

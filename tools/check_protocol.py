@@ -250,6 +250,16 @@ SCALAR_MAP = {
     "SUBJECT_MISS_APPLIED":          ("SUBJECT_MISS_APPLIED", True),
     "SUBJECT_MISS_TOO_BIG":          ("SUBJECT_MISS_TOO_BIG", True),
     "SUBJECT_MISS_BESIDE_RAIL":      ("SUBJECT_MISS_BESIDE_RAIL", True),
+    # ...and all it was worked out from, with a third aim; and which aim a prompt
+    # is about, and where.
+    "SUBJECT_SOLVED_PAYLOAD_LEN":    ("SUBJECT_SOLVED_PAYLOAD_LEN", True),
+    "SUBJECT_MISS_THREE_AIMS":       ("SUBJECT_MISS_THREE_AIMS", True),
+    "SUBJECT_MISS_THIRD_UNFIT":      ("SUBJECT_MISS_THIRD_UNFIT", True),
+    "CALIB_PROMPT_PAYLOAD_LEN":      ("CALIB_PROMPT_PAYLOAD_LEN", True),
+    "CALIB_AIM_SECOND":              ("CALIB_AIM_SECOND", True),
+    "CALIB_AIM_THIRD":               ("CALIB_AIM_THIRD", True),
+    "CALIB_IN_THE_MIDDLE":           ("CALIB_IN_THE_MIDDLE", True),
+    "CALIB_AT_AN_END":               ("CALIB_AT_AN_END", True),
     # The mount's runs, in the byte its bridge appends to STATUS.
     "STATUS_RUN_BYTE":               ("STATUS_RUN_BYTE", True),
     "STATUS_RUN_POSITIONS":          ("STATUS_RUN_POSITIONS", True),
@@ -461,6 +471,14 @@ def golden_cases(pyproto) -> dict[str, tuple[int, int, int, bytes]]:
                               struct.pack(">Bhhhh", int(pyproto.CalibPrompt.SOLVED),
                                           13, -45, -150, 299)
                               + bytes([7, pyproto.SUBJECT_MISS_APPLIED])),
+        "calib_step": (5, 0x3334, Cmd.CALIB_PROMPT,
+                       bytes([int(pyproto.CalibPrompt.WAIT_SET_B), pyproto.CALIB_AIM_THIRD,
+                              pyproto.CALIB_AT_AN_END])),
+        "calib_solved": (5, 0x3536, Cmd.CALIB_PROMPT,
+                         struct.pack(">BhhhhBB", int(pyproto.CalibPrompt.SOLVED), 1, -2, 3, -4, 6,
+                                     pyproto.SUBJECT_MISS_APPLIED | pyproto.SUBJECT_MISS_THREE_AIMS)
+                         + struct.pack(">6h3f6h", 5, -6, -170, 40, 247, 70, 5.25, 1265.5, -637.75,
+                                       4526, 2799, -6422, 1898, -2317, 3617)),
     }
 
 
@@ -713,7 +731,32 @@ def check_golden(pyproto):
             fail("decode_subject_miss() misread the C-built miss")
         if pyproto.decode_subject_miss(sp[:1]) is not None:
             fail("decode_subject_miss() invented a miss for a 1-byte SOLVED")
+        if pyproto.decode_subject_solved(sp) is not None or pyproto.decode_calib_step(sp).solved is not None:
+            fail("decode_subject_solved() takes the short tail for the long one")
         ok("subject sighting miss verified on C bytes")
+
+        # Which aim the mount asks for, and where; the bare prompt of older firmware
+        # is about no third; and all that a SOLVED tells since there is one.
+        Prompt = pyproto.CalibPrompt
+        st = pyproto.decode_calib_step(c_pkts["calib_step"][7:-2])
+        if (st.prompt, st.third, st.at_end, st.solved) != (Prompt.WAIT_SET_B, True, True, None):
+            fail("decode_calib_step() misread the C-built step")
+        st = pyproto.decode_calib_step(bytes([int(Prompt.WAIT_SET_B)]))
+        if (st.prompt, st.third, st.at_end) != (Prompt.WAIT_SET_B, False, False):
+            fail("decode_calib_step() makes a third aim of an old prompt")
+        sp = c_pkts["calib_solved"][7:-2]
+        st = pyproto.decode_calib_step(sp)
+        if len(sp) != pyproto.SUBJECT_SOLVED_PAYLOAD_LEN or st.prompt != Prompt.SOLVED or st.third or st.solved is None:
+            fail("the C-built SOLVED with all its aims is not read as one")
+        s3 = st.solved
+        if ((s3.slot, s3.three, s3.third_left_out, s3.square, s3.level, s3.two) != (6, True, False, -1.7, 0.4, (2.47, 0.7))
+                or s3.miss != [(0.01, -0.02), (0.03, -0.04), (0.05, -0.06)] or s3.mm != [5.25, 1265.5, -637.75]
+                or s3.seen != [(45.26, 27.99), (-64.22, 18.98), (-23.17, 36.17)]):
+            fail(f"decode_subject_solved() misread the C-built one: {s3}")
+        sm = pyproto.decode_subject_miss(sp)
+        if (sm.pan_a, sm.tilt_b, sm.slot, sm.flags) != (0.01, -0.04, 6, s3.flags):
+            fail("the long SOLVED does not begin like the short one")
+        ok("a subject's third aim verified on C bytes")
 
         # ── parse: Python builds / mangles packets, C must agree ────────────
         AxisGroup = pyproto.AxisGroup
