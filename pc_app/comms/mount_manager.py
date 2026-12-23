@@ -881,8 +881,16 @@ class MountManager(QObject):
                                        slider_tilt_deg, slider_end_margin_mm))
 
     def send_e_stop(self, mount_id: int = MOUNT_BROADCAST) -> None:
-        """E-STOP bypasses the send queue for minimum latency."""
-        self._bridge.send_immediate(pkt_e_stop(mount_id))
+        """E-STOP bypasses the send queue for minimum latency.
+
+        Logged, sent or not.  An E-STOP that did nothing used to look in the log like
+        one that was never pressed (2026-12-23)."""
+        sent = self._bridge.send_immediate(pkt_e_stop(mount_id))
+        whom = "every mount" if mount_id == MOUNT_BROADCAST else f"cam{mount_id}"
+        if sent is False:
+            log.warning("E-STOP pressed, but NOT SENT to %s: no connection to the hub", whom)
+        else:
+            log.info("E-STOP sent to %s", whom)
 
     def send_get_status(self, mount_id: int) -> None:
         self._send(pkt_get_status(mount_id))

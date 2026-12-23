@@ -504,8 +504,9 @@ class Bridge:
         self._tx_queued_count += 1
         self._send_queue.put(packet_bytes)
 
-    def send_immediate(self, packet_bytes: bytes) -> None:
-        """Write directly to the transport, bypassing the queue. Use for E-STOP only."""
+    def send_immediate(self, packet_bytes: bytes) -> bool:
+        """Write directly to the transport, bypassing the queue. Use for E-STOP only.
+        True if it went out."""
         sent_t = None
         with self._lock:
             if self._transport and self._transport.alive:
@@ -517,6 +518,7 @@ class Bridge:
                     self._connected = False
         if sent_t is not None:
             self._tell_sent(packet_bytes, sent_t)
+        return sent_t is not None
 
     @staticmethod
     def list_ports() -> list[str]:

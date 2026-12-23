@@ -8,6 +8,10 @@ and which one, and which way, follows from what went wrong.  The two settings ar
 the axis's StallGuard threshold (higher trips at a lighter load) and its find
 speed (a faster motor reads higher while it moves freely, and so leaves more room
 for a threshold between that and the reading at its end).
+
+Never the speed alone: the reading at the end goes up with it.  A lens whose end was
+noticed every time at 180 degrees a second, tripping at 28, had its motor skip there
+for three turns at 360 without a reading under 28 (2026-12-23, set to trip at 24).
 """
 from __future__ import annotations
 
@@ -22,9 +26,9 @@ from .protocol import (
     LF_RUN_ARRIVED, LF_RUN_AGREES, LF_RUN_LATE, LF_RUN_PASSED, LF_RUN_SHORT,
 )
 
-# The trip point's share of the lowest reading while moving, at most.  Closer than
-# that, and the ordinary ups and downs of the reading reach it on the way.
-_TRIP_AT_MOST = 0.8
+_FASTER = "raise the find speed and the threshold together"
+_HOW = ("A faster motor reads higher: start with a threshold so high that the axis stops "
+        "on the way, and lower it until it no longer does")
 
 
 def axis_word(axis) -> str:
@@ -49,34 +53,52 @@ def result_of(lf_or_report, no_limits: bool = True) -> int:
 
 def lowest_reading(rep: Optional[LimitFindReport]) -> Optional[int]:
     """The lowest reading while the axis moved freely, of the whole find."""
-    seen = [leg.sg_lowest for leg in (rep.legs if rep else [])
-            if leg.outcome != LIMIT_LEG_NOT_RUN and leg.sg_lowest is not None]
+    seen = [leg.sg_lowest for leg in (rep.legs if rep else []) if leg.sg_lowest is not None]
     return min(seen) if seen else None
 
 
-def highest_threshold(axis, lowest: Optional[int]) -> Optional[int]:
-    """The highest threshold that still leaves the axis alone while it moves.
-
-    The driver trips at twice the number it is given, and that is the threshold for
+def _threshold(axis, given: int) -> int:
+    """The driver trips at twice the number it is given, and that is the threshold for
     the slider and a fifth of it for the zoom (MountMotion's _applyStallThreshold)."""
-    if lowest is None:
-        return None
-    given = int(_TRIP_AT_MOST * lowest / 2)
     return min(255, given * 5 if Axis(int(axis)) == Axis.ZOOM else given)
 
 
+def highest_threshold(axis, lowest: int) -> int:
+    """The highest that would not have tripped on the way: under the lowest reading there."""
+    return _threshold(axis, (lowest - 1) // 2)
+
+
+def least_threshold(axis, lowest: int) -> int:
+    """The lowest that would have tripped somewhere: at the lowest reading of all."""
+    return _threshold(axis, (lowest + 1) // 2)
+
+
+def _trips_at(rep: LimitFindReport) -> int:
+    return max(leg.trip for leg in rep.legs)
+
+
 def notice_sooner(axis, rep: LimitFindReport) -> str:
-    """What to change when stops are noticed late, or not at all."""
-    top = highest_threshold(axis, lowest_reading(rep))
+    """What to change when stops are noticed, but late."""
     if rep.strays:
-        return "raise the find speed (the threshold tripped on the way too, so it is not too low)"
-    if top is None:
+        return f"{_FASTER} (no threshold will do at this speed: this one tripped on the way as well). {_HOW}"
+    lowest = lowest_reading(rep)
+    if lowest is None:
         return "raise the threshold"
+    top = highest_threshold(axis, lowest)
     if top >= rep.threshold + (5 if Axis(int(axis)) == Axis.ZOOM else 3):
-        return f"raise the threshold (up to about {top})"
-    return ("raise the find speed (the threshold has no room left: it trips at "
-            f"{max(leg.trip for leg in rep.legs)}, and the lowest reading while moving was "
-            f"{lowest_reading(rep)})")
+        return f"raise the threshold (to {top} at most, or it trips on the way)"
+    return (f"{_FASTER} (the threshold has no room left: it trips at {_trips_at(rep)}, and the "
+            f"lowest reading on the way was {lowest}). {_HOW}")
+
+
+def notice_at_all(axis, rep: Optional[LimitFindReport]) -> str:
+    """What to change when a stop was run into and not noticed.  What the driver read
+    there is in the lowest reading then, so it takes a threshold that trips at that."""
+    lowest = lowest_reading(rep) if rep is not None and rep.result is not None else None
+    if lowest is None or least_threshold(axis, lowest) <= rep.threshold:
+        return "raise the threshold"
+    return (f"raise the threshold to {least_threshold(axis, lowest)} or more (it trips at "
+            f"{_trips_at(rep)}, and the lowest reading was {lowest})")
 
 
 # ---------------------------------------------------------------------------
@@ -214,17 +236,16 @@ def no_limits(axis, threshold: int, rep: Optional[LimitFindReport]) -> tuple[str
     if why == LIMIT_FIND_UNSURE:
         return ("Stopped — not sure where the ends are.",
                 f"At this speed the threshold ({threshold}) tripped where there is no end, and was "
-                f"late where there is one, so the mount cleared the {word} limits. Raise the find "
-                "speed and try again.")
+                f"late where there is one, so the mount cleared the {word} limits. "
+                f"{_FASTER.capitalize()}. {_HOW}.")
     if why == LIMIT_FIND_STOPPED:
         return ("Stopped part-way — no limits.",
                 f"The mount cannot be sure where the {word} is any more, so it cleared its limits. "
                 f"Find them again before using the {word}.")
-    fix = notice_sooner(axis, rep) if rep is not None and rep.result is not None \
-        else "raise the threshold"
     return ("Stopped — no end stop found.",
             f"The threshold ({threshold}) never tripped, so the mount stopped and cleared the "
-            f"{word} limits. If it ran into its end and kept going, {fix} and try again.")
+            f"{word} limits. If it ran into its end and kept going, {notice_at_all(axis, rep)} "
+            "and try again.")
 
 
 def no_limits_short(axis, rep: Optional[LimitFindReport]) -> str:
@@ -233,7 +254,7 @@ def no_limits_short(axis, rep: Optional[LimitFindReport]) -> str:
     return {
         LIMIT_FIND_NO_ROOM: "stopped too soon — limits cleared. Lower the StallGuard threshold.",
         LIMIT_FIND_STRAYS:  "kept stalling on the way — limits cleared. Lower the StallGuard threshold.",
-        LIMIT_FIND_UNSURE:  "not sure where the ends are — limits cleared. Raise the find speed.",
+        LIMIT_FIND_UNSURE:  f"not sure where the ends are — limits cleared. {_FASTER.capitalize()}.",
         LIMIT_FIND_STOPPED: "stopped part-way — limits cleared. Find them again before using it.",
     }.get(why, "no end stop found — limits cleared. "
                "If it ran into its end, raise the StallGuard threshold.")

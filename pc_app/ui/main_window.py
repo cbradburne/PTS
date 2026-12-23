@@ -34,12 +34,13 @@ from PyQt6.QtGui import QFont, QColor, QPainter, QPaintEvent
 from .widgets.position_grid import (
     PositionGrid, MODE_MOVE, MODE_LABEL_EDIT, MODE_SET, MODE_CLEAR, CAM_COLORS
 )
-from .widgets.estop_button import EStopButton
+from .widgets.estop_button import EStopButton, EStopGuard
 from .widgets.nudge_overlay import NudgeOverlay
 from .widgets.slider_travel_anim import SliderTravelAnim
 from .dialogs.config_dialog import ConfigDialog
 from . import virtual_keyboard
 from . import ui_scale
+from .ask import message_box
 from comms import limit_find
 from comms.bridge import Bridge
 from comms.mount_manager import MountManager
@@ -532,6 +533,7 @@ class MainWindow(QMainWindow):
 
         self._estop_btn = EStopButton()
         right_hl.addWidget(self._estop_btn)
+        self._estop_guard = EStopGuard(self._estop_btn, self)
 
         exit_btn = QPushButton("Exit")
         exit_btn.setFixedHeight(_px(60))
@@ -557,7 +559,7 @@ class MainWindow(QMainWindow):
             self._nudge_overlay._centre_on_parent()
 
     def _connect_signals(self) -> None:
-        self._estop_btn.clicked.connect(lambda: self._mm.send_e_stop())
+        self._estop_btn.pressed.connect(lambda: self._mm.send_e_stop())
 
         self._pair_conflict_box = None   # open pairing-conflict QMessageBox, or None
         self._mm.mount_status_updated.connect(self._on_status_updated)
@@ -1025,7 +1027,7 @@ class MainWindow(QMainWindow):
 
         def mac(b: bytes) -> str:
             return ":".join(f"{x:02x}" for x in b)
-        box = QMessageBox(self)
+        box = message_box(self)
         box.setIcon(QMessageBox.Icon.Warning)
         box.setWindowTitle("Pairing conflict")
         box.setText(

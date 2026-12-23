@@ -89,6 +89,8 @@ error_hook.install()
 def main() -> None:
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
+    import no_app_nap
+    no_app_nap.stay_awake()
 
     # Dark palette
     from PyQt6.QtGui import QPalette, QColor

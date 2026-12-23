@@ -196,9 +196,14 @@
     motor on the zoom, unless you change it. The faster a motor turns, the easier it
     is to tell an end stop from free running. So raise the speed when no threshold
     will do, because every one that notices the end in time also stops the axis on
-    the way. A threshold belongs to its speed: check it again after changing the
-    speed. The box is greyed out for a mount whose Teensy firmware does not have the
-    setting yet.</p>
+    the way. The box is greyed out for a mount whose Teensy firmware does not have
+    the setting yet.</p>
+
+    <div class="warn"><b>Never raise the speed alone</b> The reading that the
+    threshold is held against goes up with the speed, at the end stop as well. With
+    the old threshold the mount then notices the end too late or not at all, and the
+    motor goes on pushing into it. Start with a threshold so high that the axis stops
+    on the way, and lower it until it no longer does.</div>
 
     <p>Home and Find Limits use the numbers in the boxes as they are, and the mount
     keeps them. <a href="#find-limits">Find Limits</a> then says which of the two to
@@ -236,12 +241,13 @@
     <table>
       <tr><th style="width:34%">The popup says</th><th>What to do</th></tr>
       <tr><td><strong>No end stop found</strong></td><td>If the axis ran into its end
-      and kept pushing, raise the threshold, or the find speed when the threshold has
-      no room left.</td></tr>
+      and kept pushing, raise the threshold. The popup says how high it has to be at
+      least.</td></tr>
       <tr><td><strong>It kept stalling on the way</strong></td><td>Lower the threshold.
       If the axis can only move a short way, lower the find speed instead.</td></tr>
       <tr><td><strong>Not sure where the ends are</strong></td><td>It stalled where
-      there is no end, and was late where there is one. Raise the find speed.</td></tr>
+      there is no end, and was late where there is one. Raise the find speed and the
+      threshold together, <a href="#stallguard">as above</a>.</td></tr>
       <tr><td><strong>Stopped too soon</strong></td><td>Lower the threshold. If the
       axis did reach both ends, lower the find speed, or the slider's end margin.</td></tr>
       <tr><td><strong>No limits</strong> after you stopped it</td><td>Find them again

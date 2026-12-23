@@ -166,13 +166,10 @@ class ConfigDialog(QWidget):
             return
         on_hub = getattr(self, "_names", None) is not None and self._names.mode == "hub"
         if on_hub:
-            from PyQt6.QtWidgets import QMessageBox
-            if QMessageBox.question(
-                    self, "Load Names",
-                    "Send this set to the hub?\n\nIt replaces the camera and "
-                    "position names on every PC app and phone.",
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
-                    ) != QMessageBox.StandardButton.Yes:
+            from ui.ask import yes_or_no
+            if not yes_or_no(self, "Load Names",
+                             "Send this set to the hub?\n\nIt replaces the camera and "
+                             "position names on every PC app and phone."):
                 return
         try:
             name_store.load_from(path, self._store, self._config)

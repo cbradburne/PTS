@@ -29,7 +29,7 @@ from __future__ import annotations
 
 from PyQt6.QtWidgets import (
     QWidget, QHBoxLayout, QVBoxLayout, QPushButton, QSpacerItem,
-    QLabel, QSizePolicy, QInputDialog, QMessageBox,
+    QLabel, QSizePolicy, QInputDialog,
     QStyleOptionButton, QStylePainter, QStyle
 )
 from PyQt6.QtCore import pyqtSignal, Qt, QTimer
@@ -39,6 +39,7 @@ from .rotary_dial import RotaryDial
 from .focus_button import FocusButton
 from config.position_store import PositionStore
 from ui import virtual_keyboard
+from ui.ask import yes_or_no
 
 
 # ---------------------------------------------------------------------------
@@ -917,11 +918,8 @@ class PositionGrid(QWidget):
             return
         if text.strip() == "" and occupied:
             # Blank input on an occupied slot → confirm delete
-            reply = QMessageBox.question(
-                self, "Delete slot?",
-                f"Clear Camera {mount_id} position {slot + 1} from the mount?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
-            if reply == QMessageBox.StandardButton.Yes:
+            if yes_or_no(self, "Delete slot?",
+                         f"Clear Camera {mount_id} position {slot + 1} from the mount?"):
                 self._store.set_label(mount_id, slot, str(slot + 1))
                 self.clear_requested.emit(mount_id, slot)
         else:

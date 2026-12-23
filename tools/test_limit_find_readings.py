@@ -204,9 +204,9 @@ def payload(axis, lo, hi, legs=None, threshold=80, tail=None, per_turn=6400):
     return p + (struct.pack(">BHBBBBHHH", *tail) if tail else b"")
 
 
-def run_payload(axis, kind, flags=0, crossing=0, run=1, outcome=P.LIMIT_LEG_STALL, past=0, low=136, trace=b"\x46\x28\xff\x05"):
+def run_payload(axis, kind, flags=0, crossing=0, run=1, outcome=P.LIMIT_LEG_STALL, past=0, low=136, mean=171, trace=b"\x46\x28\xff\x05"):
     return struct.pack(">BBBBBBHHiiiiiHIIHHHHi", int(axis), run, flags, kind, outcome, crossing, 4000, 80,
-                       0, 5020, 207500, 207507, past, 2, 1250, 480, 1, low, 171, 0, 207400) + trace
+                       0, 5020, 207500, 207507, past, 2, 1250, 480, 1, low, mean, 0, 207400) + trace
 
 
 lines = Lines()
@@ -271,8 +271,8 @@ assert got == ["FIND RUN cam1 slider find run 4, far end, crossing 1: noticed la
                "watched from 5020, noticed 207500, stands 207507; trips at 80, free SG lowest 136 mean 171, 0 unanswered; stall pin 2x, "
                "longest 1250 us, last 480 us, 1 blips; SG/2 from 207400: 4628ff05"], got
 assert runs_seen[-1][0] == 1 and runs_seen[-1][1].noticed == 207500
-got = arrives(Cmd.FIND_RUN, run_payload(Axis.ZOOM, 0, P.LIMIT_RUN_HOMING, outcome=P.LIMIT_LEG_TIMEOUT, low=P.LIMIT_SG_NONE, trace=b""), cam=1)
-assert len(got) == 1 and "zoom homing run 1, home end, crossing 0: no stall, timed out — " in got[0] and "lowest - mean" in got[0] and got[0].endswith(": -"), got
+got = arrives(Cmd.FIND_RUN, run_payload(Axis.ZOOM, 0, P.LIMIT_RUN_HOMING, outcome=P.LIMIT_LEG_TIMEOUT, low=P.LIMIT_SG_NONE, mean=P.LIMIT_SG_NONE, trace=b""), cam=1)
+assert len(got) == 1 and "zoom homing run 1, home end, crossing 0: no stall, timed out — " in got[0] and "lowest - mean -, " in got[0] and got[0].endswith(": -"), got
 assert arrives(Cmd.FIND_RUN, b"\x02\x01")[0].startswith("Bad FIND_RUN"), "a broken one is taken for a run"
 print("   every run, with its readings one by one                    OK")
 
@@ -280,6 +280,9 @@ lines.got = []
 mm.send_find_home(1, Axis.ZOOM, 60, 360); mm.send_find_limits(1, Axis.SLIDER, 40)
 assert lines.got == ["ASKED cam1 to home: zoom, threshold 60, 360 deg/s", "ASKED cam1 to find limits: slider, threshold 40"], lines.got
 assert [p[7:-2] for p in link.sent[-2:]] == [struct.pack(">BBH", 3, 60, 360), struct.pack(">BB", 2, 40)], link.sent[-2:]
+for send, cmd in ((mm.send_find_home, Cmd.FIND_HOME), (mm.send_find_limits, Cmd.FIND_LIMITS), (mm.send_set_stall_threshold, Cmd.SET_STALL_THRESHOLD)):
+    send(1, Axis.SLIDER, 40, 35)
+    assert (link.sent[-1][6], link.sent[-1][7:-2]) == (cmd, struct.pack(">BBH", 2, 40, 35)), f"{cmd.name}: the mount is sent {link.sent[-1].hex()}"
 arrives(Cmd.LIMITS_FOUND, payload(Axis.SLIDER, 3500, 205443), cam=1)
 assert arrives(Cmd.HOME_COMPLETE, b"\x02", cam=1) == ["HOME COMPLETE cam1 slider: limits 3500 to 205443"], lines.got
 arrives(Cmd.LIMITS_FOUND, payload(Axis.SLIDER, 0, 0), cam=1)              # a homing that failed says so first
@@ -373,35 +376,48 @@ print("   for older firmware, as before                               OK")
 
 # Found: was every end noticed in time, and if not, what did that cost and what
 # would get it back?  The threshold while there is room for it under the lowest
-# reading, and the find speed when there is none.
+# reading, and both together when there is none.  Never the speed alone: at twice the
+# speed and the same threshold a lens motor drove on into its end (2026-12-23).
+BOTH = "A faster motor reads higher: start with a threshold so high that the axis stops on the way, and lower it until it no longer does"
 text = run(Axis.SLIDER, 3500, 207000, BENCH, 40, GOOD)
 assert "Travel: 1272 mm" in run.said and text.endswith("Threshold 40: every end was noticed in time."), text
 assert "Home end: lowest SG while moving 136, last 12, trips at 80.\n" in text, text
 text = run(Axis.SLIDER, 3500, 205443, BENCH, 40, LATE)
 assert text.endswith("Threshold 40: an end was noticed up to 12.9 mm late, so 12.9 mm was taken off the far end to be safe. "
-                     "To get it back, raise the threshold (up to about 54)."), text
-text = run(Axis.SLIDER, 3500, 204000, BENCH, 52, LATE)
-assert "raise the find speed (the threshold has no room left: it trips at 80, and the lowest reading while moving was 136)." in text, text
-text = run(Axis.ZOOM, 400, 17000, LENS, 60, (P.LIMIT_FIND_OK, 3200, 4, 12, 3, 0, 640, 640, 128))
-assert "up to 0.10 turns late" in text and "raise the find speed (the threshold has no room left" in text, text
+                     "To get it back, raise the threshold (to 67 at most, or it trips on the way)."), text
+text = run(Axis.SLIDER, 3500, 204000, BENCH, 65, LATE)
+assert text.endswith("To get it back, raise the find speed and the threshold together (the threshold has no room left: it trips at 80, "
+                     f"and the lowest reading on the way was 136). {BOTH}."), text
+# The bench's lens at 60, two ends noticed late: 70 was right, and never pushed into an end.
+text = run(Axis.ZOOM, 400, 16501, [(P.LIMIT_LEG_STALL, 9184, 30, 48, 24), (P.LIMIT_LEG_STALL, 9216, 30, 26, 24)], 60, (P.LIMIT_FIND_OK, 3200, 4, 12, 2, 0, 1247, 1247, 256))
+assert "up to 0.19 turns late" in text and text.endswith("raise the threshold (to 70 at most, or it trips on the way)."), text
 text = run(Axis.ZOOM, 400, 17000, LENS, 60, (P.LIMIT_FIND_OK, 3200, 4, 12, 3, 1, 640, 640, 128))
-assert "raise the find speed (the threshold tripped on the way too" in text and "up to about" not in text, text
+assert f"raise the find speed and the threshold together (no threshold will do at this speed: this one tripped on the way as well). {BOTH}." in text and "at most" not in text, text
 text = run(Axis.SLIDER, 3500, 206000, BENCH, 40, (P.LIMIT_FIND_OK, 4000, 4, 10, 0, 0, 0, 800, 800))
 assert "the travel came out up to 5.0 mm different, so 5.0 mm was taken off" in text, text
 text = run(Axis.SLIDER, 3500, 207000, BENCH, 40, (P.LIMIT_FIND_OK, 4000, 4, 11, 0, 1, 0, 0, 57))
 assert "noticed in time. It also stalled where there is no end: if that goes on, lower the threshold." in text, text
-assert (LF.highest_threshold(Axis.ZOOM, 61), LF.highest_threshold(Axis.SLIDER, 136), LF.highest_threshold(Axis.SLIDER, 1022)) == (120, 54, 255), \
-    "the zoom's threshold is divided by 5 in the mount, and neither goes past 255"
+# One that leaves the way alone trips under the lowest reading there, and one that notices
+# an end trips at the reading of it; at twice its number, which is a fifth for the zoom.
+for axis, share in ((Axis.SLIDER, 1), (Axis.ZOOM, 5)):
+    for low in range(10, 100, 2):
+        top, least = LF.highest_threshold(axis, low), LF.least_threshold(axis, low)
+        assert 2 * (top // share) < low <= 2 * (top // share + 1) and 2 * (least // share) >= low > 2 * (least // share - 1), (axis, low, top, least)
+    assert LF.highest_threshold(axis, 1022) == LF.least_threshold(axis, 1022) == 255, "there is no threshold above 255"
 print("   found: how late, what that cost, and how to get it back     OK")
 
 for result, axis, says, never in (
-        (P.LIMIT_FIND_NO_STALL, Axis.SLIDER, ("no end stop found", "raise the threshold (up to about 54)"), "find speed"),
-        (P.LIMIT_FIND_NO_STALL, Axis.ZOOM, ("no end stop found", "raise the find speed"), "raise the threshold"),
+        (P.LIMIT_FIND_NO_STALL, Axis.SLIDER, ("no end stop found", "raise the threshold to 68 or more (it trips at 80, and the lowest reading was 136) and"), "find speed"),
+        (P.LIMIT_FIND_NO_STALL, Axis.ZOOM, ("no end stop found", "raise the threshold to 70 or more (it trips at 24, and the lowest reading was 28) and"), "find speed"),
         (P.LIMIT_FIND_STRAYS, Axis.ZOOM, ("kept stalling on the way", "Lower the threshold", "short way, lower the find speed"), "aise the"),
-        (P.LIMIT_FIND_UNSURE, Axis.ZOOM, ("not sure where the ends are", "Raise the find speed"), "threshold and"),
+        (P.LIMIT_FIND_UNSURE, Axis.ZOOM, ("not sure where the ends are", f"Raise the find speed and the threshold together. {BOTH}."), "Lower"),
         (P.LIMIT_FIND_NO_ROOM, Axis.SLIDER, ("too soon", "Lower the threshold", "slider did reach both ends, lower the find speed or the end margin instead"), "aise the"),
         (P.LIMIT_FIND_NO_ROOM, Axis.ZOOM, ("too soon", "Lower the threshold", "zoom did reach both ends, lower the find speed instead"), "margin"),
         (P.LIMIT_FIND_STOPPED, Axis.ZOOM, ("Stopped — no limits.", "Find them again before using the zoom"), "threshold")):
+    # A threshold so high that it stops at once leaves no readings.  The advice itself says to begin there.
+    AT_ONCE = [(P.LIMIT_LEG_STALL, 90, P.LIMIT_SG_NONE, P.LIMIT_SG_NONE, 102), (P.LIMIT_LEG_NOT_RUN, 0, P.LIMIT_SG_NONE, P.LIMIT_SG_NONE, 0)]
+    run(axis, 0, 0, AT_ONCE, 255, (result, *GOOD[1:]))
+    assert says[0] in run.said and "None" not in run.said, f"result {result}, with no reading at all: {run.said}"
     text = run(axis, 0, 0, BENCH if axis == Axis.SLIDER else LENS, 40 if axis == Axis.SLIDER else 60, (result, *GOOD[1:]))
     assert all(s in run.said for s in says) and never not in run.said, f"result {result}: {run.said}"
     assert "taken off" not in text and "Travel" not in run.said, f"result {result}: {run.said} {text}"
@@ -538,7 +554,7 @@ win = _Win()
 for tail, lo, hi, says, never in (
         ((P.LIMIT_FIND_NO_STALL, *GOOD[1:]), 0, 0, "no end stop found — limits cleared. If it ran into its end, raise the StallGuard threshold", "ower"),
         ((P.LIMIT_FIND_STRAYS,   *GOOD[1:]), 0, 0, "kept stalling on the way — limits cleared. Lower the StallGuard threshold", "aise"),
-        ((P.LIMIT_FIND_UNSURE,   *GOOD[1:]), 0, 0, "not sure where the ends are — limits cleared. Raise the find speed", "threshold"),
+        ((P.LIMIT_FIND_UNSURE,   *GOOD[1:]), 0, 0, "not sure where the ends are — limits cleared. Raise the find speed and the threshold together.", "ower"),
         ((P.LIMIT_FIND_NO_ROOM,  *GOOD[1:]), 0, 0, "stopped too soon — limits cleared. Lower the StallGuard threshold", "aise"),
         ((P.LIMIT_FIND_STOPPED,  *GOOD[1:]), 0, 0, "stopped part-way — limits cleared. Find them again", "threshold"),
         ((P.LIMIT_FIND_STOPPED,  *GOOD[1:]), 400, 17000, "find stopped — the limits are as they were", "cleared"),
