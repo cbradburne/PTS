@@ -1718,10 +1718,10 @@ _CAM_PARAM_NAMES = {
 }
 
 # Parameters that are MEASUREMENTS rather than settings: worth recording once
-# so the value is on file, never worth a line each time they move.  The
-# battery dithers 11.82-11.86V report after report — noise, not charging, as
-# the steady 98% shows — and on this rig the cameras are powered from the
-# mount, so there is no battery to watch in the first place.
+# so the value is on file, never worth a line each time they move.  "battery"
+# is the voltage of whatever the camera is running on, and on this rig that is
+# the mount's 12 V: it dithers 11.82-11.86V report after report.  What it does
+# over time is worth having, and comms/cam_power.py keeps that.
 CAM_MEASUREMENTS = {(9, 0)}
 
 # Transport mode, byte 0 of category 9 parameter 1.

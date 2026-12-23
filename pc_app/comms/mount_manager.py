@@ -36,6 +36,7 @@ from .protocol import (
     pkt_cam_focus, pkt_cam_iris, pkt_cam_auto_iris, pkt_cam_zoom_norm,
     pkt_cam_zoom_speed, pkt_cam_shutter_speed, pkt_cam_transport, pkt_cam_tally, pkt_cam_tally_front, pkt_cam_tally_rear,
     describe_cam_param, TRANSPORT_RECORD, TRANSPORT_PREVIEW, CAM_MEASUREMENTS,
+    BMD_TYPE_I16,
     decode_subject_miss, SUBJECT_MISS_APPLIED, SUBJECT_MISS_TOO_BIG,
     pkt_cam_shutter_angle, pkt_cam_nd, pkt_cam_auto_wb, pkt_cam_restore_auto_wb,
     MOUNT_BROADCAST, NUM_MOUNTS, NUM_SLOTS,
@@ -79,6 +80,7 @@ from .protocol import (
 
 
 from .bridge import Bridge, _kb
+from .cam_power import CamPower
 from .limit_find import axis_word, find_speed_unit, describe_limit_find, describe_find_run
 from .position_log import MoveLog, ASK_S
 from .reboot_check import NodeReport, rebooted, held_up
@@ -100,8 +102,8 @@ IDLE_PROBE_INTERVAL_S  = 3.0
 # Camera-parameter logging: how many changes one parameter may report in a
 # minute before it is silenced as a runaway.  Generous, because a setting
 # being actively adjusted legitimately changes often and that is exactly when
-# the log is worth having; the battery, which prompted the limit, is
-# suppressed outright by CAM_MEASUREMENTS instead.
+# the log is worth having; the supply voltage, which prompted the limit, is left
+# to comms/cam_power.py instead, by CAM_MEASUREMENTS.
 _CAM_CHANGE_BUDGET   = 40
 _CAM_CHANGE_WINDOW_S = 60.0
 
@@ -722,6 +724,7 @@ class MountManager(QObject):
         self._cam_params_seen: dict[tuple[int, int, int], object] = {}
         # key -> (window start, changes this window, gone quiet)
         self._cam_param_rate: dict[tuple[int, int, int], tuple] = {}
+        self._cam_power: dict[int, CamPower] = {}      # one per camera heard from
 
         bridge.on_packet(self._on_packet)
         self.destroyed.connect(lambda: bridge.off_packet(self._on_packet))
@@ -1221,6 +1224,8 @@ class MountManager(QObject):
         """
         if len(raw) < 6:
             return
+        if raw[4:6] == bytes((9, 0)):
+            self._log_cam_power(mount_id, raw)       # every one, repeats included
         key = (mount_id, raw[4], raw[5])
         value = describe_cam_param(raw)
         first = key not in self._cam_params_seen
@@ -1228,7 +1233,7 @@ class MountManager(QObject):
             return
         self._cam_params_seen[key] = value
         if not first and (raw[4], raw[5]) in CAM_MEASUREMENTS:
-            return          # recorded once when first seen; its drift is noise
+            return          # recorded once here; _log_cam_power() has the rest
 
         # Logging on change is right for a setting and useless for a MEASUREMENT.
         # The battery voltage ticks by a millivolt every few seconds, and on its
@@ -1252,6 +1257,16 @@ class MountManager(QObject):
         log.info("CAM PARAM cam%d category=%d parameter=%d len=%d — %s%s",
                  mount_id, raw[4], raw[5], len(raw), describe_cam_param(raw),
                  "" if first else "   (changed)")
+
+    def _log_cam_power(self, mount_id: int, raw: bytes) -> None:
+        """The camera's supply voltage: see comms/cam_power.py."""
+        if len(raw) < 14 or raw[6] != BMD_TYPE_I16:
+            return
+        v = [int.from_bytes(raw[i:i + 2], "little", signed=True) for i in (8, 10, 12)]
+        power = self._cam_power.setdefault(mount_id, CamPower())
+        for line in power.note(*v, time.monotonic(), time.strftime("%H:%M:%S")):
+            log.log(logging.WARNING if line.low else logging.INFO,
+                    "CAM POWER cam%d — %s", mount_id, line.text)
 
     def send_cam_iso(self, mount_id: int, iso: int) -> None:
         self._note_cam(mount_id, "iso", int(iso))

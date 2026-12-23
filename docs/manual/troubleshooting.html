@@ -55,6 +55,10 @@
     something jumps. Watch the log to catch a slow memory leak or radio degradation
     <em>hours</em> before it becomes a visible symptom. If a mount is misbehaving,
     the log's reset-cause and link-failure counts are the first place to look.</p>
+    <p>For a Blackmagic camera the log also keeps its supply voltage: the lowest and
+    the highest every five minutes, in lines that start with <code>CAM POWER</code>,
+    and a line at once when it changes to its battery or back. A Pocket 4K or 6K
+    needs at least 10.8 V, and some of the mount's 12 V is lost in the lead to it.</p>
 
     <h2>Common issues</h2>
 
