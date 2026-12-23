@@ -18,7 +18,11 @@ did.  Fixed by counting silence only while the radio is on the base's channel
          and restart moment, with every other PING lost as well;
        - a mount whose base answers never scans;
        - a base that has really gone is still hunted, at a bounded interval;
-  3. the mount sketch uses it, and stamps the radio's return on completion.
+  3. the mount sketch uses it, and stamps the radio's return when a scan
+     completes: its own, and the one the SETUP screen does.  On 2026-12-23 the
+     SETUP screen's was not stamped, and leaving that screen set off a second
+     scan: 20 s out of reach.  And opening SETUP on a mount that is in touch with
+     its hub starts no scan.
 
 Run directly, or via tools/run_tests.sh with the rest.
 """
@@ -235,11 +239,40 @@ poll = poll[:poll.index("\n}\n")]
 done = poll.index("if (n == WIFI_SCAN_RUNNING) return;")
 assert re.search(r"static uint32_t _reacq_back_ms = 0;", code), "_reacq_back_ms is not declared 0"
 stamps = re.findall(r"(?<!uint32_t )_reacq_back_ms\s*=(?!=)", code)
-assert len(stamps) == 1, f"_reacq_back_ms is written {len(stamps)} times; want once, on completion"
+assert len(stamps) == 2, \
+    f"_reacq_back_ms is written {len(stamps)} times; want twice, as each kind of scan completes"
 stamp = poll.find("_reacq_back_ms  = nowm;")
 assert stamp > done, "the radio's return is not stamped when the scan completes"
 assert "esp_wifi_set_channel(_hub_channel" in poll[stamp:], \
     "the channel is not set back after the stamp"
-print("   stamped once, when the scan completes (not when it starts)        OK")
+print("   stamped when the scan completes (not when it starts)              OK")
+
+def body(name):
+    i = code.index(name)
+    return code[i:code.index("\n}\n", i)]
+setup = body("static void setup_poll_scan()")
+back = setup.find("_reacq_back_ms = millis();")
+assert back > setup.index("if (n == WIFI_SCAN_RUNNING) return;"), \
+    "the SETUP screen's scan counts as the base's silence: leaving SETUP sets off a second one"
+assert back > setup.index("esp_wifi_set_channel(_hub_channel"), \
+    "the SETUP screen's scan is stamped before the radio is back on the hub's channel"
+enter = body("static void setup_enter()")
+starts = re.findall(r"([^\n;{}]*)setup_start_scan\(", enter)
+assert len(starts) == 1 and starts[0].strip() == "if (!in_touch)" and re.search(
+    r"bool in_touch\s*= _cfg_valid && _last_rssi && [^;]*!clock_silent\(millis\(\), _last_hub_rx_ms, HUB_TIMEOUT_MS", enter), \
+    "opening SETUP takes a mount off its hub's channel, where nothing can stop it"
+assert re.search(r"bool in_touch[^;]*&& !_reacq_scanning", enter), \
+    "SETUP opened during a scan of the mount's own leaves that scan with nobody to end it"
+own = enter[enter.index("if (_scan_own)"):enter.index("set_dim(false);")]
+assert "_scan_hub[0]         = _cfg.hubs[_cfg.last_hub];" in own and \
+    re.search(r"_scan_n\s*= 1;", own) and re.search(r"_setup_sel_hub\s*= 0;", own), \
+    "a paired mount cannot be renumbered without a scan: SAVE wants a hub"
+assert "!(_scan_own && _setup_sel_id == _mount_id)" in body("static bool setup_can_save()") and \
+    "if (!setup_can_save()) return;" in body("static void setup_apply_save()") and \
+    "_scan_own      = false;" in body("static void setup_start_scan("), \
+    "SAVE restarts a mount on which nothing was changed, or cannot save what a scan found"
+print("   the SETUP screen's scan too; one that is in touch with its hub")
+print("   scans there only when SCAN is pressed, and SAVE, which restarts it,")
+print("   waits for a change                                                  OK")
 
 print("\nALL CHECKS PASSED")

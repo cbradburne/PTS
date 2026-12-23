@@ -2914,8 +2914,10 @@ static void update_level_screen() {
 // SETUP screen — pairing without recompiling
 // ---------------------------------------------------------------------------
 // Entered by touch & hold (~1.5 s) on any screen, or automatically at boot
-// when unpaired.  Flow: tap CAM 1-5 → scan lists hubs (SSID + MAC + signal)
+// when unpaired.  Flow: tap CAM 1-5 → a scan lists hubs (SSID + MAC + signal)
 // → tap a hub (auto-selected when only one is found) → SAVE → restart paired.
+// The scan starts by itself, except on a mount that is in touch with its hub:
+// there SCAN starts it.
 // The WiFi scan gives everything ESP-NOW needs: the hub's AP BSSID is its
 // ESP-NOW address and the scan result carries the channel.
 
@@ -2931,11 +2933,20 @@ static uint8_t   _setup_sel_id     = 0;         // 1-5; 0 = not chosen yet
 static int8_t    _setup_sel_hub    = -1;        // index into _scan_hub[]
 static bool      _scan_running     = false;
 static uint8_t   _scan_n           = 0;
+static bool      _scan_own         = false;     // no scan's list: the hub it is on
 static KnownHub  _scan_hub[MAX_SCAN_ROWS];
 static int16_t   _scan_rssi[MAX_SCAN_ROWS];
 
 #define COL_SETUP_SEL   lv_color_hex(0x2E7D32)   // selected button fill
 #define COL_SETUP_BTN   lv_color_hex(0x1E1E1E)   // idle button fill
+
+// Both choices made, and something to save.  A mount that is in touch with its
+// hub opens SETUP with its own number and hub already chosen, and SAVE restarts
+// it: not for a finger that slipped.
+static bool setup_can_save() {
+    return _setup_sel_id >= 1 && _setup_sel_hub >= 0 &&
+           !(_scan_own && _setup_sel_id == _mount_id);
+}
 
 static void setup_refresh_widgets() {
     // Mount-ID buttons: selected one filled with accent-green
@@ -2960,8 +2971,7 @@ static void setup_refresh_widgets() {
             lv_obj_add_flag(_setup_hub_btn[i], LV_OBJ_FLAG_HIDDEN);
         }
     }
-    // SAVE enabled only with both choices made
-    bool ready = (_setup_sel_id >= 1) && (_setup_sel_hub >= 0);
+    bool ready = setup_can_save();
     lv_obj_set_style_bg_color(_setup_save_btn,
         ready ? COL_SETUP_SEL : COL_SETUP_BTN, 0);
     lv_obj_set_style_text_color(_setup_save_lbl,
@@ -2977,6 +2987,7 @@ static void setup_show_status(const char *txt) {
 }
 
 static bool _reacq_scanning = false;   // background known-hub scan (see loop)
+static uint32_t _reacq_back_ms = 0;    // the last scan, whoever's, gave the radio back
 
 // `why`: MOUNT_SCAN_SETUP when the screen opens, MOUNT_SCAN_BUTTON for SCAN.
 static void setup_start_scan(uint8_t why) {
@@ -2984,6 +2995,7 @@ static void setup_start_scan(uint8_t why) {
     radio_scan(why, 0);
     _reacq_scanning = false;   // setup takes over the scan hardware
     _scan_running  = true;
+    _scan_own      = false;
     _scan_n        = 0;
     _setup_sel_hub = -1;
     lv_label_set_text(_setup_scan_lbl, "SCANNING...");
@@ -3029,6 +3041,10 @@ static void setup_poll_scan() {
     // so a paired mount stays reachable while the user looks at the list.
     if (_cfg_valid)
         esp_wifi_set_channel(_hub_channel, WIFI_SECOND_CHAN_NONE);
+    // Listening from here.  Without this the time away counted as the base's
+    // silence once SETUP was left, and the mount went straight off on a second
+    // scan: 20 s out of reach on the bench, 2026-12-23.
+    _reacq_back_ms = millis();
 
     if (_scan_n == 0) {
         setup_show_status("No hubs found - is the hub powered?");
@@ -3084,7 +3100,7 @@ static void hub_remember(const KnownHub &h) {
 // that never offered the choice.  To force a particular base, it has to be the
 // strongest the mount can hear — or the only one.
 static void setup_apply_save() {
-    if (_setup_sel_id < 1 || _setup_sel_hub < 0) return;
+    if (!setup_can_save()) return;
     const KnownHub &sel = _scan_hub[_setup_sel_hub];
 
     _cfg.magic    = CFG_MAGIC;
@@ -3105,6 +3121,19 @@ static void setup_enter() {
     _setup_sel_id  = _mount_id;          // preselect current identity
     _setup_sel_hub = -1;
     _scan_n        = 0;
+    // In touch: has heard it, and lately, and is not away on a scan of its own,
+    // which this screen would leave with nobody to end it.
+    bool in_touch  = _cfg_valid && _last_rssi && !_reacq_scanning &&
+                     !clock_silent(millis(), _last_hub_rx_ms, HUB_TIMEOUT_MS - 1);
+    _scan_own      = in_touch && !_scan_running;
+    if (_scan_own) {
+        // ...and the hub it is on, so a new number can be saved without a scan.
+        _scan_hub[0]         = _cfg.hubs[_cfg.last_hub];
+        _scan_hub[0].channel = _hub_channel;
+        _scan_rssi[0]        = _last_rssi;
+        _scan_n              = 1;
+        _setup_sel_hub       = 0;
+    }
     set_dim(false);
     char cur[44];
     if (_cfg_valid)
@@ -3115,8 +3144,13 @@ static void setup_enter() {
         snprintf(cur, sizeof(cur), "UNPAIRED - pick ID, then a hub");
     lv_scr_load(_setup_scr);
     setup_show_status(cur);
+    lv_label_set_text(_setup_scan_lbl, _scan_running ? "SCANNING..." : "SCAN");
     setup_refresh_widgets();
-    setup_start_scan(MOUNT_SCAN_SETUP);  // user came here to pair — scan now
+    // A mount without a hub, or out of touch with it, is here for one, so it
+    // looks at once.  For one in touch a scan is about nine seconds off its hub's
+    // channel, in which it can be neither driven nor stopped: only when SCAN is
+    // pressed.
+    if (!in_touch) setup_start_scan(MOUNT_SCAN_SETUP);
 }
 
 static void setup_exit() {
@@ -3268,7 +3302,6 @@ static void hub_forget(const uint8_t *mac) {
 }
 
 static uint32_t _reacq_last_ms = 0;
-static uint32_t _reacq_back_ms = 0;          // the last scan gave the radio back
 static bool     _reacq_boot_done   = false;  // the one-time boot pick has run
 static bool     _reacq_by_rescan   = false;  // ...and it was re-armed by the hub
 
