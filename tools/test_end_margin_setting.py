@@ -1,9 +1,8 @@
 """The rail's end margin is a setting, not a rebuild.
 
-Both ends of the rail are held back from the stall that found them, because a
-stall is noticed late and the recorded position is already inside the stop.
-30 mm is a workaround for that, and the right value is whatever the rig turns
-out to need — which is found by trying one and listening.
+Both ends of the rail are held back from the end stops that a find has touched.
+30 mm is a cautious default, and the right value is whatever the rig turns out to
+need — which is found by trying one and listening.
 
 As a compile-time constant, every attempt cost a Teensy flash: the board out,
 re-homed, ref 0/0, recalibrated. So it is per-mount, stored in EEPROM, and
@@ -97,11 +96,10 @@ print("   0 from an older mount leaves the field alone      OK")
 print("\n3. what the limit find does with it:")
 assert "void     setSliderEndMarginMm(uint16_t mm)" in HDR, \
     "MountMotion cannot be told the margin"
-lf = CPP[CPP.index("case LimitFindState::MOVING_TO_MAX:"):]
-lf = lf[:lf.index("BACKING_OFF_MAX")]
+# (That a find holds both ends back by it is measured: test_slider_end_margin.py.)
 inset = CPP[CPP.index("int32_t MountMotion::_endInset("):]
 inset = inset[:inset.index("\n}\n")]
-assert "_endInset(ax)" in lf and "_slider_end_margin_mm" in inset and "AXIS_SLIDER" in inset, \
+assert "_slider_end_margin_mm" in inset and "AXIS_SLIDER" in inset, \
     "the limit find still uses the compiled constant, so the setting does nothing"
 assert "LIMIT_SAFETY_MARGIN[idx]" in inset, \
     "the other axes lost their margin — this was a slider-only request"

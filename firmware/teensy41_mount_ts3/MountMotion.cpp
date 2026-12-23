@@ -52,8 +52,8 @@
 
 #include "MountMotion.h"
 
-// Static ISR flag — set by DIAG rising-edge interrupt, cleared before each move
-volatile bool MountMotion::_stall_isr_fired = false;
+// What the finding axis's stall pin has done: see _pinIsr().
+MountMotion::StallPin MountMotion::_pin = {};
 
 // ---------------------------------------------------------------------------
 // Pin map — Teensy 4.1 PCB
@@ -90,15 +90,17 @@ static constexpr uint16_t MICROSTEPS[4] = { MICROSTEPS_PAN, MICROSTEPS_TILT,
 static constexpr uint16_t DEFAULT_CURRENT_MA[4] = { 1300, 1300, 3000, 1300 };
 
 
-// Limit find speed (steps/sec) and back-off after stall (steps)
-// NOTE: StallGuard on TMC2209 requires ~20 RPM minimum to produce reliable SG_RESULT.
-// Both SLIDER and ZOOM are now 32 µsteps:
-//   6000 steps/s ÷ (32 µstep × 200 steps/rev) × 60 ≈ 56 RPM  ✓
-// 4000 steps/s = 25 mm/s, and 4000 / (32 µstep × 200 steps/rev) × 60 = 38 RPM,
-// comfortably above the ~20 RPM StallGuard needs for a usable SG_RESULT.
-// It was 6000 (37.5 mm/s, 56 RPM).  Easing it is what lets the acceleration
-// come down without lengthening the settle guard — see LIMIT_FIND_ACCEL.
-static constexpr uint32_t LIMIT_FIND_SPEED       = 4000;   // steps/s — slider (the zoom's is below)
+// How fast a find runs at the end stops is a setting (setFindSpeed), with its
+// default in shared/protocol.h: FIND_SPEED_*.
+//
+// StallGuard needs about 20 RPM before SG_RESULT means much.  The slider's 25 mm/s
+// is 4000 steps/s, 38 RPM.  It was 6000 (37.5 mm/s, 56 RPM); easing it is what let
+// the acceleration come down without lengthening the way a run needs before a
+// stall counts — see LIMIT_FIND_ACCEL.  The zoom's 180 degrees/s is 3200 steps/s,
+// 30 RPM; at the 1600 it had before, no threshold told a ring that was turning
+// from one that had hit its stop: "it either stops too soon or hits the end of
+// travel and keeps going" (2026-11-09).  SG_RESULT scales with speed, so a
+// threshold is right for one speed only.
 // 3200 steps/s² = 20 mm/s² at 160 steps/mm.
 //
 // This was 150000 (938 mm/s²) and the slider buzzed without moving — a torque
@@ -113,14 +115,12 @@ static constexpr uint32_t LIMIT_FIND_SPEED       = 4000;   // steps/s — slider
 // 2026-08-24 halted that way.  20 mm/s² is what the axis is observed to start
 // cleanly from on the incline.
 //
-// LIMIT_FIND_SPEED came down with it, and that pairing is the point.  Halving
-// the acceleration alone would have stretched the ramp from 0.94 s to 1.88 s,
-// and the settle guard has to outlast the ramp — so the window in which a stall
-// cannot be detected would have grown from 42 mm of travel to 55 mm.  Easing the
-// speed to 25 mm/s keeps the ramp at 1.25 s, lets the settle guard stay where it
-// is, and shrinks that blind window to 24 mm.  Slower, gentler, AND less of the
-// rail travelled blind.
-static constexpr uint32_t LIMIT_FIND_ACCEL       = 3200;   // steps/s² — ramp = 4000/3200 = 1.25 s
+// The speed came down with it, and that pairing is the point.  Halving the
+// acceleration alone would have stretched the ramp from 0.94 s to 1.88 s, and with
+// it the way in which a stall cannot be seen.  At 25 mm/s the ramp is 1.25 s.
+static constexpr uint32_t LIMIT_FIND_ACCEL       = 3200;   // steps/s², slider
+// The zoom's: 64 ms to its default speed.
+static constexpr uint32_t LIMIT_FIND_ACCEL_ZOOM  = 50000;
 static constexpr int32_t  LIMIT_BACK_OFF[4]      = { 0, 0, 300, 300 };
 
 // How often a move to a position is set off again from a standstill before it is
@@ -132,47 +132,22 @@ static constexpr uint8_t GLIDE_MAX_STARTS = 3;
 // slider to set off: 0.02 degrees, which the tracker closes without being seen.
 static constexpr int32_t PRE_AIM_STEPS = 50;
 
-// Per-axis safety margin (steps) held back from the FAR limit.  The near end
-// is position 0 — the home stall itself — so only the far end takes this.
+// Per-axis safety margin (steps), held back from both ends of the travel on top of
+// LIMIT_BACK_OFF: see _endInset().
 //
-// SLIDER — 30 mm, and the reason is worth writing down.  The rail is tilted,
-// which needed more motor current and a less twitchy StallGuard threshold to
-// stop the carriage stalling part-way along a move.  A less sensitive stall
-// detector notices the end stop LATER, so by the time limit-find records the
-// far end the carriage has already run into it: the recorded position is not
-// where the travel safely ends, it is somewhere inside the stop.  Every later
-// goto to that limit then drives back to the same place and grinds.
+// It is NOT there for a stop that is noticed late.  It was: a far stop noticed late
+// put the limit that much too far out, and on 2026-12-22 the bench slider's came out
+// 12.9 mm too far, past its whole inset of 11.9 mm, so once homed it drove into the
+// stop.  How late a stop is noticed has no bound that a margin could be sized to.
+// The find now measures the travel so that lateness does not make it longer
+// (shared/limit_find.h), and the margin is what it says: how near the stop a move
+// may go.
 //
-// Pulling the usable end back costs that much travel at each end and means a
-// move to a limit stops short of the stop rather than against it.  It is a
-// workaround for late detection rather than a fix for it — the honest fix is a
-// stall threshold that trips at the stop with the current the tilt demands, or
-// a physical switch, either of which would let this go back to a millimetre or
-// two.
-//
-// MEASURED, 2026-09-01: it is already down to a millimetre or two, and 30 mm
-// was carrying about 28 mm of slack.  With the margin set to 10 the carriage
-// parks 10 mm clear of BOTH stops, so the whole 11.9 mm inset (10 + the 1.9 mm
-// back-off) is arriving at the stop with about 1.9 mm to spare — late detection
-// is costing under 2 mm, not the tens this number implies.
-//
-// The likely reason is that 30 was chosen when the find ran at 6000 steps/s.
-// LIMIT_FIND_SPEED came down to 4000 afterwards, for the tilt, and the distance
-// between first contact and the StallGuard trip scales with it.  Nobody
-// re-measured the margin when the speed changed, which is how a workaround
-// outlives its cause.
-//
-// The default is left at 30 because it is per-mount and five mounts need not
-// agree; a rig that has been checked can set its own.
-//
-// Expressed in mm and converted here, so it survives a pulley change: the
-// tooth counts in MountMotion.h drive the conversion.
-//
-// The SLIDER entry is now only the DEFAULT and the compile-time sanity check:
-// the rail's margin is a per-mount setting (_slider_end_margin_mm, see
-// _updateLimitFind) so it can be tuned without a Teensy flash. The number lives
-// in shared/protocol.h, once, because a second copy of it here would be free to
-// drift from the one the app and the EEPROM default use.
+// SLIDER — only the DEFAULT and the compile-time sanity check: the rail's margin is
+// a per-mount setting (_slider_end_margin_mm), so it can be tuned without a Teensy
+// flash.  The number lives in shared/protocol.h, once, because a second copy of it
+// here would be free to drift from the one the app and the EEPROM default use.  In
+// mm and converted here, so it survives a pulley change.
 // ZOOM — tune independently; set 0 if the zoom has no physical runout concern.
 static constexpr int32_t  LIMIT_SAFETY_MARGIN[4] = {
     0, 0,
@@ -183,36 +158,33 @@ static_assert(LIMIT_SAFETY_MARGIN[AXIS_SLIDER] > LIMIT_BACK_OFF[AXIS_SLIDER],
               "the slider safety margin should exceed the jog back-off, or the "
               "soft limit a jog respects sits further out than the goto limit");
 static constexpr uint32_t LIMIT_FIND_TIMEOUT_MS  = 2000000;
-// Ignore stall for this many ms after a new move starts (MUST exceed the ramp
-// time).  These two are one setting in two numbers: StallGuard cannot be trusted
-// while the axis is still accelerating, so the guard has to outlast the ramp.
-//
-// It was 300 ms against a 0.04 s ramp.  Lowering the acceleration to something
-// the motor can actually deliver stretches that ramp to 0.94 s, so 300 ms would
-// have expired mid-ramp and traded a real stall for a false one — a worse fault,
-// because it looks like a working home that stops in the wrong place.
-static constexpr uint32_t LIMIT_STALL_SETTLE_MS  = 1600;
 
-// The zoom's own limit find.  The comment that stood here called these aliases
-// of the slider's numbers, which they never were.
-//
-// SPEED — 3200 steps/s at 32 µsteps is half a motor turn a second, 30 RPM.  It
-// was 1600, 15 RPM: below the ~20 RPM this file gives as StallGuard's floor
-// (see LIMIT_FIND_SPEED, which the slider runs at 38).  Down there SG_RESULT
-// has so little room between a ring that is turning and one that has hit its
-// stop that no single threshold separates them — and "it either stops too
-// soon or hits the end of travel and keeps going" (2026-11-09) is what that
-// looks like from outside.  The threshold that worked at 1600 will not be
-// right at 3200: SG_RESULT scales with speed, so re-tune after this flash.
-//
-// SETTLE — halved as the speed doubled, 600 -> 300 ms, so the travel during
-// which a stall cannot be seen does not grow: about 0.13 of a motor turn now,
-// against 0.15 before.  The same trade the slider is held to;
-// test_limit_find_ramp.py checks both.  300 ms is still over four times the
-// 64 ms ramp.
-static constexpr uint32_t LIMIT_FIND_SPEED_ZOOM      = 3200;
-static constexpr uint32_t LIMIT_FIND_ACCEL_ZOOM      = 50000;
-static constexpr uint32_t LIMIT_STALL_SETTLE_ZOOM_MS = 300;
+// StallGuard cannot be trusted while the axis is still speeding up, nor just after,
+// while the driver settles.  A stall counts only once a run has been at speed for so
+// long.  { PAN, TILT, SLIDER, ZOOM }
+static constexpr uint32_t LIMIT_SETTLE_MS[4]     = { 0, 0, 350, 236 };
+// And a run at a stop whose place is known sets off far enough from it to have been
+// watched for so many steps before it gets there, and for so long as the slowest
+// pass of loop() takes during a find.  More than LF_AGREE: a stall called as soon as
+// it is looked for then never passes for the stop itself.
+static constexpr int32_t  LIMIT_WATCHED_STEPS[4] = { 0, 0, 1000, 500 };
+static constexpr float    LIMIT_WATCHED_S        = 0.03f;
+static_assert(LIMIT_WATCHED_STEPS[AXIS_SLIDER] > LF_AGREE + LF_LOT &&
+              LIMIT_WATCHED_STEPS[AXIS_ZOOM]   > LF_AGREE + LF_LOT,
+              "a stall called right at the start of the watch would agree with the stop");
+
+// How often a find measures the travel while every stop is noticed at once: there
+// and back on the slider, whose rail takes a minute to cross and whose margin is
+// wide; twice that on the zoom.  And how far past its stop an axis may push before
+// it is taken to have missed it.  See shared/limit_find.h.
+static constexpr uint8_t  LIMIT_CROSSINGS[4]     = { 0, 0, 2, 4 };
+static constexpr int32_t  LIMIT_LATE_MAX[4]      = { 0, 0, 8192, 4096 };
+// After so many stalls where no stop is, see _startOver().
+static constexpr uint8_t  LIMIT_STRAYS_MOST      = 3;
+// The driver's own answers, when it gives none to the quick question: how many of
+// those may go missing, and how often the library asks instead.
+static constexpr uint16_t LIMIT_READS_LOST       = 20;
+static constexpr uint32_t LIMIT_SLOW_READ_MS     = 50;
 
 // The furthest one leg of a limit find may travel without seeing a stall, in
 // motor turns (0 = no cap).  Past it the find stops and reports that it found
@@ -229,7 +201,7 @@ static constexpr uint32_t LIMIT_STALL_SETTLE_ZOOM_MS = 300;
 // has never been the problem this answers.
 static constexpr float LIMIT_FIND_MAX_TURNS[4] = { 0.0f, 0.0f, 0.0f, 6.0f };
 
-// Microsteps in one motor turn, for the axes that find limits (both 1.8°).
+// Microsteps in one motor turn, as the speed presets reckon it (1.8° a step).
 static inline float lfUStepsPerTurn(Axis axis) {
     return MICROSTEPS[(int)axis] * (360.0f / MOTOR_DEG_PER_STEP_SZ);
 }
@@ -237,22 +209,6 @@ static inline float lfUStepsPerTurn(Axis axis) {
 // The readout's "no sample" goes on the wire as it is.
 static_assert(SG_READOUT_NONE == LIMIT_SG_NONE,
               "sg_readout.h and protocol.h must agree on what 'no sample' is");
-
-// The settle guard must outlast the acceleration ramp, on BOTH axes.  That was
-// written in a comment and held by hand, and a comment does not fail the build:
-// lower the acceleration without raising the settle and StallGuard starts
-// watching while the axis is still accelerating, where its reading means
-// nothing.  The result is a home that stops early and looks like it worked.
-//
-//   settle_s > speed / accel   rearranged to stay in integers:
-static_assert(LIMIT_STALL_SETTLE_MS * (uint64_t)LIMIT_FIND_ACCEL
-                  > 1000ULL * LIMIT_FIND_SPEED,
-              "LIMIT_STALL_SETTLE_MS must exceed the slider ramp time "
-              "(LIMIT_FIND_SPEED / LIMIT_FIND_ACCEL)");
-static_assert(LIMIT_STALL_SETTLE_ZOOM_MS * (uint64_t)LIMIT_FIND_ACCEL_ZOOM
-                  > 1000ULL * LIMIT_FIND_SPEED_ZOOM,
-              "LIMIT_STALL_SETTLE_ZOOM_MS must exceed the zoom ramp time "
-              "(LIMIT_FIND_SPEED_ZOOM / LIMIT_FIND_ACCEL_ZOOM)");
 
 // ── Per-axis limit-find tuning ───────────────────────────────────────────────
 //
@@ -296,11 +252,11 @@ static constexpr uint8_t SGTHRS_DIVISOR[4] = { 1, 1, 1, 5 };
 //   rail).  0.6 at 21 degrees works out at +/-21%: a threshold of 80 becomes 63
 //   climbing and 97 descending.
 //
-//   TO TUNE: watch the [LimitFind] SG= prints on USB serial for both legs.  The
-//   idle SG_RESULT differs between them by roughly the gravity load; this wants
-//   to be large enough that each leg's threshold sits the same distance below
-//   its own idle reading.  Too small and the descent still detects late; too
-//   large and the climb false-trips.
+//   TO TUNE: compare the FIND RUN lines for the two ends in the PC app's log.
+//   "free SG lowest" differs between them by roughly the gravity load; this wants
+//   to be large enough that each way's trip point sits the same distance below
+//   its own lowest reading.  Too small and the end at the bottom is still noticed
+//   late; too large and the climb false-trips.
 static constexpr float STALL_TILT_COMP = 0.6f;
 
 // Jog watchdog: stop an axis if no JOG packet for it arrives within this window.
@@ -514,6 +470,12 @@ void MountMotion::update() {
     if (now - _tmc_refresh_ms >= 2000) {
         _tmc_refresh_ms = now;
         for (int i = 0; i < 4; i++) {
+            // All four take 33 to 45 ms.  During a find the others stand still, and
+            // the loop has a stall to act on.
+            if (_state == STATE_FINDING_LIMITS) {
+                if (i != (int)_lf_axis) continue;
+                _lf_reader.done(micros);
+            }
             _tmc[i]->pdn_disable(true);
             _tmc[i]->mstep_reg_select(true);
             _tmc[i]->microsteps(MICROSTEPS[i]);
@@ -1106,6 +1068,9 @@ int32_t MountMotion::getRestPosition(Axis axis, uint8_t preset) const {
 // ---------------------------------------------------------------------------
 
 void MountMotion::stopAll() {
+    // A find or a homing goes on; E-STOP ends one.  Brought to rest half-way it would
+    // take that for a run that met no stop, and clear the limits.
+    if (_state == STATE_FINDING_LIMITS) return;
     _dropMove();                     // a move to a position eases to rest ...
     for (int i = 0; i < 4; i++) {    // ... a rotation stops, as when its stick is let go
         _takeAxis(i);
@@ -1113,27 +1078,24 @@ void MountMotion::stopAll() {
         _stepper[i]->stopAsync();
         interrupts();
     }
-    if (_state != STATE_FINDING_LIMITS)
-        _state = STATE_IDLE;
+    _state = STATE_IDLE;
 }
 
-void MountMotion::emergencyStop() {
+// Every motor stands, at once.
+void MountMotion::_haltMotors() {
     noInterrupts();
     for (int i = 0; i < 4; i++) {
         _stepper[i]->emergencyStop();
         _takeAxis(i);
     }
     interrupts();
-    // A find cancelled part-way (the app's Stop sends this) used to detach the
-    // interrupt and nothing else, leaving the axis on its reduced find current
-    // until the next find FINISHED — 75 % on the slider, whose tilted rail is
-    // why it was given its full current in the first place.
-    if (_lf_state != LimitFindState::IDLE) {
-        _restoreDriverAfterFind(_lf_axis);
-    }
-    _lf_state     = LimitFindState::IDLE;
-    _homing_only  = false;
-    _state        = STATE_IDLE;
+}
+
+void MountMotion::emergencyStop() {
+    _haltMotors();
+    for (LimitJob &w : _lf_waiting) w.cb = nullptr;
+    _state = STATE_IDLE;
+    if (_lf_state != LimitFindState::IDLE) _breakOffFind();
 }
 
 // ---------------------------------------------------------------------------
@@ -1157,6 +1119,7 @@ void MountMotion::setLimits(Axis axis, int32_t min_steps, int32_t max_steps) {
     _min_limit[(int)axis]  = min_steps;
     _max_limit[(int)axis]  = max_steps;
     _limits_set[(int)axis] = true;
+    _found_inset[(int)axis] = 0;
     _setFlag(FLAG_LIMITS_SET);
 }
 
@@ -1165,118 +1128,24 @@ int32_t MountMotion::getMinLimit(Axis axis)  const { return _min_limit[(int)axis
 int32_t MountMotion::getMaxLimit(Axis axis)  const { return _max_limit[(int)axis]; }
 
 // ---------------------------------------------------------------------------
-// findLimits() — state machine driven from update()
+// findLimits() / findHome() — run from update()
 // ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// _beginLimitSeek() — everything findLimits() and findHome() do identically
-// ---------------------------------------------------------------------------
-// Both drive to the min end stop with StallGuard armed and differ only in what
-// they do on arrival: findHome() stops there, findLimits() carries on to the
-// max end.  They used to hold separate copies of this setup, and the copies
-// drifted — findHome() went on writing SGTHRS raw after findLimits() started
-// adjusting it for the rail's slope, so homing false-stalled on the climb that
-// the adjustment exists to survive.
-void MountMotion::_beginLimitSeek(Axis axis, LimitsFoundCb cb, bool homing_only) {
-    if (axis != AXIS_SLIDER && axis != AXIS_ZOOM) return;
-    if (_state == STATE_FINDING_LIMITS) return;
-
-    emergencyStop();
-
-    _lf_axis     = axis;
-    _lf_cb       = cb;
-    _lf_state    = LimitFindState::MOVING_TO_MIN;
-    _lf_start_ms = millis();
-    _homing_only = homing_only;
-    _lf_failed   = false;
-    _state       = STATE_FINDING_LIMITS;
-
-    // A fresh report for the PC: the threshold this find runs with, the size
-    // of a motor turn so it can show distances in turns, and neither leg run.
-    _lf_report = LimitFindReport{};
-    _lf_report.threshold       = _stall_threshold[(int)axis];
-    _lf_report.usteps_per_turn = (uint16_t)lfUStepsPerTurn(axis);
-    for (LimitLegReport &leg : _lf_report.leg) {
-        leg.outcome   = LIMIT_LEG_NOT_RUN;
-        leg.sg_lowest = LIMIT_SG_NONE;
-        leg.sg_last   = LIMIT_SG_NONE;
-    }
-
-    // Stay in StealthChop (do NOT force SpreadCycle) — working examples show StallGuard
-    // functions correctly via TCOOLTHRS even in StealthChop mode on BTT TMC2209 boards.
-    // Use per-axis current scale: lower current widens the useful SGTHRS range (zoom especially).
-    _tmc[(int)axis]->rms_current(DEFAULT_CURRENT_MA[(int)axis] * LIMIT_FIND_CURRENT_SCALE[(int)axis]);
-    // Threshold for the first leg.  Scaled to the axis's effective chip range
-    // via SGTHRS_DIVISOR, and on the slider adjusted for which way this leg
-    // runs along the rail — see STALL_TILT_COMP.
-    _applyStallThreshold(axis, (axis == AXIS_ZOOM && _zoom_invert));
-    _tmc[(int)axis]->TCOOLTHRS(0xFFFFF);
-
-    // Arm the DIAG rising-edge interrupt — fires when stall is detected
-    _stall_isr_fired = false;
-    attachInterrupt(digitalPinToInterrupt(PIN_DIAG[(int)axis]), _diag_isr, RISING);
-
-    {
-        uint32_t spd = (axis == AXIS_ZOOM) ? LIMIT_FIND_SPEED_ZOOM : LIMIT_FIND_SPEED;
-        uint32_t acc = (axis == AXIS_ZOOM) ? LIMIT_FIND_ACCEL_ZOOM : LIMIT_FIND_ACCEL;
-        _stepper[(int)axis]->setMaxSpeed(spd);
-        _stepper[(int)axis]->setAcceleration(acc);
-    }
-    // For inverted zoom the home/min end is in the positive direction.
-    // Both findLimits and findHome must seek the same physical end stop first
-    // so that position is zeroed at the same point and limits remain valid.
-    {
-        bool go_positive = (axis == AXIS_ZOOM && _zoom_invert);
-        _startLegReadout(axis);
-        _stepper[(int)axis]->setTargetAbs(_limitSeekTarget(axis, go_positive));
-    }
-
-    // ── Diagnostic: read back chip registers to confirm writes took effect ──
-    delay(5);  // brief settle for UART writes to complete
-    uint32_t gconf_rb     = _tmc[(int)axis]->GCONF();
-    uint32_t tcool_rb     = _tmc[(int)axis]->TCOOLTHRS();
-    uint8_t  sgthrs_rb    = _tmc[(int)axis]->SGTHRS();
-    bool     spread_rb    = (gconf_rb >> 2) & 0x01;
-    bool     pdn_rb       = (gconf_rb >> 6) & 0x01;
-    // The chip readback IS the value in force — _applyStallThreshold() has just
-    // written it, and on the slider it may have been adjusted for the slope, so
-    // reading it back beats reporting what was asked for.
-    Serial.printf("[LimitFind] axis=%d  SGTHRS chip=%u  TCOOLTHRS=0xFFFFF (chip=0x%X)\n",
-                  (int)axis, sgthrs_rb, tcool_rb);
-    Serial.printf("[LimitFind] GCONF=0x%08X  en_spreadCycle=%d (want 0)  pdn_disable=%d (want 1)\n",
-                  gconf_rb, (int)spread_rb, (int)pdn_rb);
-    Serial.printf("[LimitFind] DIAG pin %d = %s (expect LOW at standstill — normal)\n",
-                  (int)PIN_DIAG[(int)axis],
-                  digitalRead(PIN_DIAG[(int)axis]) == HIGH ? "HIGH(stall)" : "LOW(ok)");
-    Serial.printf("[LimitFind] SG_RESULT at standstill = %u\n",
-                  _tmc[(int)axis]->SG_RESULT());
-    // What the tuning is judged against, in the chip's own terms: the box's
-    // number has been divided (zoom) and slope-adjusted (slider) by now.
-    {
-        int idx = (int)axis;
-        uint32_t spd = (axis == AXIS_ZOOM) ? LIMIT_FIND_SPEED_ZOOM : LIMIT_FIND_SPEED;
-        Serial.printf("[LimitFind] threshold %u -> stall when SG <= %u (higher threshold = "
-                      "more sensitive) | %lu steps/s = %.0f RPM | %.0f mA",
-                      (unsigned)_stall_threshold[idx], (unsigned)_lf_sgthrs * 2,
-                      (unsigned long)spd, spd * 60.0f / lfUStepsPerTurn(axis),
-                      DEFAULT_CURRENT_MA[idx] * LIMIT_FIND_CURRENT_SCALE[idx]);
-        if (LIMIT_FIND_MAX_TURNS[idx] > 0.0f)
-            Serial.printf(" | gives up after %.0f turns without a stall\n",
-                          LIMIT_FIND_MAX_TURNS[idx]);
-        else
-            Serial.println();
-    }
-    Serial.println("[LimitFind] Moving to min...");
-
-    _stepper[(int)axis]->moveAsync();
-}
-
-// ---------------------------------------------------------------------------
-// findLimits() / findHome()
-// ---------------------------------------------------------------------------
-// findLimits(): min stop, then on to the max stop, storing both.
-// findHome():   min stop only — zero there and back off.
-// The seek itself is identical, so it lives in one place.
+// Both run the axis at its home stop first, with StallGuard on.  findHome() makes
+// the count 0 there and stays; findLimits() goes on to the far stop and back, and
+// stores where the usable travel begins and ends.
+//
+// Each stop is touched until two touches agree, and the travel is measured on
+// several crossings.  What each run was, and what the travel is, is worked out in
+// shared/limit_find.h; here is how the axis gets from one to the next:
+//
+//   _runAtStop()   off to the stop, until its driver calls a stall (_updateRun)
+//   _backOffFrom() away from it again, far enough for the next run
+//   _startOver()   from the start, if some of the stalls may have been none
+//   _measured()    at the home stop after the last touch: 0 is here
+//   _endFind()     to inside the limits, and done
+//
+// The count is left alone until the last touch, so everything a find measures is in
+// one count.  Inside the plan it is a PLACE, steps from the home stop.
 
 void MountMotion::findLimits(Axis axis, LimitsFoundCb cb) {
     _beginLimitSeek(axis, cb, false);
@@ -1286,13 +1155,127 @@ void MountMotion::findHome(Axis axis, LimitsFoundCb cb) {
     _beginLimitSeek(axis, cb, true);
 }
 
+// Everything the two have in common.  They used to hold separate copies of this,
+// and the copies drifted: findHome() went on writing SGTHRS raw after findLimits()
+// started adjusting it for the rail's slope, so homing false-stalled on the climb
+// that the adjustment exists to survive.
+void MountMotion::_beginLimitSeek(Axis axis, LimitsFoundCb cb, bool homing_only) {
+    if (axis != AXIS_SLIDER && axis != AXIS_ZOOM) return;
+    const int idx = (int)axis;
+    if (_state == STATE_FINDING_LIMITS) {
+        // One at a time.  A zoom homed right after the slider used to be dropped
+        // without a word, and its operator had every reason to think it was homed
+        // (the bench mount, 2026-12-22).  Asked for twice, it is done once.
+        if (axis == _lf_axis && homing_only == _homing_only) return;
+        LimitJob &w = _lf_waiting[idx];
+        if (!w.cb || w.homing) w = { cb, homing_only };     // a find homes it as well
+        return;
+    }
+
+    _haltMotors();
+
+    _lf_axis     = axis;
+    _lf_cb       = cb;
+    _homing_only = homing_only;
+    _lf_failed   = false;
+    _state       = STATE_FINDING_LIMITS;
+
+    _lf_threshold = _stall_threshold[idx];
+    _lf_speed     = (uint32_t)physToUSteps(idx, getFindSpeed(axis));
+    const float v = (float)_lf_speed;
+    const float a = (axis == AXIS_ZOOM) ? LIMIT_FIND_ACCEL_ZOOM : LIMIT_FIND_ACCEL;
+    _lf_settle_ms = (uint32_t)(1000.0f * v / a) + LIMIT_SETTLE_MS[idx];
+    _lf_run_up    = (int32_t)(v * v / (2.0f * a) +
+                              v * (LIMIT_SETTLE_MS[idx] / 1000.0f + LIMIT_WATCHED_S))
+                  + LIMIT_WATCHED_STEPS[idx];
+    _lf_level_only = _pulses_doubted[idx];
+    _lf_runs = _lf_strays = 0;
+    lf_begin(&_lf_plan, homing_only, LIMIT_CROSSINGS[idx], LIMIT_LATE_MAX[idx]);
+
+    // A fresh report for the PC: the threshold this find runs with, the size
+    // of a motor turn so it can show distances in turns, and neither leg run.
+    _lf_report = LimitFindReport{};
+    _lf_report.threshold       = _lf_threshold;
+    _lf_report.usteps_per_turn = (uint16_t)lfUStepsPerTurn(axis);
+    _lf_report.speed           = (uint16_t)_lf_speed;
+    for (LimitLegReport &leg : _lf_report.leg) {
+        leg.outcome   = LIMIT_LEG_NOT_RUN;
+        leg.sg_lowest = LIMIT_SG_NONE;
+        leg.sg_last   = LIMIT_SG_NONE;
+    }
+
+    // Stay in StealthChop (do NOT force SpreadCycle) — working examples show StallGuard
+    // functions correctly via TCOOLTHRS even in StealthChop mode on BTT TMC2209 boards.
+    // Use per-axis current scale: lower current widens the useful SGTHRS range (zoom especially).
+    _tmc[idx]->rms_current(DEFAULT_CURRENT_MA[idx] * LIMIT_FIND_CURRENT_SCALE[idx]);
+    _tmc[idx]->TCOOLTHRS(0xFFFFF);
+    _lf_reader.begin(TMC_SERIAL[idx]);
+
+    _pin = StallPin{};
+    _pin.stepper = _stepper[idx];
+    _pin.pin     = PIN_DIAG[idx];
+    attachInterrupt(digitalPinToInterrupt(PIN_DIAG[idx]), _pinIsr, CHANGE);
+
+    _stepper[idx]->setMaxSpeed(_lf_speed);
+    _stepper[idx]->setAcceleration((uint32_t)a);
+
+    Serial.printf("[LimitFind] axis %d, %s: threshold %u, %lu steps/s = %.0f RPM, %.0f mA\n",
+                  idx, homing_only ? "homing" : "both ends", (unsigned)_lf_threshold,
+                  (unsigned long)_lf_speed, v * 60.0f / lfUStepsPerTurn(axis),
+                  DEFAULT_CURRENT_MA[idx] * LIMIT_FIND_CURRENT_SCALE[idx]);
+
+    // Too near the home stop to notice it, and known to be: out first.  Otherwise it
+    // pushes against the stop until a stall counts, as it did in every homing after
+    // the first.  Where the count is not known, that can happen once.
+    if (_countKnown(axis) && _place(_stepper[idx]->getPosition()) < _lf_run_up)
+        _backOffFrom(0, false);
+    else
+        _runAtStop();
+}
+
+// The sketch restores the home end's limit as 0, the stop itself, and homing or a
+// find moves it inside: see _homeRest().
+bool MountMotion::_countKnown(Axis axis) const {
+    const int idx = (int)axis;
+    return _limits_set[idx] && (_outward(axis) > 0 ? _min_limit[idx] > 0
+                                                   : _max_limit[idx] < 0);
+}
+
+// From a stop at that place, out to where a run at it can set off.
+void MountMotion::_backOffFrom(int32_t place, bool far_end) {
+    const int idx = (int)_lf_axis;
+    _stepper[idx]->setTargetAbs(_place(far_end ? place - _lf_run_up : place + _lf_run_up));
+    _stepper[idx]->moveAsync();
+    _lf_state = LimitFindState::BACKING_OFF;
+}
+
+// Off to the stop whose turn it is.
+void MountMotion::_runAtStop() {
+    const int  idx      = (int)_lf_axis;
+    _lf_far = _lf_plan.far_end;
+    const bool positive = _lf_far == (_outward(_lf_axis) > 0);
+    // The other way round the rail's slope works the other way too.
+    _lf_reader.done(micros);
+    _applyStallThreshold(_lf_axis, positive);
+    _lf_from     = _stepper[idx]->getPosition();
+    _lf_asked_at = _lf_from;
+    _lf_armed    = false;
+    _lf_armed_at = _lf_from;
+    // Touched before, and it is known how far the way there is clear.
+    sg_readout_reset(&_lf_sg, _lf_plan.touches
+        ? (uint32_t)abs(_lf_plan.stands - _place(_lf_from)) / SG_READOUT_STEP : SG_READOUT_NOT_KNOWN);
+    _stepper[idx]->setTargetAbs(_limitSeekTarget(_lf_axis, positive));
+    _stepper[idx]->moveAsync();
+    _lf_state    = LimitFindState::RUNNING;
+    _lf_start_ms = millis();
+}
 
 // ---------------------------------------------------------------------------
 // _applyStallThreshold() — SGTHRS for one leg, allowing for the rail's slope
 // ---------------------------------------------------------------------------
 void MountMotion::_applyStallThreshold(Axis axis, bool phys_positive) {
     int idx = (int)axis;
-    float thr = (float)_stall_threshold[idx] / (float)SGTHRS_DIVISOR[idx];
+    float thr = (float)_lf_threshold / (float)SGTHRS_DIVISOR[idx];
 
     // Only the slider runs along a rail that can be tilted.  Everything else
     // keeps the threshold it was given.
@@ -1311,7 +1294,7 @@ void MountMotion::_applyStallThreshold(Axis axis, bool phys_positive) {
                       "SGTHRS %u -> %u\n",
                       slope > 0 ? "CLIMBING" : "DESCENDING",
                       _slider_tilt_deg, slope,
-                      (unsigned)(_stall_threshold[idx] / SGTHRS_DIVISOR[idx]),
+                      (unsigned)(_lf_threshold / SGTHRS_DIVISOR[idx]),
                       (unsigned)constrain((int)(thr + 0.5f), 1, 255));
     }
 
@@ -1321,221 +1304,163 @@ void MountMotion::_applyStallThreshold(Axis axis, bool phys_positive) {
 }
 
 void MountMotion::_updateLimitFind() {
-    Axis ax  = _lf_axis;
-    int  idx = (int)ax;
-
-    uint32_t elapsed   = millis() - _lf_start_ms;
-    bool timed_out     = (elapsed > LIMIT_FIND_TIMEOUT_MS);
-    uint32_t settle_ms = (_lf_axis == AXIS_ZOOM) ? LIMIT_STALL_SETTLE_ZOOM_MS : LIMIT_STALL_SETTLE_MS;
-    bool stall_settled = (elapsed > settle_ms);  // ignore DIAG during accel ramp
-
-    // ── Diagnostic: print DIAG + SG_RESULT every 250 ms ──────────────────
-    // "trips at SG<=" is the CHIP's trip point: the threshold after the zoom's
-    // divisor and the rail's slope.  This printed the threshold doubled, which
-    // for the zoom was five times the real trip point — 160 for the default 80
-    // where the chip trips at 32 — so a reading of SG=60 looked well inside a
-    // stall when the chip saw nothing wrong at all.
-    //
-    // SG_RESULT itself is read every SG_READOUT_SAMPLE_MS (50 ms) for the leg's
-    // readings, and this line prints the latest.  A read is a UART round trip
-    // with two fixed 2 ms waits in TMCStepper, about 5 ms; this block already
-    // spent about 10 ms on two of them every 250 ms, so sampling faster makes
-    // that wait more frequent, never longer — and only while a find runs.
-    static uint32_t _lf_last_sample = 0;
-    static uint16_t _lf_sg_now      = 0;
-    if (millis() - _lf_last_sample >= SG_READOUT_SAMPLE_MS) {
-        _lf_last_sample = millis();
-        _lf_sg_now = _tmc[idx]->SG_RESULT();
-        bool moving_leg = (_lf_state == LimitFindState::MOVING_TO_MIN ||
-                           _lf_state == LimitFindState::MOVING_TO_MAX);
-        // Settled samples only: before that the reading means nothing.
-        if (moving_leg && stall_settled) sg_readout_add(&_lf_sg, _lf_sg_now);
-    }
-
-    static uint32_t _lf_last_print = 0;
-    if (millis() - _lf_last_print > 250) {
-        _lf_last_print = millis();
-        int      pin_raw  = digitalRead(PIN_DIAG[idx]);
-        bool     isr_flag = _stall_isr_fired;
-        uint16_t sg       = _lf_sg_now;
-        uint16_t trip     = (uint16_t)_lf_sgthrs * 2;
-        uint32_t drv      = _tmc[idx]->DRV_STATUS();
-        bool stst         = (drv >> 31) & 1;
-        int32_t  pos      = _stepper[idx]->getPosition();
-        Serial.printf("[LimitFind] t=%lums  settled=%d  pin=%d  isr=%d  SG=%u  trips at SG<=%u  stst=%d  pos=%ld\n",
-                      elapsed, (int)stall_settled,
-                      pin_raw, (int)isr_flag,
-                      sg, trip, (int)stst, pos);
-    }
-
-    // A STALL IS THE END OF TRAVEL, so the axis must stop dead on one.
-    //
-    // Both legs used to call stopAsync(), which decelerates — and there is
-    // nowhere left to decelerate into. At LIMIT_FIND_SPEED / LIMIT_FIND_ACCEL
-    // that ramp is v²/2a = 4000²/6400 = 2500 steps, which on the slider at
-    // 160 steps/mm is 15.6 mm of carriage driven INTO the end stop after the
-    // stop has already been found. The operator can hear it.
-    //
-    // What this does NOT do is move the recorded limit. getPosition() and
-    // setPosition(0) are on the line after the stop call, so the old
-    // stopAsync() recorded the stall point too — the ramp happened after the
-    // number was taken. Both ends are recorded where the stall was, before and
-    // after this change.
-    //
-    // That matters for LIMIT_SAFETY_MARGIN below, which is sized to cover the
-    // stall being NOTICED late — the recorded point already being inside the
-    // stop. Nothing here makes that smaller, so this is not a reason to reduce
-    // the margin. It was claimed as one on 2026-09-01 and it was wrong.
-    //
-    // emergencyStop() stops this axis's own timer (per-stepper, not the whole
-    // rig), so the reading is taken at a standstill rather than a few steps
-    // into a ramp. Worth having for its own sake; worth nothing in millimetres.
-    //
-    // A TIMEOUT is the opposite case: nothing was hit, the axis is mid-rail,
-    // and slamming it to a halt for no reason would be worse than the ramp.
-    // So the two are separated rather than sharing one stop.
-    bool stalled = !timed_out && stall_settled && _checkStall(ax);
-    // A moving leg that ends WITHOUT a stall has found no end.  Either it used
-    // up its travel cap — the cap is the move's own target, so the motor has
-    // stopped there — or it timed out.  Both used to be taken as the end being
-    // found; see _abandonLimitFind().  Only the two moving legs act on this.
-    bool gave_up = !stalled && (timed_out || !_stepper[idx]->isMoving);
-
+    const int idx = (int)_lf_axis;
     switch (_lf_state) {
-        case LimitFindState::MOVING_TO_MIN: {
-            if (stalled || gave_up) {
-                if (stalled) _stepper[idx]->emergencyStop();
-                else         _stepper[idx]->stopAsync();
-                _reportLeg(0, stalled, timed_out);
-            }
-            if (gave_up) {
-                _abandonLimitFind();
-            } else if (stalled) {
-                _stepper[idx]->setPosition(0);
-
-                // Back off from the end stop — direction is opposite to the
-                // initial move (negative for normal, positive for inverted zoom).
-                // A find goes on from there; homing stays, so it goes further.
-                bool go_positive = (ax == AXIS_ZOOM && _zoom_invert);
-                _stepper[idx]->setTargetAbs(_homing_only ? _homeRest(ax)
-                                            : go_positive ? -LIMIT_BACK_OFF[idx]
-                                                          :  LIMIT_BACK_OFF[idx]);
-                _stepper[idx]->moveAsync();
-                _lf_state    = LimitFindState::BACKING_OFF_MIN;
-                _lf_start_ms = millis();
-            }
+        case LimitFindState::BACKING_OFF:
+            if (!_stepper[idx]->isMoving) _runAtStop();
             break;
-        }
-
-        case LimitFindState::BACKING_OFF_MIN: {
-            if (!_stepper[idx]->isMoving) {
-                if (_homing_only) {
-                    // findHome() — we have zeroed and backed off, we're done.
-                    _restoreDriverAfterFind(ax);
-                    _lf_state    = LimitFindState::IDLE;
-                    _homing_only = false;
-                    _state       = STATE_IDLE;
-                    // The limits still hold: it zeroed at the same end stop they
-                    // were measured from.  See _homeRest() for the two that do not.
-                    if (_lf_cb) _lf_cb(_lf_axis, _min_limit[idx], _max_limit[idx]);
-                } else {
-                    // findLimits() — continue to max end stop.
-                    // For inverted zoom the max (zoom-in) end is in the negative
-                    // direction; all other axes move positive to find their max.
-                    _stall_isr_fired = false;  // clear any flag from min phase
-                    {
-                        bool go_max_positive = !(ax == AXIS_ZOOM && _zoom_invert);
-                        // This leg runs the OPPOSITE way to the last one, which
-                        // on a tilted rail means the other side of the gravity
-                        // load.  Re-apply the threshold for the new direction.
-                        _applyStallThreshold(ax, go_max_positive);
-                        _startLegReadout(ax);
-                        _stepper[idx]->setTargetAbs(_limitSeekTarget(ax, go_max_positive));
-                    }
-                    _stepper[idx]->moveAsync();
-                    _lf_state    = LimitFindState::MOVING_TO_MAX;
-                    _lf_start_ms = millis();
-                }
-            }
+        case LimitFindState::RUNNING:
+            _updateRun();
             break;
-        }
-
-        case LimitFindState::MOVING_TO_MAX: {
-            if (stalled || gave_up) {
-                if (stalled) _stepper[idx]->emergencyStop();
-                else         _stepper[idx]->stopAsync();
-                _reportLeg(1, stalled, timed_out);
-            }
-            if (gave_up) {
-                _abandonLimitFind();
-            } else if (stalled) {
-                // Read at a standstill now, so this is the stall point itself
-                // rather than a position the carriage is still moving past.
-                int32_t max_found = _stepper[idx]->getPosition();
-
-                // Restore normal operation — full current, disable StallGuard
-                _restoreDriverAfterFind(ax);
-
-                // Position was zeroed at the min/home stall (position 0 = home).
-                // For normal axes the usable range goes from 0 upward (positive).
-                // For inverted zoom the range goes from 0 downward (negative), so
-                // max_found is a large negative number.  Store as (negative, 0) so
-                // that min_limit < max_limit and the jog soft-limit checks work correctly.
-                //
-                // BOTH ends take the inset, and they did not used to.  The near
-                // end was left at 0 — the home stall itself — on the reasoning
-                // that home is the datum, so only the far end needed pulling
-                // back.  But the reason the far end needs it applies just as
-                // much here: a stall is noticed late, so the position recorded
-                // at each end is already inside its stop, and driving back to
-                // it drives back into the stop.
-                //
-                // It showed as an asymmetry.  A look-at run to one end parked
-                // hard against the stop while the other stopped 31.9 mm short
-                // (LIMIT_BACK_OFF 300 + margin 4800 steps, at 160 steps/mm) —
-                // measured on the rig as "about 32 mm".  Same inset both ends
-                // now, so the two ends of a rail move behave the same way.
-                const int32_t inset = _endInset(ax);
-                if (ax == AXIS_ZOOM && _zoom_invert) {
-                    _lf_min = max_found + inset;   // negative end
-                    _lf_max =         0 - inset;   // home end
-                } else {
-                    _lf_min =         0 + inset;   // home end
-                    _lf_max = max_found - inset;
-                }
-
-                // Two ends with nothing left between their margins: a stall was
-                // called before the axis had got anywhere.  That is no travel
-                // found, and limits the wrong way round sent every move to one
-                // of them.
-                if (_lf_min >= _lf_max) {
-                    Serial.println("[LimitFind] Nothing left between the two ends' margins: no "
-                                   "limits.  It stalled too soon; lower the threshold.");
-                    _abandonLimitFind();
-                    break;
-                }
-
-                // Back inside, and only then is the find done.  It used to be
-                // done here, with the axis against its far stop: see _restInside().
-                _stepper[idx]->setTargetAbs(_restInside(ax, _lf_min, _lf_max));
-                _stepper[idx]->moveAsync();
-                _lf_state = LimitFindState::BACKING_OFF_MAX;
-            }
+        case LimitFindState::COMING_TO_REST:
+            if (!_stepper[idx]->isMoving) _endFind(_lf_min, _lf_max);
             break;
-        }
-
-        case LimitFindState::BACKING_OFF_MAX: {
-            if (!_stepper[idx]->isMoving) {
-                setLimits(ax, _lf_min, _lf_max);
-                _lf_state = LimitFindState::IDLE;
-                _state    = STATE_IDLE;
-                if (_lf_cb) _lf_cb(ax, _min_limit[idx], _max_limit[idx]);
-            }
-            break;
-        }
-
         default:
             break;
+    }
+}
+
+// One pass of loop() while the axis runs at a stop.
+void MountMotion::_updateRun() {
+    const int      idx       = (int)_lf_axis;
+    const uint32_t elapsed   = millis() - _lf_start_ms;
+    const bool     timed_out = elapsed > LIMIT_FIND_TIMEOUT_MS;
+
+    if (!_lf_armed && elapsed > _lf_settle_ms) _armStallPin();
+    _readSg();
+
+    int32_t noticed = 0;
+    bool    over    = false;
+    const bool stalled = !timed_out && _lf_armed && _stallNoticed(&noticed, &over);
+    // A run that ends WITHOUT a stall has found no end.  Either it used up its
+    // travel cap — the cap is the move's own target, so the motor has stopped
+    // there — or it timed out.
+    if (!stalled && !timed_out && _stepper[idx]->isMoving) return;
+
+    // A STALL IS THE END OF TRAVEL, so the axis must stop dead on one.  There is
+    // nowhere left to decelerate into: at 25 mm/s that ramp is 2500 steps, 15.6 mm of
+    // carriage driven INTO the end stop after it has been found.  The operator can
+    // hear it.  A timeout is the opposite case: nothing was hit, the axis is mid-rail,
+    // and slamming it to a halt for no reason would be worse than the ramp.
+    if (stalled) _stepper[idx]->emergencyStop();
+    else         _stepper[idx]->stopAsync();
+    const int32_t stands = _stepper[idx]->getPosition();
+
+    if (!stalled) {
+        _reportRun(timed_out ? LIMIT_LEG_TIMEOUT : LIMIT_LEG_CAP, (LfRun)0, stands, stands, 0, false);
+        _abandonLimitFind(LIMIT_FIND_NO_STALL);
+        return;
+    }
+
+    LfRun        run;
+    int32_t      past;
+    _lf_plan.doubt = _lf_plan.doubt || over;
+    const LfNext next = lf_stalled(&_lf_plan, _place(noticed), _place(stands), &run, &past);
+    _reportRun(LIMIT_LEG_STALL, run, noticed, stands, past, over);
+    if (_lf_plan.n_passed + _lf_plan.n_short >= LIMIT_STRAYS_MOST && _startOver()) return;
+
+    switch (next) {
+        case LF_AGAIN: _backOffFrom(_lf_plan.stands, _lf_far);  break;
+        case LF_CROSS: _runAtStop();                            break;
+        case LF_DONE:  _measured();                             break;
+        case LF_LOST:  _abandonLimitFind(LIMIT_FIND_STRAYS);    break;
+    }
+}
+
+// The whole find once more, going by nothing but a stall pin that is still high when
+// the loop looks, as every find did before 2026-12-23.  For what has been measured so
+// far does not hold together, and some of it went by pulses that were over by then:
+// they may have been no stalls.  False if there were none of those, since it would
+// come out the same again.
+//
+// The axis's next ones begin like that, until its threshold or its speed is changed.
+bool MountMotion::_startOver() {
+    if (_lf_level_only || !_lf_plan.doubt) return false;
+    const int idx = (int)_lf_axis;
+    Serial.printf("[LimitFind] axis %d: once more from the start, without the pulses\n", idx);
+    _lf_level_only = _pulses_doubted[idx] = true;
+    _lf_runs   += _lf_plan.runs;
+    _lf_strays += _lf_plan.n_passed + _lf_plan.n_short;
+    lf_begin(&_lf_plan, _homing_only, LIMIT_CROSSINGS[idx], LIMIT_LATE_MAX[idx]);
+    if (_lf_far) _runAtStop();
+    else         _backOffFrom(_place(_stepper[idx]->getPosition()), false);
+    return true;
+}
+
+// It stands at the home stop, after the last touch: the count is 0 here, whatever it
+// lost on the way.
+void MountMotion::_measured() {
+    const Axis ax  = _lf_axis;
+    const int  idx = (int)ax;
+    _stepper[idx]->setPosition(0);
+    int32_t rest;
+    if (_homing_only) {
+        rest = _homeRest(ax);
+    } else {
+        int32_t travel, off;
+        const bool sure = lf_travel(&_lf_plan, &travel, &off);
+        _lf_report.taken_off = (uint16_t)min(off, (int32_t)0xFFFF);
+        if (!sure) {
+            if (!_startOver()) _abandonLimitFind(LIMIT_FIND_UNSURE);
+            return;
+        }
+
+        // BOTH ends take the inset.  The near one used to be left at 0, the stop
+        // itself, on the reasoning that home is the datum: a look-at run to that end
+        // parked hard against the stop, the other 31.9 mm short of its own.
+        const int32_t inset = _endInset(ax);
+        // Two ends with nothing left between their margins: a stall was called before
+        // the axis had got anywhere.  That is no travel found, and limits the wrong
+        // way round sent every move to one of them.  Nor is one run-up: either that was
+        // a stall as soon as it was looked for, or the axis had no room for it.
+        if (travel <= 2 * inset || !lf_had_room(travel, _lf_run_up)) {
+            if (!_startOver()) _abandonLimitFind(LIMIT_FIND_NO_ROOM);
+            return;
+        }
+        // Normally the usable range goes up from the home stop; an inverted zoom's
+        // goes down, stored so that min < max and the soft limits work the same.
+        const bool up = _outward(ax) > 0;
+        _lf_min = up ? inset          : inset - travel;
+        _lf_max = up ? travel - inset : -inset;
+        rest = _restInside(ax, _lf_min, _lf_max);
+    }
+    // Back inside, and only then is it done.
+    _restoreDriverAfterFind(ax);
+    _stepper[idx]->setTargetAbs(rest);
+    _stepper[idx]->moveAsync();
+    _lf_state = LimitFindState::COMING_TO_REST;
+}
+
+// At rest: normal running again, the result to whoever asked, and on to the other
+// axis if that one waits.
+void MountMotion::_endFind(int32_t lo, int32_t hi) {
+    const Axis          ax  = _lf_axis;
+    const int           idx = (int)ax;
+    const LimitsFoundCb cb  = _lf_cb;
+    // Homing leaves the limits as they are: it made 0 the end stop they were measured
+    // from.  See _homeRest() for the two that do not hold.  And a find that was stopped
+    // has none of its own.
+    if (!_homing_only && _lf_report.result == LIMIT_FIND_OK) {
+        setLimits(ax, lo, hi);
+        _found_inset[idx] = _outward(ax) > 0 ? lo : -hi;
+    }
+    uint8_t crossed = _lf_plan.crossing;
+    if (crossed && !_lf_plan.travel[crossed - 1]) crossed--;    // under way when it broke off
+    _lf_report.crossings = crossed;
+    _lf_report.runs      = _lf_runs + _lf_plan.runs;
+    _lf_report.late      = _lf_plan.n_late;
+    _lf_report.strays    = _lf_strays + _lf_plan.n_passed + _lf_plan.n_short;
+    _lf_report.latest    = (uint16_t)min(_lf_plan.latest, (int32_t)0xFFFF);
+    _lf_report.spread    = (uint16_t)min(lf_spread(_lf_plan.travel, crossed), (int32_t)0xFFFF);
+    _lf_state    = LimitFindState::IDLE;
+    _homing_only = false;
+    _state       = STATE_IDLE;
+    if (cb) cb(ax, _min_limit[idx], _max_limit[idx]);
+    for (int i : { AXIS_SLIDER, AXIS_ZOOM }) {
+        const LimitJob w = _lf_waiting[i];
+        if (!w.cb || _state == STATE_FINDING_LIMITS) continue;
+        _lf_waiting[i].cb = nullptr;
+        _beginLimitSeek((Axis)i, w.cb, w.homing);
     }
 }
 
@@ -1622,77 +1547,145 @@ int32_t MountMotion::_limitSeekTarget(Axis axis, bool phys_positive) const {
     return phys_positive ? from + reach : from - reach;
 }
 
-void MountMotion::_startLegReadout(Axis axis) {
-    _lf_leg_start = _stepper[(int)axis]->getPosition();
-    sg_readout_reset(&_lf_sg);
+// When a run ends: its part of the report the PC is sent, one line on USB serial, and
+// everything about it to whoever listens.
+void MountMotion::_reportRun(uint8_t outcome, LfRun kind, int32_t noticed, int32_t stands,
+                             int32_t past, bool over) {
+    const bool     far  = _lf_far;
+    const uint16_t trip = (uint16_t)_lf_sgthrs * 2;
+    const uint32_t went = (uint32_t)abs(stands - _lf_from);
+    uint16_t lowest, mean;
+    sg_readout_free(&_lf_sg, outcome == LIMIT_LEG_STALL, &lowest, &mean);    // SG_READOUT_NONE and LIMIT_SG_NONE are one value
+
+    LimitLegReport &leg = _lf_report.leg[far ? 1 : 0];
+    leg.outcome   = outcome;
+    leg.travelled = max(leg.travelled, went);
+    leg.sg_lowest = min(leg.sg_lowest, lowest);
+    leg.sg_last   = _lf_sg.last;
+    leg.trip      = trip;
+
+    static LimitRunReport r;                         // 240 bytes, off the stack
+    r = LimitRunReport{};
+    r.axis     = (uint8_t)_lf_axis;
+    r.run      = _lf_runs + _lf_plan.runs + (outcome == LIMIT_LEG_STALL ? 0 : 1);
+    r.flags    = (far ? LIMIT_RUN_FAR : 0) | (_homing_only ? LIMIT_RUN_HOMING : 0) |
+                 (over ? LIMIT_RUN_PULSE : 0) | (_lf_level_only ? LIMIT_RUN_LEVEL_ONLY : 0) |
+                 (_slowReads() ? LIMIT_RUN_SLOW_READS : 0);
+    r.kind     = (uint8_t)kind;
+    r.outcome  = outcome;
+    r.crossing = _lf_plan.crossing;
+    r.speed    = (uint16_t)_lf_speed;
+    r.trip     = trip;
+    r.from     = _place(_lf_from);
+    r.armed    = _place(_lf_armed_at);
+    r.noticed  = _place(noticed);
+    r.stands   = _place(stands);
+    r.past     = past;
+    noInterrupts();
+    const StallPin pin = _pin;
+    interrupts();
+    r.pulses     = pin.pulses;
+    r.longest_us = pin.longest_us;
+    r.last_us    = pin.last_us;
+    r.blips      = pin.blips;
+    r.sg_lowest  = lowest;
+    r.sg_mean    = mean;
+    r.sg_lost    = _lf_reader.lost;
+    r.n_trace    = sg_readout_tail(&_lf_sg, r.trace, LIMIT_RUN_TRACE_MAX);
+    const int32_t first = (int32_t)(_lf_sg.n - r.n_trace) * SG_READOUT_STEP;
+    r.trace_from = r.from + (far ? first : -first);
+
+    Serial.printf("[LimitFind] run %u at the %s stop: %s after %.2f motor turns, noticed %ld steps "
+                  "past the last touch; SG while it moved: lowest %u, mean %u, last %u; it trips at %u\n",
+                  (unsigned)r.run, far ? "far" : "home",
+                  outcome == LIMIT_LEG_STALL ? "stall" : outcome == LIMIT_LEG_CAP ? "NO stall" : "timed out",
+                  (float)went / lfUStepsPerTurn(_lf_axis), (long)past,
+                  (unsigned)lowest, (unsigned)mean, (unsigned)_lf_sg.last, (unsigned)trip);
+    if (_lf_run_cb) _lf_run_cb(r);
 }
 
-// When a leg ends: its entry in the report the PC is sent, and one line on USB
-// serial.  The 250 ms lines are the detail; this is the verdict.  The distance
-// tells "stopped too soon" from a real end (a stall half-way along the ring's
-// throw is a stiff spot, not the stop); the SG figures say which way to move
-// the threshold and roughly how far.
-void MountMotion::_reportLeg(int leg, bool stalled, bool timed_out) {
-    int      idx       = (int)_lf_axis;
-    uint16_t trip      = (uint16_t)_lf_sgthrs * 2;
-    uint32_t travelled = (uint32_t)abs(_stepper[idx]->getPosition() - _lf_leg_start);
-    float    turns     = (float)travelled / lfUStepsPerTurn(_lf_axis);
-
-    LimitLegReport &r = _lf_report.leg[leg];
-    r.outcome   = stalled ? LIMIT_LEG_STALL : timed_out ? LIMIT_LEG_TIMEOUT : LIMIT_LEG_CAP;
-    r.travelled = travelled;
-    r.sg_lowest = _lf_sg.lowest;    // SG_READOUT_NONE and LIMIT_SG_NONE are one value
-    r.sg_last   = _lf_sg.last;
-    r.trip      = trip;
-
-    const char *end = leg == 0 ? "min" : "max";
-    char lo[8], last[8];
-    if (_lf_sg.lowest == SG_READOUT_NONE) strcpy(lo, "-");
-    else snprintf(lo, sizeof lo, "%u", (unsigned)_lf_sg.lowest);
-    if (_lf_sg.last == SG_READOUT_NONE)   strcpy(last, "-");
-    else snprintf(last, sizeof last, "%u", (unsigned)_lf_sg.last);
-
-    if (stalled) {
-        Serial.printf("[LimitFind] %s end: STALL after %.2f motor turns. Lowest SG while "
-                      "moving (leaving out the last %u ms): %s; it trips at SG<=%u. "
-                      "Stopping short of the end? Lower the threshold.\n",
-                      end, turns, (unsigned)(SG_READOUT_TAIL * SG_READOUT_SAMPLE_MS),
-                      lo, (unsigned)trip);
-        return;
-    }
-    Serial.printf("[LimitFind] %s end NOT FOUND: %s after %.2f motor turns with no stall. "
-                  "Stopped, and this axis's limits are cleared. SG lowest %s, last %s; it "
-                  "trips at SG<=%u. If it was pushing against its end, raise the threshold "
-                  "until the trip point is above what SG read there.\n",
-                  end, timed_out ? "timed out" : "travel cap reached", turns,
-                  lo, last, (unsigned)trip);
-}
-
-// A find that ended without a stall found no end, and now says so.
+// A find or a homing that ended without knowing where the ends are, and says so.
 //
-// It used to carry on as if it had: a timeout zeroed home wherever the axis
-// happened to be and recorded the far end the same way.  Harmless while the
-// only backstop was a 33-minute timeout nobody reached; wrong once a travel
-// cap makes "no stall" the ordinary way a too-insensitive threshold ends.
+// It used to carry on as if it did: a timeout zeroed home wherever the axis
+// happened to be and recorded the far end the same way.
 //
-// The axis's limits are CLEARED, not kept.  A leg that ran out of travel may
-// have spent it pushing against a stop it never noticed, and every step lost
+// The axis's limits are CLEARED, not kept.  A run that found no stall may have
+// spent its travel pushing against a stop it never noticed, and every step lost
 // there moved the step count away from the lens, so limits measured against
 // the old count are now out by an amount nobody knows.  No limits is honest;
 // wrong ones drive the axis into its stop.  The callback hears 0/0, which
 // every client already reads as "no limits".
-void MountMotion::_abandonLimitFind() {
-    Axis ax  = _lf_axis;
-    int  idx = (int)ax;
+void MountMotion::_abandonLimitFind(uint8_t why) {
+    const int idx = (int)_lf_axis;
+    Serial.printf("[LimitFind] axis %d: no limits (reason %u, see LIMIT_FIND_* in protocol.h)\n",
+                  idx, (unsigned)why);
+    _restoreDriverAfterFind(_lf_axis);
+    _limits_set[idx]  = false;
+    _min_limit[idx]   = 0;
+    _max_limit[idx]   = 0;
+    _lf_failed        = true;
+    _lf_report.result = why;
+    _endFind(0, 0);
+}
+
+// Stopped part-way (E-STOP, which has halted every motor).  This used to detach the
+// interrupt and nothing else, leaving the axis on its reduced find current until the
+// next find FINISHED — 75 % on the slider, whose tilted rail is why it was given its
+// full current in the first place.
+//
+// And the count: at every stop it has touched the motor lost steps, so the axis's
+// limits would now be out by them.  From the last touch it can be put right.  Where
+// that is not sure, because a stop was noticed late or the axis was pushing against
+// one when it was stopped, the limits go.  So they do when the far stop was not where
+// they have it, see lf_fits(), or what was touched may have been no stop at all, see
+// lf_confirmed().
+//
+// Either way whoever asked for a find hears that it is over.  For a homing the only
+// word there is means that it is homed, so it goes without one, unless the limits did.
+void MountMotion::_breakOffFind() {
+    const Axis ax  = _lf_axis;
+    const int  idx = (int)ax;
+    // Everything was measured, and the axis on its way back inside.
+    if (_lf_state == LimitFindState::COMING_TO_REST) { _endFind(_lf_min, _lf_max); return; }
+
+    // Where the limits have the far stop.  The margin may have been changed since they
+    // were found; if nobody knows what it was, then it was the least there is.
+    const bool    had   = _limits_set[idx];
+    const int32_t least = ax == AXIS_SLIDER
+        ? LIMIT_BACK_OFF[idx] + (int32_t)(SLIDER_END_MARGIN_MM_MIN / _slider_mm_per_step)
+        : _endInset(ax);
+    const int32_t far   = !had ? INT32_MAX
+                        : (_outward(ax) > 0 ? _max_limit[idx] : -_min_limit[idx]) +
+                          (_found_inset[idx] ? _found_inset[idx] : least);
+
+    int32_t place  = _place(_stepper[idx]->getPosition()), home;
+    bool    sure   = !_lf_runs;             // having started over, not before another touch
+    bool    linked = _countKnown(ax);
+    if (lf_home_at(&_lf_plan, far, &home)) {
+        // Until its first touch the count of an axis that had been homed was right, with
+        // the stop at 0.  Short of there it was a stall on the way, and it still is right.
+        const bool was_right = linked && sure;
+        const bool the_stop  = lf_confirmed(&_lf_plan) || (was_right && home <= LF_AGREE);
+        if (the_stop || !was_right) {
+            place -= home;
+            _stepper[idx]->setPosition(_place(place));
+        }
+        sure   = the_stop && lf_clean(&_lf_plan);
+        linked = true;
+    }
+    if (linked && had) {
+        // It is between the stops, so what the count is over went into pushing.  The limits
+        // still hold if that was only a little, if what was crossed agrees with them, and
+        // if there was room for the run-up (see lf_had_room()).
+        const int32_t inside = constrain(place, (int32_t)0, far);
+        _stepper[idx]->setPosition(_place(inside));
+        if (abs(place - inside) > LF_AGREE || !lf_fits(&_lf_plan, far) || _lf_run_up > far) sure = false;
+    }
+    if (_homing_only && (sure || !had)) _lf_cb = nullptr;
+    if (!sure || !had) { _abandonLimitFind(LIMIT_FIND_STOPPED); return; }
     _restoreDriverAfterFind(ax);
-    _limits_set[idx] = false;
-    _min_limit[idx]  = 0;
-    _max_limit[idx]  = 0;
-    _lf_failed   = true;
-    _lf_state    = LimitFindState::IDLE;
-    _homing_only = false;
-    _state       = STATE_IDLE;
-    if (_lf_cb) _lf_cb(ax, 0, 0);
+    _lf_report.result = LIMIT_FIND_STOPPED;
+    _endFind(_min_limit[idx], _max_limit[idx]);
 }
 
 // Normal running again after a find, however it ended: the DIAG interrupt
@@ -1700,37 +1693,95 @@ void MountMotion::_abandonLimitFind() {
 void MountMotion::_restoreDriverAfterFind(Axis axis) {
     int idx = (int)axis;
     detachInterrupt(digitalPinToInterrupt(PIN_DIAG[idx]));
+    _lf_reader.done(micros);
     _tmc[idx]->TCOOLTHRS(0);
     _tmc[idx]->rms_current(DEFAULT_CURRENT_MA[idx]);
 }
 
 // ---------------------------------------------------------------------------
-// _checkStall() — read DIAG1 pin (HIGH = stall detected by TMC2209)
+// The stall pin (DIAG, high on a stall) and the driver's readings
 // ---------------------------------------------------------------------------
 
-bool MountMotion::_checkStall(Axis axis) {
-    bool pin_high = (digitalRead(PIN_DIAG[(int)axis]) == HIGH);
+// On every edge.  The count is taken here, so it does not matter to it how long the
+// loop takes to look.
+void MountMotion::_pinIsr() {
+    StallPin &p = _pin;
+    if (digitalRead(p.pin) == HIGH) {
+        if (p.high) return;
+        p.high  = true;
+        p.up_us = micros();
+        p.up_at = p.stepper->getPosition();
+        return;
+    }
+    const uint32_t us = p.high ? micros() - p.up_us : 0;
+    p.high = false;
+    // Next to the step pulses' wires a spike can look like an edge.  It is gone in
+    // well under a microsecond; a stall lasts until the next full step at least.
+    if (us < LIMIT_PULSE_MIN_US) {
+        if (p.blips < 0xFFFF) p.blips++;
+        return;
+    }
+    if (p.pulses < 0xFFFF) p.pulses++;
+    p.last_us    = us;
+    p.longest_us = max(p.longest_us, us);
+    if (!p.seen) { p.seen = true; p.seen_at = p.up_at; }
+}
 
-    // ISR set on RISING edge — but only treat it as a real stall if the pin is
-    // still HIGH right now.  Step-pulse EMI can fire a brief noise spike that
-    // sets the flag even though the driver never actually stalled; requiring the
-    // pin to still be HIGH filters those transient false positives.
-    if (_stall_isr_fired) {
-        _stall_isr_fired = false;
-        if (pin_high) {
-            Serial.printf("[_checkStall] ISR + pin HIGH → stall  axis=%d\n", (int)axis);
-            return true;
+// From now on a stall counts.
+void MountMotion::_armStallPin() {
+    const int32_t at = _stepper[(int)_lf_axis]->getPosition();
+    noInterrupts();
+    _pin.high   = false;
+    _pin.seen   = false;
+    _pin.pulses = _pin.blips = 0;
+    _pin.longest_us = _pin.last_us = 0;
+    interrupts();
+    _lf_armed    = true;
+    _lf_armed_at = at;
+}
+
+// A stall since then: the count at which it was called, and whether the pin has gone
+// low again.
+bool MountMotion::_stallNoticed(int32_t *at, bool *over) {
+    noInterrupts();
+    const StallPin p = _pin;
+    interrupts();
+    const bool high = digitalRead(PIN_DIAG[(int)_lf_axis]) == HIGH;
+    *over = !high;
+    if (p.seen && !_lf_level_only) { *at = p.seen_at; return true; }
+    if (!high) return false;
+    // Still high, or high since before it was looked for.
+    *at = p.high ? p.up_at : _stepper[(int)_lf_axis]->getPosition();
+    return true;
+}
+
+// The driver does not answer the quick question (sg_reader.h): the library asks.
+bool MountMotion::_slowReads() const {
+    return _lf_reader.answers == 0 && _lf_reader.lost >= LIMIT_READS_LOST;
+}
+
+// One SG_RESULT for each full step of the run, as far as the loop keeps up.
+void MountMotion::_readSg() {
+    const int      idx = (int)_lf_axis;
+    const int32_t  at  = _stepper[idx]->getPosition();
+    uint16_t sg;
+    if (_slowReads()) {
+        if (millis() - _lf_read_ms < LIMIT_SLOW_READ_MS) return;
+        _lf_read_ms  = millis();
+        _lf_asked_at = at;
+        sg = _tmc[idx]->SG_RESULT();
+    } else {
+        const bool answer = _lf_reader.got(micros(), &sg);
+        const int32_t asked_at = _lf_asked_at;
+        if (!_lf_reader.waiting && abs(at - _lf_asked_at) >= SG_READOUT_STEP) {
+            _lf_asked_at = at;
+            _lf_reader.ask(micros());
         }
-        Serial.printf("[_checkStall] ISR fired but pin LOW — noise, ignoring  axis=%d\n", (int)axis);
+        if (!answer) return;
+        sg_readout_add(&_lf_sg, (uint32_t)abs(asked_at - _lf_from) / SG_READOUT_STEP, sg, _lf_armed);
+        return;
     }
-
-    // Fallback: pin held HIGH without an ISR (e.g. edge was missed during a
-    // critical section).
-    if (pin_high) {
-        Serial.printf("[_checkStall] pin poll HIGH → stall  axis=%d\n", (int)axis);
-        return true;
-    }
-    return false;
+    sg_readout_add(&_lf_sg, (uint32_t)abs(at - _lf_from) / SG_READOUT_STEP, sg, _lf_armed);
 }
 
 // ---------------------------------------------------------------------------
@@ -1760,6 +1811,12 @@ SpeedPreset MountMotion::getZoomPreset() const {
 }
 
 void MountMotion::setOrientation(bool pan_invert, bool tilt_invert, bool slider_invert, bool zoom_invert) {
+    // The zoom's home stop is now its other one, and what a find of it has measured so
+    // far is the wrong way round.
+    if (zoom_invert != _zoom_invert && _state == STATE_FINDING_LIMITS && _lf_axis == AXIS_ZOOM) {
+        _stepper[AXIS_ZOOM]->emergencyStop();
+        _abandonLimitFind(LIMIT_FIND_STOPPED);
+    }
     _pan_invert    = pan_invert;
     _tilt_invert   = tilt_invert;
     _slider_invert = slider_invert;
@@ -1778,16 +1835,26 @@ void MountMotion::setRunCurrent(Axis axis, uint16_t current_ma) {
     _tmc[(int)axis]->rms_current(current_ma);
 }
 
+// The next find takes it to the driver, for each run anew (_applyStallThreshold).  It
+// used to be written there at once as well, without the rail's slope, also in the
+// middle of a find.
 void MountMotion::setStallThreshold(Axis axis, uint8_t threshold) {
+    if (threshold != _stall_threshold[(int)axis]) _pulses_doubted[(int)axis] = false;
     _stall_threshold[(int)axis] = threshold;
-    // Also write to the TMC chip's SGTHRS register immediately so the next
-    // findLimits() (and eeprom_load restoration) uses the correct value.
-    // Apply the same per-axis divisor that findLimits() uses.
-    if (_tmc[(int)axis]) {
-        uint8_t sgthrs = max((uint8_t)1,
-                             (uint8_t)(threshold / SGTHRS_DIVISOR[(int)axis]));
-        _tmc[(int)axis]->SGTHRS(sgthrs);
-    }
+}
+
+void MountMotion::setFindSpeed(Axis axis, uint16_t speed) {
+    if (axis != AXIS_SLIDER && axis != AXIS_ZOOM) return;
+    if (speed) speed = (axis == AXIS_SLIDER)
+        ? constrain(speed, FIND_SPEED_SLIDER_MIN, FIND_SPEED_SLIDER_MAX)
+        : constrain(speed, FIND_SPEED_ZOOM_MIN, FIND_SPEED_ZOOM_MAX);
+    if (speed != _find_speed[(int)axis]) _pulses_doubted[(int)axis] = false;
+    _find_speed[(int)axis] = speed;
+}
+
+uint16_t MountMotion::getFindSpeed(Axis axis) const {
+    if (_find_speed[(int)axis]) return _find_speed[(int)axis];
+    return axis == AXIS_SLIDER ? FIND_SPEED_SLIDER_DEFAULT : FIND_SPEED_ZOOM_DEFAULT;
 }
 
 // ---------------------------------------------------------------------------

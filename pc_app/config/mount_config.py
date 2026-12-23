@@ -79,6 +79,10 @@ class MountConfig:
     zoom_preset:      SpeedPreset      = field(default_factory=_DEFAULT_ZM_PRESET)
     stall_threshold_slider: int = 80
     stall_threshold_zoom:   int = 80
+    # How fast a find and a homing run at the end stops: slider mm/s, zoom motor
+    # degrees/s.  0 = the mount has not said, or its firmware has no such setting.
+    find_speed_slider: int = 0
+    find_speed_zoom:   int = 0
     slider_min: Optional[int] = None
     slider_max: Optional[int] = None
     zoom_min:   Optional[int] = None

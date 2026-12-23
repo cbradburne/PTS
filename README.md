@@ -78,7 +78,7 @@ flowchart TB
 | Web app | Served by the hub itself — join its `PTS-<name>` WiFi | embedded in [`web_app.h`](firmware/shared/web_app.h) |
 
 One binary per board type — **no per-unit configuration anywhere in source**.
-Identity, pairing and calibration live in NVS/EEPROM, set from touchscreens.
+Identity, pairing and settings live in NVS/EEPROM, set from touchscreens.
 
 ## Hardware
 

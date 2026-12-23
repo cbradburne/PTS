@@ -1,32 +1,29 @@
-"""The slider's limits are held back from each stall by a per-mount setting.
+"""The slider's limits are held back from each end stop by a per-mount setting.
 
-The rail is tilted. That needed more motor current and a less twitchy
-StallGuard threshold to stop the carriage stalling part-way along a move — and
-a less sensitive stall detector notices the end stop LATER. By the time
-limit-find records the far end, the carriage is already into the stop, so the
-recorded position is not where travel safely ends. Every later goto to that
-limit drives back to the same place and grinds.
-
-Holding the usable end back by 30 mm costs 30 mm of travel and means a move to
-the limit stops short of the stop rather than against it.
+The margin is how near its end stops a move may take the carriage: at 30 mm it
+costs 30 mm of travel at each end, and a move to the limit stops short of the
+stop rather than against it.
 
 It applied to the FAR end only, on the reasoning that the near end is position
 0 — the home stall itself — so there was nothing to hold back from. That was
 wrong, and it showed: a look-at run parked hard against the stop at one end and
-stopped about 32 mm short at the other. Late detection is late at both ends, so
-the position recorded at each is already inside its stop, and home is no more a
-safe place to drive to than the far limit is. Both ends take the inset now.
+stopped about 32 mm short at the other. Both ends take the inset now.
 
-This is a workaround for late detection, not a fix for it. The honest fix is a
-stall threshold that trips at the stop with the current the tilt demands, or a
-physical switch — either would let the margin go back to a millimetre or two.
-Recorded here so that whoever gets to that knows this number is a symptom.
+It began as a workaround for a stop that is noticed late: the tilted rail needed
+more motor current and a less twitchy StallGuard threshold, and by the time that
+called the far end the recorded place was already inside the stop. No margin is
+sure to cover that. On 2026-12-22 the bench slider's far stop was called 12.9 mm
+late, past its whole inset of 11.9 mm, and every run to that limit hit the stop.
+Since 2026-12-23 the find measures the travel so that lateness does not make it
+longer (test_limit_find_late.py), and the margin is only what it says it is.
 
 Run directly, or via tools/run_tests.sh with the rest.
 """
-import os, sys, pathlib, re
+import os, sys, pathlib, re, shutil, tempfile
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 REPO = pathlib.Path(__file__).resolve().parent.parent
+
+from mount_motion_rig import CXX, LIB_NAME, LIBS, build_both, run_all
 
 CPP = (REPO / "firmware/teensy41_mount/MountMotion.cpp").read_text()
 HDR = (REPO / "firmware/teensy41_mount/MountMotion.h").read_text()
@@ -66,29 +63,38 @@ steps = int(mm / step_mm)
 print(f"   = {steps} steps at {step_mm*1000:.2f} µm/step")
 
 # ---- 2. it applies to BOTH ends --------------------------------------------
-# Asserted as a property rather than as source text: this section used to match
-# the exact setLimits() line, which made a deliberate behaviour change look like
-# a broken test and said nothing about what the limits actually became.
-# (test_limit_find_run.py runs a find and measures both.)
+# Measured: the mount's own find (mount_motion_rig.py) on a rail of 1 m, then how far
+# the limits it stored are from the end stops.  In motor steps, so an inverted rail
+# too, whose app counts the other way.
 print("\n2. which end it applies to:")
-seg = CPP[CPP.index("// Position was zeroed at the min/home stall"):]
-seg = seg[:seg.index("_lf_state = LimitFindState::BACKING_OFF_MAX;")]
-assert "const int32_t inset = _endInset(ax);" in seg, \
-    "the inset is not the one with the margin in it"
-found = re.findall(r"_lf_min\s*=\s*([^;]+);[^\n]*\n\s*_lf_max\s*=\s*([^;]+);", seg)
-assert len(found) == 2, f"the far stall gives limits in {len(found)} orientation(s), not 2"
-for lo, hi in found:
-    lo, hi = re.sub(r"\s+", " ", lo).strip(), re.sub(r"\s+", " ", hi).strip()
-    for end, expr in (("near", lo), ("far", hi)):
-        assert "inset" in expr, \
-            f"the {end} limit takes no margin: {lo} .. {hi}.\n" \
-            "    An end left at the raw stall is an end a recall drives into."
-    assert "max_found" in lo or "max_found" in hi, \
-        f"neither limit comes from the stall that was found: ({lo}, {hi})"
-seg = CPP[CPP.index("case LimitFindState::BACKING_OFF_MAX:"):]
-assert "setLimits(ax, _lf_min, _lf_max);" in seg[:seg.index("break;")], \
-    "what was found is not what becomes the axis's limits"
-print(f"   both ends, in {len(found)} orientation(s)                       OK")
+MAIN = r'''
+#include "stops.h"
+int main() {
+    for (int mm : {3, 10, 30, 200}) for (int invert = 0; invert < 2; invert++) {
+        Stops r(AXIS_SLIDER, 160000, 20000);
+        r.m->setOrientation(false, false, invert, false); r.m->setSliderEndMarginMm((uint16_t)mm); r.m->setFindSpeed(AXIS_SLIDER, 50);
+        r.m->findLimits(AXIS_SLIDER, [](Axis, int32_t, int32_t) {}); const double t = r.finish(300);
+        printf("{\"name\":\"%d mm%s\",\"mm\":%d,\"took\":%.0f,\"near\":%.1f,\"far\":%.1f}\n", mm, invert ? ", inverted" : "", mm, t, r.nearRoom(), r.farRoom());
+    }
+}
+'''
+if CXX:
+    TMP = pathlib.Path(tempfile.mkdtemp(prefix="endmargin-"))
+    try:
+        exe = build_both(TMP, "margin", MAIN)
+        for lib, got in zip(LIBS, run_all([(exe[lib],) for lib in LIBS])):
+            assert len(got) == 8, sorted(got)
+            for name, d in got.items():
+                want = 300 + d["mm"] / step_mm                      # LIMIT_BACK_OFF and the margin
+                for end in ("near", "far"):
+                    assert d["took"] > 0 and abs(d[end] - want) < 140, \
+                        f"a margin of {name}: the {end} limit is {d[end] * step_mm:.1f} mm from its end stop, not " \
+                        f"{want * step_mm:.1f}.\n    An end left at the raw stall is an end a recall drives into."
+            print(f"   {LIB_NAME[lib]}: both ends, at 3 to 200 mm           OK")
+    finally:
+        shutil.rmtree(TMP, ignore_errors=True)
+else:
+    print("   no C++ compiler: not measured here")
 
 # ---- 3. the margin must exceed the jog back-off ----------------------------
 # Otherwise the soft limit a JOG respects would sit further out than the limit

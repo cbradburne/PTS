@@ -92,8 +92,22 @@
     <h3>Homing stops early or pushes into the stop</h3>
     <ul>
       <li>Tune the <strong>StallGuard threshold</strong> for that axis (higher =
-      more sensitive) in <a href="config.html">Config</a>. Stops too early
+      more sensitive) in <a href="config.html#stallguard">Config</a>. Stops too early
       → lower it; pushes into the end → raise it.</li>
+      <li>No threshold does both? Raise the <strong>find speed</strong> beside it, and
+      try the threshold again.</li>
+      <li><strong>Find Limits</strong> says which of the two to change, and which way,
+      <a href="config.html#find-limits">when it finishes</a>.</li>
+    </ul>
+
+    <h3>A move to the end of the travel runs into the end stop</h3>
+    <ul>
+      <li>The limits are longer than the rail or the lens. Run <strong>Find
+      Limits</strong> again for that axis: once after every change to the rail, the
+      belt or the lens, and once after updating a mount from Teensy firmware older
+      than 23 December 2026, which could measure the travel too long.</li>
+      <li>On the slider, check the <strong>End margin</strong> as well: it is how far
+      short of each end stop a move ends.</li>
     </ul>
 
     <h3>Look-at is rejected or drifts</h3>
@@ -136,10 +150,14 @@
     </ul>
 
     <div class="tip"><b>When in doubt, the mounts remember</b> Closing and reopening
-    a controller, or power-cycling a mount, is safe — positions and calibration live
+    a controller, or restarting the hub, is safe — positions and calibration live
     on the mounts, so you won't lose your setup (<a href="concepts.html">How it fits
-    together</a>). The one session-only thing is the look-at <strong>Set Ref</strong>,
-    which you re-do after any power cycle.</div>
+    together</a>).</div>
+
+    <div class="warn"><b>Restarting a mount is not</b> A mount that loses power keeps
+    its settings and forgets its stored positions, its look-at subjects and the
+    look-at reference, <a href="concepts.html#session">on purpose</a>. Home it, set the
+    reference if you use look-at, and store the shots again.</div>
 
     <p>That's the manual. Back to the <a href="index.html">contents</a>, or the
     <a href="../index.html">project home</a>.</p>

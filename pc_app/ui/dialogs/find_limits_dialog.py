@@ -16,6 +16,9 @@ the pointer does the sane thing:
 
 The measured travel stays on screen after a run — it is the useful output, and
 re-running replaces it rather than blanking it first.
+
+What the find came to, and what to change if it failed, is worded in
+comms/limit_find.py, which comms.log and the main window go by too.
 """
 from __future__ import annotations
 
@@ -25,15 +28,20 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import QTimer, pyqtSlot
 from PyQt6.QtGui import QFont
 
+from comms import limit_find
 from comms.mount_manager import MountManager
-from comms.protocol import Axis, LIMIT_LEG_NOT_RUN, LIMIT_LEG_STALL, LIMIT_LEG_CAP
+from comms.protocol import (
+    Axis, LIMIT_LEG_NOT_RUN, LIMIT_LEG_STALL, LIMIT_LEG_CAP,
+    LIMIT_FIND_OK, LIMIT_FIND_STOPPED,
+)
 from ui.ui_scale import px, qss
 from ui.widgets.slider_travel_anim import SliderTravelAnim
 from ui.widgets.zoom_travel_anim import ZoomTravelAnim
 
 # The firmware has its own timeout; this only stops the UI sitting on
 # "searching" forever if nothing comes back.  10.5 min covers both ends of a
-# 3-metre slider at the slowest find speed.
+# 3-metre slider at the slowest find speed.  A mount that reports every run at an
+# end has that long for each.
 _TIMEOUT_MS = 630_000
 
 _AXIS_NAME = {Axis.SLIDER: "Slider", Axis.ZOOM: "Zoom"}
@@ -60,13 +68,18 @@ def _h_rule() -> QFrame:
 class FindLimitsDialog(QDialog):
 
     def __init__(self, mount_id: int, mount_manager: MountManager,
-                 axis: Axis, stall_threshold: int = 80, parent=None):
+                 axis: Axis, stall_threshold: int = 80, parent=None,
+                 find_speed: int | None = None):
+        """`find_speed` in the Config tab's unit; None leaves the mount its own."""
         super().__init__(parent)
-        self._mount_id  = mount_id
-        self._mm        = mount_manager
-        self._axis      = axis
-        self._threshold = max(1, stall_threshold)
-        self._running   = False
+        self._mount_id   = mount_id
+        self._mm         = mount_manager
+        self._axis       = axis
+        self._threshold  = max(1, stall_threshold)
+        self._find_speed = find_speed
+        self._running    = False
+        self._cancelled  = False      # stopped from here, and the mount has not answered yet
+        self._homing     = False      # the mount is at a homing of this axis, and the find waits
 
         name = _AXIS_NAME.get(axis, "Axis")
         self.setWindowTitle(f"Find {name} Limits — Camera {mount_id}")
@@ -74,6 +87,7 @@ class FindLimitsDialog(QDialog):
         self._build(name)
 
         self._mm.limits_found.connect(self._on_limits_found)
+        self._mm.find_run_received.connect(self._on_find_run)
         self._timeout = QTimer(self)
         self._timeout.setSingleShot(True)
         self._timeout.setInterval(_TIMEOUT_MS)
@@ -94,8 +108,8 @@ class FindLimitsDialog(QDialog):
         vl.addWidget(_h_rule())
 
         warn = QLabel(
-            f"The {name.lower()} will drive to each end stop until it stalls.  "
-            "Make sure it is clear to move along its whole travel before starting."
+            f"The {name.lower()} will drive to each end stop until it stalls, more than "
+            "once.  Make sure it is clear to move along its whole travel before starting."
         )
         warn.setWordWrap(True)
         warn.setStyleSheet(qss("color:#FFB74D; font-size:14px;"))
@@ -126,14 +140,14 @@ class FindLimitsDialog(QDialog):
         self._readings.setToolTip(
             "SG is the driver's load reading. It falls as the load rises, and\n"
             "the driver calls a stall when it drops to the trip point.\n\n"
-            "Lowest: the lowest reading while moving, leaving out the last\n"
-            "0.15 s (the approach to the end).\n"
+            "Lowest: the lowest reading while moving, leaving out the\n"
+            "approach to the end.\n"
             "Last: the final reading. On a run that pushed into its end\n"
             "without stopping, that is the reading at the end.")
-        # Room for the usual result from the outset, a line a leg and two of
+        # Room for the usual result from the outset, a line an end and three of
         # advice, so that nothing moves when it arrives.  _fit() sees to the rest.
         self._readings.ensurePolished()        # its stylesheet's font size
-        self._readings.setMinimumHeight(4 * self._readings.fontMetrics().lineSpacing())
+        self._readings.setMinimumHeight(5 * self._readings.fontMetrics().lineSpacing())
         vl.addWidget(self._readings)
 
         vl.addStretch(1)
@@ -217,7 +231,9 @@ class FindLimitsDialog(QDialog):
         self.accept()
 
     def _start(self) -> None:
-        self._running = True
+        self._running   = True
+        self._cancelled = False
+        self._homing    = False
         self._status.setText(
             f"Searching for {_AXIS_NAME.get(self._axis, 'axis').lower()} limits…")
         self._status.setStyleSheet(qss("font-size:14px; color:#B0BEC5;"))
@@ -225,13 +241,14 @@ class FindLimitsDialog(QDialog):
         self._readings.setText("")
         self._anim.start(forward=True)
         self._apply_state()
-        self._mm.send_find_limits(self._mount_id, self._axis, self._threshold)
+        self._mm.send_find_limits(self._mount_id, self._axis, self._threshold, self._find_speed)
         self._timeout.start()
 
     def _stop(self, message: str) -> None:
         self._timeout.stop()
         if self._running:
             self._mm.send_e_stop(self._mount_id)
+            self._cancelled = True
         self._running = False
         self._anim.park(at_far_end=False)
         self._status.setText(message)
@@ -242,55 +259,72 @@ class FindLimitsDialog(QDialog):
     # Mount responses
     # ------------------------------------------------------------------
 
+    @pyqtSlot(int, object)
+    def _on_find_run(self, mount_id: int, run) -> None:
+        """One run at an end is over: say what comes next.  A find takes minutes on
+        a long rail, touching each end more than once, and looks stuck otherwise."""
+        if mount_id != self._mount_id or run.axis != self._axis:
+            return
+        self._homing = run.homing
+        if not self._running or run.homing:
+            return
+        self._timeout.start()                  # it lives
+        self._status.setText(limit_find.progress(run))
+        # At that end now, and about to leave it, if only to touch it again.
+        self._anim.start(forward=not run.far)
+        self._apply_state()
+
     @pyqtSlot(int, int, int, int)
     def _on_limits_found(self, mount_id: int, axis: int,
                          min_steps: int, max_steps: int) -> None:
-        if mount_id != self._mount_id or not self._running:
+        if mount_id != self._mount_id or Axis(axis) != self._axis:
             return
-        if Axis(axis) != self._axis:
+        gone = min_steps == 0 and max_steps == 0
+        rep  = self._report()
+        why  = limit_find.result_of(rep, gone)
+        if self._homing and self._running and gone and why != LIMIT_FIND_STOPPED:
+            return                             # a homing's bad news: the find comes next
+        if not self._running and not self._cancelled:
             return
+        what = "Cancelled" if self._cancelled else "Stopped"     # or by somebody else's E-STOP
 
         self._timeout.stop()
-        self._running = False
-        if min_steps == 0 and max_steps == 0:
-            # No end found.  A leg ran out of travel (the zoom gives up after
-            # a fixed number of motor turns) or time without a stall, so the
-            # mount stopped and cleared this axis's limits.  0/0 is what every
-            # client already reads as "no limits"; a found range never has its
-            # home end at 0.  It used to read "Done. Travel: 0 steps".
-            #
-            # Or both ends were called, so close together that the end margins
-            # left no travel between them: the opposite fault, and the opposite
-            # advice.
-            axis = _AXIS_NAME.get(self._axis, "axis").lower()
-            rep  = self._report()
-            soon = rep is not None and rep.both_stalled
+        self._running = self._cancelled = False
+        if why == LIMIT_FIND_STOPPED:
+            self._anim.park()
+            self._say_stopped(what, gone)
+            return
+        if gone:
+            # No limits, and the mount has cleared the axis's: 0/0 is what every
+            # client already reads as that, and a found range never has its home
+            # end at 0.  It used to read "Done. Travel: 0 steps".
             self._anim.park(at_far_end=False)
-            self._status.setText("Stopped too soon — no limits." if soon
-                                 else "Stopped — no end stop found.")
+            status, result = limit_find.no_limits(self._axis, self._threshold, rep)
+            self._status.setText(status)
             self._status.setStyleSheet(qss("font-size:14px; color:#EF5350;"))
             self._result.setStyleSheet("color:#FFB74D;")
-            if soon:
-                also = (", or the end margin if it did reach both ends,"
-                        if self._axis == Axis.SLIDER else "")
-                self._result.setText(
-                    f"The threshold ({self._threshold}) tripped so early that no "
-                    f"travel is left between the two ends, and the mount cleared "
-                    f"the {axis} limits. Lower the threshold{also} and try again.")
-            else:
-                self._result.setText(
-                    f"The threshold ({self._threshold}) never tripped, so the mount "
-                    f"stopped and cleared the {axis} limits. If it ran into its end "
-                    "and kept going, raise the threshold and try again.")
+            self._result.setText(result)
             self._readings.setText(self._describe_readings())
             self._apply_state()
             return
-        self._anim.park(at_far_end=True)
+        # It ends at the home end, and used to end at the far one.
+        self._anim.park(at_far_end=rep is None or rep.result is None)
         self._status.setText("Done.")
         self._status.setStyleSheet(qss("font-size:14px; color:#B0BEC5;"))
         self._result.setStyleSheet("color:#4CAF50;")
         self._result.setText(self._describe(min_steps, max_steps))
         self._readings.setText(self._describe_readings())
+        self._apply_state()
+
+    def _say_stopped(self, what: str, gone: bool) -> None:
+        """Stopped part-way: are the limits from before still good?"""
+        self._status.setStyleSheet(qss("font-size:14px; color:#EF5350;"))
+        if gone:
+            self._status.setText(f"{what} — no limits.")
+            self._result.setStyleSheet("color:#FFB74D;")
+            self._result.setText(limit_find.no_limits(self._axis, self._threshold, self._report())[1])
+        else:
+            self._status.setText(f"{what}. The limits are as they were.")
         self._apply_state()
 
     def _report(self):
@@ -306,11 +340,13 @@ class FindLimitsDialog(QDialog):
             return None
 
     def _describe_readings(self) -> str:
-        """The StallGuard readings the mount sent with this result, one line a
-        leg and then what to do with them.  Empty when the firmware sends none."""
+        """The StallGuard readings the mount sent with this result, one line an
+        end and then what to do with them.  Empty when the firmware sends none."""
         rep = self._report()
         if rep is None:
             return ""
+        if rep.result is not None:
+            return self._describe_ends(rep)
         lines, hint = [], ""
         for name, leg in zip(("Home end", "Far end"), rep.legs):
             if leg.outcome == LIMIT_LEG_NOT_RUN:
@@ -337,12 +373,38 @@ class FindLimitsDialog(QDialog):
         lines.append(f"Threshold {rep.threshold}. {hint}")
         return "\n".join(lines)
 
-    def _distance(self, steps: int, per_turn: int) -> str:
+    def _describe_ends(self, rep) -> str:
+        """The same from firmware that touches every end more than once: what the
+        driver read, how late it was, and what that took off the travel."""
+        lines = []
+        for name, leg in zip(("Home end", "Far end"), rep.legs):
+            if leg.outcome == LIMIT_LEG_NOT_RUN:
+                continue
+            low  = "-" if leg.sg_lowest is None else leg.sg_lowest
+            last = "-" if leg.sg_last is None else leg.sg_last
+            lines.append(f"{name}: lowest SG while moving {low}, last {last}, trips at {leg.trip}.")
+        if rep.result != LIMIT_FIND_OK:
+            return "\n".join(lines)
+        dist = lambda steps: self._distance(steps, rep.usteps_per_turn, fine=True)
+        if rep.taken_off:
+            why = (f"an end was noticed up to {dist(rep.latest)} late" if rep.latest >= rep.taken_off
+                   else f"the travel came out up to {dist(rep.spread)} different")
+            lines.append(f"Threshold {rep.threshold}: {why}, so {dist(rep.taken_off)} was taken off "
+                         f"the far end to be safe. To get it back, "
+                         f"{limit_find.notice_sooner(self._axis, rep)}.")
+        elif rep.strays:
+            lines.append(f"Threshold {rep.threshold}: every end was noticed in time. It also stalled "
+                         "where there is no end: if that goes on, lower the threshold.")
+        else:
+            lines.append(f"Threshold {rep.threshold}: every end was noticed in time.")
+        return "\n".join(lines)
+
+    def _distance(self, steps: int, per_turn: int, fine: bool = False) -> str:
         """How far a leg went: millimetres on the rail, motor turns on the zoom
         — the unit someone watching the axis can check."""
         if self._axis == Axis.SLIDER:
             from ui.widgets.nudge_overlay import NudgeOverlay
-            return f"{steps / NudgeOverlay.SLIDER_STEPS_PER_MM:.0f} mm"
+            return f"{steps / NudgeOverlay.SLIDER_STEPS_PER_MM:.{1 if fine else 0}f} mm"
         return f"{steps / (per_turn or 1):.2f} turns"
 
     def _describe(self, min_steps: int, max_steps: int) -> str:

@@ -11,6 +11,9 @@ A test writes a main() against rig.h, whose Rig is one mount with Find Limits
 done, and builds it with build().  What the Rig measures comes out as a line of
 JSON for each show(); run() reads them.
 
+program.h is the mount's whole main program, its setup() and loop(), over the same
+motors, with an EEPROM and the serial port to the ESP32: see test_mount_program.py.
+
 old_motion() is the motion code before 2026-12-21, from the git history: what a
 mount runs that has not been flashed since.  With it a test shows that the fault
 it guards against is one it would see.
@@ -20,6 +23,7 @@ Used by the tests that import it: grep mount_motion_rig tools/*.py.
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
@@ -60,17 +64,30 @@ inline void delay(uint32_t) {}
 inline void delayMicroseconds(uint32_t) {}
 inline void pinMode(int, int) {}
 extern bool g_diag[64];
+extern void (*g_pinIsr[64])();
 inline int  digitalRead(int p) { return g_diag[p & 63]; }
 inline void digitalWrite(int, int) {}
-inline void digitalWriteFast(int p, int l) { if (g_pinHook) g_pinHook(p, l); }
+inline void digitalWriteFast(int p, int l) { sim_pin(p, l); }
 inline int  digitalPinToInterrupt(int p) { return p; }
-inline void attachInterrupt(int, void (*)(), int) {}
-inline void detachInterrupt(int) {}
+inline void attachInterrupt(int p, void (*f)(), int) { g_pinIsr[p & 63] = f; }
+inline void detachInterrupt(int p) { g_pinIsr[p & 63] = nullptr; }
+// A pin changes: its interrupt runs, if it has one.
+inline void setPin(int p, bool level) {
+    if (g_diag[p & 63] == level) return;
+    g_diag[p & 63] = level;
+    const bool was = g_inIrq;
+    g_inIrq = true;
+    if (g_pinIsr[p & 63]) g_pinIsr[p & 63]();
+    g_inIrq = was;
+}
+#define SERIAL_8E1 0
+#define SRC_SRSR 1u                 // why it started: power-on
 #define INPUT 0
 #define OUTPUT 1
 #define HIGH 1
 #define LOW 0
 #define RISING 3
+#define CHANGE 4
 #define FASTRUN
 #define F(x) x
 #define PI 3.1415926535897932384626433832795
@@ -85,19 +102,49 @@ struct Print {
     void println() {}
     template <class T> void print(T) {}
 };
-struct HardwareSerial : Print { void begin(uint32_t) {} };
-extern HardwareSerial Serial, Serial3, Serial4, Serial5, Serial8;
+// A serial port.  What is written goes to `sent`, if a test gives one, and that can
+// put an answer in `rx`, now or when it is due.
+struct HardwareSerial : Print {
+    std::string rx;
+    std::function<void(HardwareSerial &, const uint8_t *, size_t)> sent;
+    std::function<void(HardwareSerial &)> due;                 // asked before every look at rx
+    std::function<void()> library;                             // the driver library is about to use it
+    void begin(uint32_t, int = 0) {}
+    explicit operator bool() const { return true; }
+    int  available() { if (due) due(*this); return (int)rx.size(); }
+    int  read() { if (rx.empty()) return -1; const int c = (uint8_t)rx[0]; rx.erase(0, 1); return c; }
+    size_t write(const uint8_t *d, size_t n) { if (sent) sent(*this, d, n); return n; }
+};
+extern HardwareSerial Serial, Serial3, Serial4, Serial5, Serial6, Serial7, Serial8;
+'''
+EEPROM_H = r'''
+#pragma once
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+struct EEPROMClass {                 // a Teensy 4.1's, as it leaves the factory
+    uint8_t bytes[4284];
+    EEPROMClass() { memset(bytes, 0xFF, sizeof bytes); }
+    template <class T> T &get(int at, T &v) { in(at, sizeof v); memcpy((void *)&v, bytes + at, sizeof v); return v; }
+    template <class T> const T &put(int at, const T &v) { in(at, sizeof v); memcpy(bytes + at, (const void *)&v, sizeof v); return v; }
+    void in(int at, size_t n) const { if (at < 0 || at + n > sizeof bytes) abort(); }
+};
+extern EEPROMClass EEPROM;
 '''
 TMCSTEPPER_H = r'''
 #pragma once
 #include <Arduino.h>
 struct TMC2209Stepper {
-    TMC2209Stepper(HardwareSerial *, float, uint8_t) {}
-    void begin() {} void toff(int) {} void en_spreadCycle(bool) {} void rms_current(uint16_t) {}
-    void pwm_autoscale(bool) {} void pdn_disable(bool) {} void mstep_reg_select(bool) {} void microsteps(uint16_t) {}
-    void SGTHRS(uint8_t) {} uint8_t SGTHRS() { return 0; }
-    void TCOOLTHRS(uint32_t) {} uint32_t TCOOLTHRS() { return 0; }
-    uint16_t SG_RESULT() { return 500; } uint32_t DRV_STATUS() { return 0; } uint32_t GCONF() { return 0; }
+    HardwareSerial *port;
+    TMC2209Stepper(HardwareSerial *p, float, uint8_t) : port(p) {}
+    int milliamps = 0, trip = 0; uint32_t coolthrs = 0;       // as last written
+    int refreshed = 0, asked = 0;                             // how often its microsteps were, and its load was
+    void bus() { if (port->library) port->library(); }
+    void begin() {} void toff(int) {} void en_spreadCycle(bool) {} void rms_current(uint16_t mA) { bus(); milliamps = mA; }
+    void pwm_autoscale(bool) {} void pdn_disable(bool) { bus(); } void mstep_reg_select(bool) { bus(); } void microsteps(uint16_t) { bus(); refreshed++; }
+    void SGTHRS(uint8_t v) { bus(); trip = 2 * v; } uint8_t SGTHRS() { return trip / 2; }
+    void TCOOLTHRS(uint32_t v) { bus(); coolthrs = v; } uint32_t TCOOLTHRS() { return coolthrs; }
+    uint16_t SG_RESULT() { bus(); asked++; return 500; } uint32_t DRV_STATUS() { return 0; } uint32_t GCONF() { return 0; }
     uint32_t GSTAT() { return 0; } uint32_t IHOLD_IRUN() { return 0; } uint32_t IOIN() { return 0; } uint32_t CHOPCONF() { return 0; }
 };
 '''
@@ -108,6 +155,15 @@ SIM_H = r'''
 extern double g_now;
 extern bool g_irqOff, g_inIrq;
 extern void (*g_pinHook)(int pin, int level);     // a test can watch the pins
+// The steps each motor has really made, up less down, by its STEP pin: whatever the
+// count says.  Its DIR pin is the one below (PIN_STEP, PIN_DIR), high for up.
+extern long g_turned[64];
+extern int  g_level[64];
+inline void sim_pin(int p, int level) {
+    if (g_pinHook) g_pinHook(p, level);
+    if (level && !g_level[p & 63] && (p & 1)) g_turned[p & 63] += g_level[(p - 1) & 63] ? 1 : -1;
+    g_level[p & 63] = level;
+}
 void sim_until(double t);                         // to t, with every interrupt due by then
 inline void sim_spend(double s) { if (!g_irqOff && !g_inIrq) sim_until(g_now + s); }
 '''
@@ -116,6 +172,8 @@ SIM_CPP = r'''
 double g_now = 10.0;
 bool g_irqOff = false, g_inIrq = false;
 void (*g_pinHook)(int, int) = nullptr;
+long g_turned[64] = {};
+int  g_level[64] = {};
 '''
 # TeensyStep 3's hardware layer (backend/Backend.h): one event for each interrupt,
 # as its Teensy4Backend.cpp makes them.
@@ -123,12 +181,12 @@ TIMERS_TS3 = r'''
 #include "backend/Backend.h"
 #include "sim.h"
 namespace TeensyStep { namespace backend {
-    struct Ch { bool open = false, running = false; double due = 0; Event cur{}; unsigned count = 0; };
+    struct Ch { bool open = false, running = false; double due = 0; Event cur{}; unsigned count = 0; const MotorPins *motors = nullptr; };
     static Ch ch[maxChannels];
     float maxDelay() { return 60000.0f / 150e6f; }          // Teensy4Backend: countsPerEvent / F_BUS
     void initMotor(const MotorPins &) {}
     void setPin(uint8_t, bool) {}
-    errorCode open(unsigned c, const ChannelSetup &s) { ch[c] = Ch(); ch[c].open = true; ch[c].count = s.count; return errorCode::OK; }
+    errorCode open(unsigned c, const ChannelSetup &s) { ch[c] = Ch(); ch[c].open = true; ch[c].count = s.count; ch[c].motors = s.motors; return errorCode::OK; }
     static void next(unsigned c, double from) {
         Event e;
         if (fetch(c, e)) { ch[c].cur = e; ch[c].due = from + e.delay; ch[c].running = true; }
@@ -156,6 +214,8 @@ void sim_until(double t) {
         while (ch[c].running && ch[c].due <= t) {
             g_now = ch[c].due > from ? ch[c].due : from;
             const double at = ch[c].due;
+            for (unsigned i = 0; i < ch[c].count; i++)
+                if (ch[c].cur.stepMask >> i & 1) g_turned[ch[c].motors[i].step & 63] += (ch[c].cur.dirMask >> i & 1) ? 1 : -1;
             if (ch[c].cur.arrived) arrived(c);
             if (!ch[c].running) break;
             next(c, at);
@@ -225,7 +285,8 @@ RIG_H = r'''
 #include "MountMotion.h"
 #undef private
 bool g_diag[64];
-HardwareSerial Serial, Serial3, Serial4, Serial5, Serial8;
+void (*g_pinIsr[64])();
+HardwareSerial Serial, Serial3, Serial4, Serial5, Serial6, Serial7, Serial8;
 
 static const double RAIL_MM = 800, ZOOM_END = 20000;
 // One step in the axis's own unit: degrees, degrees, mm, zoom steps.
@@ -251,7 +312,9 @@ struct Rig {
     int    turned[4];                    // times it turned round, by 8 steps or more
     int32_t end_[4]; int way_[4];
     std::array<int32_t, 4> past_[101]; int at_ = 0;
+    std::function<void()> program;       // what a pass runs, if it is more than the motion code
     std::function<void()> watch;         // after every pass, if a test wants to look
+    std::function<void()> tick;          // and every ms, also in the middle of a long one
 
     Rig(double lowMm = 0, double highMm = RAIL_MM, double startMm = 0, double startZoom = 0) {
         m->begin();
@@ -308,9 +371,10 @@ struct Rig {
         double dt = loop;
         if (gap > 0 && g_now >= nextGap) { dt = gap; nextGap = g_now + gapEvery; }
         const double end = g_now + dt;
-        m->update();
+        if (program) program(); else m->update();
         while (g_now < end - 1e-9) {
             sim_until(std::min(end, g_now + 0.001));
+            if (tick) tick();
             const auto p = here();
             at_ = (at_ + 1) % 101; past_[at_] = p;
             for (int i = 0; i < 4; i++) {
@@ -373,6 +437,176 @@ struct Rig {
 '''
 
 
+# A mount with end stops, and the drivers that notice them.
+#
+# Against a stop the rotor stays where it is while the field turns on; once that is
+# more than two full steps ahead the rotor slips back to the next place where it fits,
+# four full steps on, and those 128 steps are lost.  That is what the bench mount's
+# finds showed on 2026-12-22.  A driver notices at a slip, or some slips later.
+STOPS_H = r"""
+#pragma once
+#include "rig.h"
+#include <random>
+#include <string>
+static const int DIAG_PIN[4] = {@DIAG@}, STEP_PIN[4] = {@STEP@};
+static HardwareSerial *const PORT[4] = {&Serial5, &Serial4, &Serial3, &Serial8};
+
+// One axis between its end stops, and its driver.
+struct EndStops {
+    Rig &rig;
+    const int ax, out;                   // out: the way the count goes from the home stop
+    const double T;                      // steps from the home stop to the far one
+    // The driver: the chance that it notices a slip; how many slips it always sleeps
+    // through first; how long it holds the pin (0: for as long as the motor pushes).
+    // A stall called where there is none, every so many steps or at these places, once
+    // each, and how long the pin is held for one.  Spikes on the pin every so often (s).
+    double q = 1, pulse = 0; int sleeps = 0;
+    double strayEvery = 0, strayPulse = 0.008; std::vector<double> strayAt;
+    double spikeEvery = 0;
+    bool   answers = true;               // the quick question
+    double freely = 200;                 // the least its load reads while it turns freely; the most is 40 more
+    int    clashes = 0;                  // the library used the port with an answer still on its way
+    std::mt19937 rng{1};
+    // What came of it since look()
+    double pushed = 0, most = 0;         // steps on against a stop, in one go; and the most
+    long   lost = 0;                     // steps
+    double nearest = 1e18;               // it came to a stop; below 0: into it
+    int32_t slippedAt = 0;               // the count at the first slip, the last time it was at one
+
+    EndStops(Rig &r, int axis, double travel, double at, bool inverted) : rig(r), ax(axis), out(inverted ? -1 : 1), T(travel) {
+        if (inverted) rig.m->setOrientation(false, false, false, true);
+        rig.m->_limits_set[ax] = false; rig.m->_min_limit[ax] = rig.m->_max_limit[ax] = 0;
+        g_diag[DIAG_PIN[ax]] = false;
+        stand(at, 1000);
+        PORT[ax]->rx.clear();
+        PORT[ax]->sent = [this](HardwareSerial &, const uint8_t *d, size_t n) { asked(d, n); };
+        PORT[ax]->due  = [this](HardwareSerial &s) { answer(s); };
+        PORT[ax]->library = [this] { for (const Answer &c : coming) clashes += c.due > g_now; };
+        const auto others = rig.tick;
+        rig.tick = [this, others] { if (others) others(); physics(); };
+    }
+    EndStops(const EndStops &) = delete;
+    ~EndStops() { PORT[ax]->sent = nullptr; PORT[ax]->due = nullptr; PORT[ax]->library = nullptr; }
+    long   turned() const { return g_turned[STEP_PIN[ax]]; }
+    double field() const { return (turned() - base) * out; }          // where the rotor would be with no stops
+    double placeOf(int32_t count) const { return field() + (count - rig.m->_stepper[ax]->getPosition()) * out; }
+    // Standing at a place, with the count saying something else, as after power-on.
+    void stand(double place, int32_t count) {
+        rig.m->_stepper[ax]->setPosition(count); base = turned() - place * out; was = turned();
+        for (auto &p : rig.past_) p = rig.here();
+        rig.mark(); look();
+    }
+    void look() { most = pushed = 0; nearest = 1e18; lost = 0; }
+    double u(double a, double b) { return std::uniform_real_distribution<double>(a, b)(rng); }
+
+    // The limits as places: how far inside the home stop, and how far inside the far one.
+    double nearRoom() const { return placeOf(out > 0 ? rig.m->getMinLimit((Axis)ax) : rig.m->getMaxLimit((Axis)ax)); }
+    double farRoom() const  { return T - placeOf(out > 0 ? rig.m->getMaxLimit((Axis)ax) : rig.m->getMinLimit((Axis)ax)); }
+
+ private:
+    double base = 0, low = -1, nextStray = -1, nextSpike = -1; long was = 0; int slips = 0;
+    struct Answer { double due; std::string bytes; }; std::vector<Answer> coming;
+
+    double some(double mean) { return -std::log(u(1e-12, 1)) * mean; }
+    void raise(double s) {
+        setPin(DIAG_PIN[ax], true);
+        if (s > 0 && s < 0.001) { sim_until(g_now + s); lower(); }
+        else low = s > 0 ? g_now + s : 1e18;
+    }
+    void lower() { setPin(DIAG_PIN[ax], false); low = -1; }
+    void physics() {
+        const double moved = (double)(turned() - was) * out, went = std::fabs(moved); was = turned();
+        double f = field();
+        const bool   against = f > T || f < 0;
+        const double on = f > T / 2 ? moved : -moved;        // towards the nearer stop
+        while (f > T + 64 || f < -64) {                      // it slips
+            const int d = f > 0 ? 1 : -1;
+            if (!slips) slippedAt = rig.m->_stepper[ax]->getPosition();
+            base += 128 * d * out; f -= 128 * d; lost += 128; slips++;
+            if (slips > sleeps && u(0, 1) < q) raise(pulse);
+        }
+        if ((against || slips) && on > 0) pushed += on;
+        if (f > 200 && f < T - 200) { pushed = 0; slips = 0; if (low > 1e17) lower(); }
+        most    = std::max(most, pushed);
+        nearest = std::min(nearest, std::min(f, T - f));
+        if (low > 0 && g_now >= low) lower();
+        if (strayEvery > 0 && !against && went > 0) {
+            if (nextStray < 0) nextStray = some(strayEvery);
+            nextStray -= went;
+            if (nextStray <= 0) { nextStray = -1; raise(strayPulse); }
+        }
+        for (double &s : strayAt) if (went > 0 && s >= 0 && std::fabs(f - s) <= went) { s = -1; raise(strayPulse); }
+        if (spikeEvery > 0 && low < 0 && g_now >= nextSpike) {
+            if (nextSpike > 0) { setPin(DIAG_PIN[ax], true); sim_until(g_now + 3e-6); lower(); }
+            nextSpike = g_now + some(spikeEvery);
+        }
+    }
+    // The load reading: high while it turns freely, low when it is held up, and not worth
+    // much until it is up to speed.
+    uint16_t load() {
+        const double f = field(), least = f > T || f < 0 ? 20 : std::fabs(rig.now(ax)) < 0.95 * rig.m->_lf_speed ? 100 : freely;
+        return (uint16_t)(2 * (int)(u(least, least + 40) / 2));
+    }
+    void asked(const uint8_t *d, size_t n) {
+        if (!answers || n != 4 || d[2] != 0x41) return;
+        const uint16_t v = load();
+        uint8_t r[8] = {0x05, 0xFF, 0x41, 0, 0, (uint8_t)(v >> 8), (uint8_t)v, 0};
+        r[7] = sg_reader_crc(r, 7);
+        coming.push_back({g_now + 0.0012, std::string((const char *)d, 4) + std::string((const char *)r, 8)});
+    }
+    void answer(HardwareSerial &s) {
+        for (size_t i = 0; i < coming.size();) if (g_now >= coming[i].due) { s.rx += coming[i].bytes; coming.erase(coming.begin() + i); } else i++;
+    }
+};
+
+// A mount with one such axis, whose limits nobody has found yet.
+struct Stops : Rig, EndStops {
+    Stops(int axis, double travel, double at, bool inverted = false) : Rig(0, RAIL_MM, 0, 0), EndStops(*this, axis, travel, at, inverted) { m->setSliderEndMarginMm(10); }
+    bool finding() const { return m->getState() == STATE_FINDING_LIMITS; }
+    // Until it stands and nothing is under way: how long that took, -1 if longer than s.
+    double finish(double s, const std::function<void()> &each = nullptr) {
+        const double t0 = g_now; double next = g_now;
+        while (g_now - t0 < s) {
+            if (each && g_now >= next - 1e-9) { each(); next += 0.05; }
+            pass();
+            if (m->getState() == STATE_IDLE && !Rig::turning()) return g_now - t0;
+        }
+        return -1;
+    }
+    // Power off and on.  The count begins at 0 wherever the axis stands; the sketch puts
+    // back the far limit, and 0 for the home end; what was only in RAM is gone.
+    void restart() {
+        const Axis a = (Axis)ax; const bool had = m->hasLimits(a); const int32_t far = EndStops::out > 0 ? m->getMaxLimit(a) : m->getMinLimit(a);
+        stand(field(), 0); m->_pulses_doubted[ax] = false;
+        if (had) EndStops::out > 0 ? m->setLimits(a, 0, far) : m->setLimits(a, far, 0);
+    }
+    // The app's run to an end of the rail: a nudge as long as the usable travel.
+    void runTo(bool far, int preset = 4) {
+        const int32_t by = (m->getMaxLimit((Axis)ax) - m->getMinLimit((Axis)ax)) * (far ? 1 : -1);       // in a command's steps
+        m->moveRel(0, 0, ax == 2 ? by : 0, ax == 3 ? by : 0, preset, preset); finish(240);
+    }
+};
+"""
+
+
+def main_program(tree: pathlib.Path) -> str:
+    """The mount's sketch as the Arduino tools hand it to the compiler, every function
+    declared ahead of the first, and with its mount made by the rig's Global, so that a
+    Rig can take it over (m.reset(&mount))."""
+    ino = (tree / f"{tree.name}.ino").read_text()
+    heads = re.findall(r"^((?:static |inline )*[\w:<>]+[ *&]+\w+\([^;{}]*\))\s*\{", ino, re.M)
+    assert "void setup()" in heads and "void loop()" in heads, f"{tree.name}.ino: {heads}"
+    first = ino.index(heads[0])
+    ino, n = re.subn(r"^static MountMotion\s+mount;$", "static MountMotion &mount = *Global::make();",
+                     ino[:first] + "".join(h + ";\n" for h in heads) + ino[first:], flags=re.M)
+    assert n == 1, f"{tree.name}.ino: its mount is not where it was"
+    return "#pragma once\n#include \"rig.h\"\n" + ino
+
+
+def _pins(name: str) -> str:
+    return re.search(rf"PIN_{name}\[4\]\s*=\s*\{{([^}}]*)\}}", CPP).group(1)
+
+
 def _compile(args) -> None:
     r = subprocess.run([str(a) for a in args], capture_output=True, text=True)
     assert r.returncode == 0, f"{pathlib.Path(str(args[-1])).name} does not compile:\n{r.stderr[:3000]}"
@@ -395,7 +629,9 @@ def library(tmp: pathlib.Path, lib: str) -> list:
     core = tmp / f"core-{lib}"
     if not core.exists():
         core.mkdir()
-        for file, text in (("Arduino.h", ARDUINO_H), ("TMCStepper.h", TMCSTEPPER_H), ("sim.h", SIM_H), ("rig.h", RIG_H),
+        for file, text in (("Arduino.h", ARDUINO_H), ("EEPROM.h", EEPROM_H), ("TMCStepper.h", TMCSTEPPER_H), ("sim.h", SIM_H), ("rig.h", RIG_H),
+                           ("program.h", main_program(TS3 if lib == "ts3" else TS4)),
+                           ("stops.h", STOPS_H.replace("@DIAG@", _pins("DIAG")).replace("@STEP@", _pins("STEP"))),
                            ("sim.cpp", SIM_CPP), ("timers.cpp", TIMERS_TS3 if lib == "ts3" else TIMERS_TS4)):
             (core / file).write_text(text)
         if lib == "ts3":
@@ -438,15 +674,17 @@ def old_motion(tmp: pathlib.Path) -> pathlib.Path:
     if d.exists():
         return d
     files = {}
-    for f in ("MountMotion.cpp", "MountMotion.h", "ts4_on_ts3.h"):
-        r = subprocess.run(["git", "-C", str(REPO), "show", f"{OLD}:firmware/teensy41_mount_ts3/{f}"],
-                           capture_output=True, text=True)
+    for f in ("teensy41_mount_ts3/MountMotion.cpp", "teensy41_mount_ts3/MountMotion.h",
+              "teensy41_mount_ts3/ts4_on_ts3.h", "shared/sg_readout.h"):
+        r = subprocess.run(["git", "-C", str(REPO), "show", f"{OLD}:firmware/{f}"], capture_output=True, text=True)
         if r.returncode != 0:
             return None
         files[f] = r.stdout
     d.mkdir()
+    (tmp / "shared").mkdir()                      # where that MountMotion.h looks first: beside its own directory
     for f, text in files.items():
-        (d / f).write_text(text)
+        where, name = f.split("/")
+        ((tmp / "shared" if where == "shared" else d) / name).write_text(text)
     return d
 
 

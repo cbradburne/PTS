@@ -20,8 +20,8 @@
     <p class="subtitle">The mental model behind the whole system — worth five
     minutes before you dive into any one part.</p>
 
-    <p>PTS has one idea at its core: <strong>the mounts do the work and remember
-    everything; the hub is a switchboard; and every controller is just an
+    <p>PTS has one idea at its core: <strong>the mounts do the work and hold
+    everything they need for it; the hub is a switchboard; and every controller is just an
     interchangeable window onto the same rig.</strong> Once that clicks, the rest
     of the manual is detail.</p>
 
@@ -97,9 +97,10 @@
     and zoom</strong>. Two boards live on it — a <strong>Teensy 4.1</strong> that
     drives the motors through silent TMC2209 stepper drivers, and an
     <strong>ESP32-S3 bridge</strong> with a small round touchscreen that carries
-    the wireless link and shows live state. Crucially, the mount stores its own
-    positions, subjects, calibration and settings in non-volatile memory — power
-    it off and back on and it still knows everything.</p>
+    the wireless link and shows live state. Crucially, the mount holds its own
+    positions, subjects, calibration and settings, so it needs no controller to know
+    them. The settings also survive a power cut. The positions and subjects are for
+    the session, <a href="#session">on purpose</a>.</p>
 
     <h3>The hub — the switchboard</h3>
     <p>A single ESP32-S3 hub runs the camera network. It creates its own WiFi
@@ -139,9 +140,9 @@
     PC app.</p>
     <table>
       <tr><th style="width:44%">What</th><th>Stored on</th></tr>
-      <tr><td>10 stored positions per camera</td><td>Mount (Teensy EEPROM)</td></tr>
-      <tr><td>Look-at subjects (up to 8) &amp; their 3D calibration</td><td>Mount (Teensy EEPROM)</td></tr>
-      <tr><td>Speed presets, orientation, stall thresholds, axis limits</td><td>Mount (Teensy EEPROM)</td></tr>
+      <tr><td>10 stored positions per camera</td><td>Mount, until it loses power</td></tr>
+      <tr><td>Look-at subjects (up to 8) &amp; their 3D calibration</td><td>Mount, until it loses power</td></tr>
+      <tr><td>Speed presets, orientation, stall thresholds, find speeds, end margin, axis limits</td><td>Mount (Teensy EEPROM)</td></tr>
       <tr><td>Which camera number a mount is, and its hub</td><td>Mount &amp; hub (flash / NVS)</td></tr>
       <tr><td>Camera &amp; position <em>names</em> (display labels)</td><td>Hub (NVS) — shared by every PC app and phone; saved sets in <code>Documents/PTS</code></td></tr>
       <tr><td>Connection, CV mount, deadzone, keyboard</td><td>PC app — <code>config.json</code></td></tr>
@@ -154,6 +155,14 @@
     position and calibration is still there. The names live on the hub, so every
     controller shows the same ones — see <a href="names.html">Camera &amp; position
     names</a>.</div>
+
+    <div class="note" id="session"><b>Positions and subjects last until the mount
+    loses power</b> On purpose. Pan and tilt have no homing switch, so after a power
+    cut the mount cannot know which way the head points, and a position stored before
+    it would send the camera somewhere else. So the mount starts with none: home the
+    slider and zoom, <a href="lookat.html">set the reference</a> if you use look-at,
+    and store the shots again. The settings are all still there, and so are the
+    names.</div>
 
     <h2>How a command flows</h2>
     <p>Say you tap <strong>recall shot 3 on camera 2</strong> on your phone:</p>

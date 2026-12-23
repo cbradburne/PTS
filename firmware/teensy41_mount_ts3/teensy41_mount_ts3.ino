@@ -78,6 +78,13 @@
 #define EEPROM_ADDR_STALL_MAGIC  598
 #define EEPROM_ADDR_STALL        600   // 4 bytes: one threshold per axis
 
+// How fast a find runs at the end stops, a region of its own too: EepromConfig
+// cannot take another field without losing everything in it.
+// EEPROM_MAGIC_FIND_SPEED must NEVER change.
+#define EEPROM_MAGIC_FIND_SPEED      0xCBFD
+#define EEPROM_ADDR_FIND_SPEED_MAGIC 604
+#define EEPROM_ADDR_FIND_SPEED       606   // 4 bytes: slider, zoom
+
 // AT_POSITION detection thresholds (steps)
 #define AT_POS_THRESHOLD_PT   427   // ~0.1 deg at 256 µstep, 15:1 gear
 #define AT_POS_THRESHOLD_SZ    80   // ~0.5 mm at 32 µstep slider
@@ -149,14 +156,10 @@ struct EepromConfig {
     // tracking then drifts by degrees as the slider runs.
     float            slider_tilt_deg;
 
-    // How far the usable rail is held back from EACH stall, in whole mm.
-    //
-    // A stall is noticed late — the threshold was desensitised so the carriage
-    // would not stall part-way along a tilted rail — so the position recorded
-    // at an end is already inside that stop, and driving back to it grinds.
-    // This is the workaround for that, and the right value is found by trying
-    // one and listening, which is why it is a setting: as a constant, every
-    // attempt cost a board removal, a re-home, a ref 0/0 and a recalibration.
+    // How far the usable rail is held back from EACH end stop, in whole mm.  A
+    // setting, because the right value is found by trying one and listening, and as
+    // a constant every attempt cost a board removal, a re-home, a ref 0/0 and a
+    // recalibration.
     uint16_t         slider_end_margin_mm;
 };
 
@@ -333,7 +336,28 @@ static bool load_stall_thresholds_if_valid() {
     return true;
 }
 
+// How fast a find and a homing run at the end stops: slider mm/s, zoom motor
+// degrees/s (FIND_SPEED_* in shared/protocol.h), 0 = the default.
+static uint16_t _find_speed[2] = {};
+
+static void save_find_speeds() {
+    EEPROM.put(EEPROM_ADDR_FIND_SPEED_MAGIC, (uint16_t)EEPROM_MAGIC_FIND_SPEED);
+    EEPROM.put(EEPROM_ADDR_FIND_SPEED, _find_speed);
+}
+
+static void load_find_speeds() {
+    uint16_t magic;
+    EEPROM.get(EEPROM_ADDR_FIND_SPEED_MAGIC, magic);
+    if (magic != EEPROM_MAGIC_FIND_SPEED) return;          // never set
+    EEPROM.get(EEPROM_ADDR_FIND_SPEED, _find_speed);
+    mount.setFindSpeed(AXIS_SLIDER, _find_speed[0]);
+    mount.setFindSpeed(AXIS_ZOOM,   _find_speed[1]);
+    Serial.printf("[load_find_speeds] sl=%u mm/s  zm=%u deg/s\n",
+                  (unsigned)mount.getFindSpeed(AXIS_SLIDER), (unsigned)mount.getFindSpeed(AXIS_ZOOM));
+}
+
 static void eeprom_load() {
+    load_find_speeds();
     Serial.println("[eeprom_load] reading magic...");
     uint16_t magic;
     EEPROM.get(EEPROM_ADDR_MAGIC, magic);
@@ -450,6 +474,28 @@ static void save_full_config() {
     EEPROM.put(EEPROM_ADDR_MAGIC,  (uint16_t)EEPROM_MAGIC);
     EEPROM.put(EEPROM_ADDR_CONFIG, _cfg);
     save_stall_thresholds();  // keep dedicated region in sync for flash-survival
+}
+
+// ---------------------------------------------------------------------------
+// What a find and a homing go by
+// ---------------------------------------------------------------------------
+
+// The axis's stall threshold and find speed, as CMD_FIND_LIMITS, CMD_FIND_HOME and
+// CMD_SET_STALL_THRESHOLD bring them after the axis, and kept, so that every client
+// goes by the same ones: threshold(1) [ + find speed(2) ].  A threshold of 0 and a
+// speed that is not there leave what there is.
+static void take_find_settings(Axis axis, const uint8_t *p, uint8_t len) {
+    if (len >= 2 && p[1] > 0) {
+        mount.setStallThreshold(axis, p[1]);
+        _cfg.stall_threshold[(int)axis] = p[1];
+        save_full_config();
+    }
+    if (len >= 4 && (axis == AXIS_SLIDER || axis == AXIS_ZOOM)) {
+        const uint16_t speed = (uint16_t)((p[2] << 8) | p[3]);
+        mount.setFindSpeed(axis, speed);
+        _find_speed[axis == AXIS_ZOOM ? 1 : 0] = speed;
+        save_find_speeds();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -580,8 +626,9 @@ static void send_status() {
     send_packet(CMD_STATUS, payload, 10);
 }
 
-// CMD_CONFIG_REPORT — orientation flags + 9 speed presets + 2 stall thresholds
-// Payload layout: 75 bytes
+// CMD_CONFIG_REPORT — orientation flags + 9 speed presets + 2 stall thresholds,
+// and what has been added since.
+// Payload layout: 83 bytes
 //   [0]       orientation flags (bit0=pan_invert, bit1=slider_invert, bit2=has_slider,
 //                                bit3=zoom_invert, bit4=lanc_zoom, bit5=tilt_invert)
 //   [1..32]   4 × PT preset: uint32 max_speed, uint32 accel (presets 1-4)
@@ -590,8 +637,10 @@ static void send_status() {
 //   [73]      stall_threshold[AXIS_SLIDER]
 //   [74]      stall_threshold[AXIS_ZOOM]
 //   [75..76]  slider tilt, int16, tenths of a degree, signed
+//   [77..78]  slider end margin, uint16, mm
+//   [79..82]  find speed, uint16: slider mm/s, zoom degrees/s
 static void send_config_report() {
-    uint8_t payload[CONFIG_REPORT_PAYLOAD_LEN];
+    uint8_t payload[CONFIG_REPORT_FIND_SPEED_LEN];
     payload[0] = (_cfg.pan_invert    ? 0x01 : 0) |
                  (_cfg.slider_invert ? 0x02 : 0) |
                  (_cfg.has_slider    ? 0x04 : 0) |
@@ -624,7 +673,9 @@ static void send_config_report() {
     // the tilt: the dialog should show what the MOUNT holds, not what was last
     // typed at it.
     write_be16(payload + 77, _cfg.slider_end_margin_mm);
-    send_packet(CMD_CONFIG_REPORT, payload, CONFIG_REPORT_PAYLOAD_LEN);
+    write_be16(payload + 79, mount.getFindSpeed(AXIS_SLIDER));
+    write_be16(payload + 81, mount.getFindSpeed(AXIS_ZOOM));
+    send_packet(CMD_CONFIG_REPORT, payload, CONFIG_REPORT_FIND_SPEED_LEN);
 }
 
 // CMD_STATE_REPORT — bitmasks, active presets and axis limits (22 bytes)
@@ -715,9 +766,17 @@ static void update_slot_at_mask() {
 // Home-complete callback  (called by findHome() when homing finishes)
 // ---------------------------------------------------------------------------
 
-// A find's result, with what it measured on each leg (see LimitFindReport in
-// protocol.h) for the PC's Find Limits dialog.  Clients that predate the
-// readings read the first 9 bytes and never see the rest.
+// Every run at an end stop as it ends, for the PC's log (see LimitRunReport in
+// protocol.h).  The axis stands by then, so the few ms this takes cost nothing.
+static void on_limit_run(const LimitRunReport &run) {
+    uint8_t buf[PKT_BUF_SIZE + 4];
+    uint16_t len = build_find_run(buf, THIS_MOUNT_ID, ++_tx_seq, &run);
+    ESP_SERIAL.write(buf, len);
+}
+
+// A find's result, with what it measured (see LimitFindReport in protocol.h) for
+// the PC's Find Limits dialog.  Clients that predate the readings read the first
+// 9 bytes and never see the rest.
 static void send_limits_found(Axis axis, int32_t min_steps, int32_t max_steps) {
     uint8_t buf[PKT_BUF_SIZE + 4];
     uint16_t len = build_limits_found_report(buf, THIS_MOUNT_ID, ++_tx_seq, axis,
@@ -748,8 +807,8 @@ static void on_home_complete(Axis axis, int32_t min_steps, int32_t max_steps) {
         save_limits();   // keep dedicated limits block in sync
     }
 
-    // A home that found no stop (MountMotion::_abandonLimitFind) says so the
-    // only way the PC can hear: the limits are gone.  HOME_COMPLETE still
+    // A home that did not find its stop (MountMotion::_abandonLimitFind) says so
+    // the only way the PC can hear: the limits are gone.  HOME_COMPLETE still
     // follows, because the 7" display disables its Find Home buttons until it
     // arrives — it will read "homed" there, as it has no way to show a failure.
     if (mount.limitFindFailed()) send_limits_gone(axis);
@@ -764,10 +823,10 @@ static void on_home_complete(Axis axis, int32_t min_steps, int32_t max_steps) {
 // ---------------------------------------------------------------------------
 
 static void on_limits_found(Axis axis, int32_t min_steps, int32_t max_steps) {
-    // A find that ended with no stall (its travel cap, or the timeout) found
-    // no end, and MountMotion has cleared the axis's limits.  Forget them here
-    // too — storing this as a result would save limits_set with 0/0 — and say
-    // so.  See MountMotion::_abandonLimitFind().
+    // A find that ended without knowing where the ends are: MountMotion has
+    // cleared the axis's limits.  Forget them here too — storing this as a
+    // result would save limits_set with 0/0 — and say so.  Why is in the report.
+    // See MountMotion::_abandonLimitFind().
     if (mount.limitFindFailed()) {
         _cfg.limits_set[(int)axis] = false;
         _cfg.min_limit[(int)axis]  = 0;
@@ -1207,12 +1266,7 @@ static void dispatch(const ParsedPacket &pkt) {
             Axis axis = (Axis)p[0];
             if (axis == AXIS_SLIDER && !_cfg.has_slider) break;  // no slider hardware
             if (axis == AXIS_ZOOM   &&  _cfg.lanc_zoom)  break;  // LANC zoom has no position motor
-            // Byte 1: stall threshold (optional — persist so hub display uses same value)
-            if (len >= 2 && p[1] > 0) {
-                mount.setStallThreshold(axis, p[1]);
-                _cfg.stall_threshold[(int)axis] = p[1];
-                save_full_config();
-            }
+            take_find_settings(axis, p, len);
             mount.findLimits(axis, on_limits_found);
             break;
         }
@@ -1222,12 +1276,7 @@ static void dispatch(const ParsedPacket &pkt) {
             Axis axis = (Axis)p[0];
             if (axis == AXIS_SLIDER && !_cfg.has_slider) break;  // no slider hardware
             if (axis == AXIS_ZOOM   &&  _cfg.lanc_zoom)  break;  // LANC zoom has no position motor
-            // Byte 1: stall threshold (optional — persist so hub display uses same value)
-            if (len >= 2 && p[1] > 0) {
-                mount.setStallThreshold(axis, p[1]);
-                _cfg.stall_threshold[(int)axis] = p[1];
-                save_full_config();
-            }
+            take_find_settings(axis, p, len);
             mount.findHome(axis, on_home_complete);
             break;
         }
@@ -1236,10 +1285,7 @@ static void dispatch(const ParsedPacket &pkt) {
             if (len < 2) break;
             Axis axis = (Axis)p[0];
             if ((int)axis < 0 || (int)axis >= 4) break;
-            if (p[1] == 0) break;  // 0 is invalid — ignore
-            mount.setStallThreshold(axis, p[1]);
-            _cfg.stall_threshold[(int)axis] = p[1];
-            save_full_config();
+            take_find_settings(axis, p, len);
             // Echo the full config back so the PC dialog immediately
             // sees the confirmed saved value rather than waiting for the
             // next explicit CMD_GET_CONFIG.
@@ -2211,6 +2257,7 @@ void setup() {
     mount.begin();
     mount.printDriverDiagnostics();   // read back TMC2209 registers immediately after config
 
+    mount.onLimitRun(on_limit_run);
     eeprom_load();
 
     // The pan/tilt dial the look-at switch and start swing run at, from the

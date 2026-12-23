@@ -318,8 +318,31 @@ static int do_emit() {
         r.leg[1].sg_lowest = LIMIT_SG_NONE;
         r.leg[1].sg_last   = 40;
         r.leg[1].trip      = 42;
+        r.result    = LIMIT_FIND_UNSURE;
+        r.speed     = 0x0C80;
+        r.crossings = 4; r.runs = 19; r.late = 3; r.strays = 2;
+        r.latest    = 0x0203;
+        r.taken_off = 0x0405;
+        r.spread    = 0x0607;
         n = build_limits_found_report(buf, 2, 0x2122, AXIS_ZOOM, -9200, -400, &r);
         emit_pkt("limits_found_report", buf, n);
+    }
+
+    // One run at an end stop: places below zero, no lowest reading, and as long a
+    // trace as there is room for.
+    {
+        static LimitRunReport r = {};
+        r.axis = AXIS_ZOOM; r.run = 7; r.flags = LIMIT_RUN_FAR | LIMIT_RUN_PULSE;
+        r.kind = 3; r.outcome = LIMIT_LEG_STALL; r.crossing = 2;
+        r.speed = 0x0C80; r.trip = 24;
+        r.from = -1500; r.armed = 0x00012345; r.noticed = 18122; r.stands = 18130; r.past = -640;
+        r.pulses = 3; r.longest_us = 0x00010203; r.last_us = 512; r.blips = 9;
+        r.sg_lowest = LIMIT_SG_NONE; r.sg_mean = 61; r.sg_lost = 0x0102;
+        r.trace_from = -32;
+        r.n_trace = LIMIT_RUN_TRACE_MAX;
+        for (int i = 0; i < LIMIT_RUN_TRACE_MAX; i++) r.trace[i] = (uint8_t)(i + 76);
+        n = build_find_run(buf, 1, 0x2324, &r);
+        emit_pkt("find_run", buf, n);
     }
 
     // p: SOLVED with how far the sightings missed — negative and positive

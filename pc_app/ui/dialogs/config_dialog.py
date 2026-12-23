@@ -18,8 +18,13 @@ from PyQt6.QtGui import QFontDatabase
 
 from config.mount_config import AppConfig, SpeedPreset, save_config
 from comms.bridge import Bridge
+from comms.limit_find import find_speed_unit
 from comms.mount_manager import MountManager
 from comms.protocol import AxisGroup, Axis, NUM_MOUNTS as _NUM_MOUNTS
+from comms.protocol import (
+    FIND_SPEED_SLIDER_DEFAULT, FIND_SPEED_SLIDER_MIN, FIND_SPEED_SLIDER_MAX,
+    FIND_SPEED_ZOOM_DEFAULT, FIND_SPEED_ZOOM_MIN, FIND_SPEED_ZOOM_MAX,
+)
 
 
 
@@ -258,6 +263,8 @@ class ConfigDialog(QWidget):
                 mc.stall_threshold_slider = cr.stall_threshold_slider
             if cr.stall_threshold_zoom > 0:
                 mc.stall_threshold_zoom = cr.stall_threshold_zoom
+            mc.find_speed_slider = getattr(cr, "find_speed_slider", 0)
+            mc.find_speed_zoom   = getattr(cr, "find_speed_zoom", 0)
             # Do NOT add to _config_fetched here — the first live CONFIG_REPORT
             # that arrives after the dialog opens will still update the spinboxes
             # (this handles the case where the cache is slightly stale).
@@ -396,6 +403,11 @@ class ConfigDialog(QWidget):
         if sg_zm_spin is not None and cr.stall_threshold_zoom > 0:
             sg_zm_spin.setValue(cr.stall_threshold_zoom)
             mc.stall_threshold_zoom = cr.stall_threshold_zoom
+        for name in ("find_speed_slider", "find_speed_zoom"):
+            setattr(mc, name, getattr(cr, name, 0))
+            spin = getattr(self, f"_{key}_{name}", None)
+            if spin is not None:
+                self._show_find_speed(spin, getattr(mc, name))
 
     # ------------------------------------------------------------------
     # General tab
@@ -695,40 +707,42 @@ class ConfigDialog(QWidget):
             self._pair_mac_lbls[mid].setText(self._fmt_mac(mac) if bound else "— unpaired —")
             self._pair_forget_btns[mid].setVisible(bound)
 
-    def _do_home_slider(self, mount_id: int) -> None:
-        key   = f"m{mount_id}"
-        sg_sl = getattr(self, f"_{key}_sg_slider", None)
+    @staticmethod
+    def _show_find_speed(spin: QSpinBox, speed: int) -> None:
+        """A mount that reports no find speed has firmware that knows none, and
+        ignores one: its box is greyed rather than taking a number for nothing."""
+        spin.setEnabled(speed > 0)
+        if speed > 0:
+            spin.setValue(speed)
+
+    def _find_settings(self, mount_id: int, axis: Axis) -> tuple[int, int | None]:
+        """The threshold and the find speed for this axis, from the live boxes:
+        _on_config_report() keeps them at what the mount last reported, and a number
+        just typed is used without Apply.  No speed for a mount that has none."""
+        name  = "slider" if axis == Axis.SLIDER else "zoom"
         mc    = self._config.mount(mount_id)
-        thresh = sg_sl.value() if sg_sl is not None else mc.stall_threshold_slider
-        self._mm.send_find_home(mount_id, Axis.SLIDER, thresh)
+        sg    = getattr(self, f"_m{mount_id}_sg_{name}", None)
+        speed = getattr(self, f"_m{mount_id}_find_speed_{name}", None)
+        known = getattr(mc, f"find_speed_{name}") > 0
+        return (sg.value() if sg is not None else getattr(mc, f"stall_threshold_{name}"),
+                speed.value() if known and speed is not None else None)
+
+    def _do_home_slider(self, mount_id: int) -> None:
+        self._mm.send_find_home(mount_id, Axis.SLIDER, *self._find_settings(mount_id, Axis.SLIDER))
 
     def _do_home_zoom(self, mount_id: int) -> None:
-        key   = f"m{mount_id}"
-        sg_zm = getattr(self, f"_{key}_sg_zoom", None)
-        mc    = self._config.mount(mount_id)
-        thresh = sg_zm.value() if sg_zm is not None else mc.stall_threshold_zoom
-        self._mm.send_find_home(mount_id, Axis.ZOOM, thresh)
+        self._mm.send_find_home(mount_id, Axis.ZOOM, *self._find_settings(mount_id, Axis.ZOOM))
 
     def _do_manual_ref(self, mount_id: int) -> None:
         self._mm.send_set_ref(mount_id, 0xFF)
 
     def _open_find_limits(self, mount_id: int, axis: Axis) -> None:
         from ui.dialogs.find_limits_dialog import FindLimitsDialog
-        mc  = self._config.mount(mount_id)
-        key = f"m{mount_id}"
-        # Read from the live spinbox — _on_config_report() keeps it in sync with
-        # whatever the mount last reported, so the dialog gets the real live
-        # threshold rather than the possibly-stale JSON default.  This matters
-        # more since the slider run current went to 2000 mA: StallGuard is
-        # tuned against a given current, so a stale threshold finds the wrong end.
-        if axis == Axis.SLIDER:
-            sg = getattr(self, f"_{key}_sg_slider", None)
-            threshold = sg.value() if sg is not None else mc.stall_threshold_slider
-        else:
-            sg = getattr(self, f"_{key}_sg_zoom", None)
-            threshold = sg.value() if sg is not None else mc.stall_threshold_zoom
-        dlg = FindLimitsDialog(mount_id, self._mm, axis,
-                               stall_threshold=threshold, parent=self)
+        # StallGuard is tuned against a given motor current, so a stale threshold
+        # finds the wrong end: the live boxes, not the stored defaults.
+        threshold, speed = self._find_settings(mount_id, axis)
+        dlg = FindLimitsDialog(mount_id, self._mm, axis, stall_threshold=threshold,
+                               find_speed=speed, parent=self)
         # Window-modal → sheet on macOS, so this sub-dialog doesn't animate the
         # app out of fullscreen the way application-modal exec() does.
         import sys
@@ -819,10 +833,7 @@ class ConfigDialog(QWidget):
         tilt_hl.addWidget(slider_tilt_spin)
         tilt_hl.addSpacing(16)
 
-        # End margin. A stall is noticed late — the threshold is desensitised so
-        # the carriage will not stall part-way along a tilted rail — so the
-        # position recorded at an end is already inside that stop, and driving
-        # back to it grinds. This holds the usable rail back from BOTH stalls.
+        # End margin: how far the usable rail is held back from BOTH end stops.
         #
         # A setting rather than a constant because the right value is found by
         # trying one and listening, and as a constant every attempt cost a board
@@ -833,10 +844,8 @@ class ConfigDialog(QWidget):
         end_margin_spin.setSuffix(" mm")
         end_margin_spin.setValue(getattr(mc, "slider_end_margin_mm", 30))
         end_margin_spin.setToolTip(
-            "How far the usable rail is held back from EACH end stop.\n"
-            "The stall is noticed late, so the position found by Find Limits\n"
-            "is already inside the stop; without this every move to a limit\n"
-            "grinds against it.\n\n"
+            "How far the usable rail is held back from EACH end stop, so that\n"
+            "a move to a limit stops short of it.\n\n"
             "Costs twice this much travel in total. Lower it until you hear\n"
             "the carriage touch, then go back up. Takes effect on the next\n"
             "Find Limits.")
@@ -933,8 +942,31 @@ class ConfigDialog(QWidget):
         sg_zoom.setToolTip(_sg_tip + "\n\nZoom only changes in steps of 5: it is "
                                      "divided by 5 and rounded,\nso 78 to 82 all "
                                      "act the same.")
-        sg_form.addRow("Slider:", sg_slider)
-        sg_form.addRow("Zoom:",   sg_zoom)
+        # And how fast it runs at the ends.  The driver reads the load from the
+        # voltage the turning motor makes: at a low speed there is little of it, and
+        # an end looks much like free running.
+        find_speeds = []
+        for row, sg, axis, speed, lo, hi, dflt in (
+                ("Slider:", sg_slider, Axis.SLIDER, mc.find_speed_slider,
+                 FIND_SPEED_SLIDER_MIN, FIND_SPEED_SLIDER_MAX, FIND_SPEED_SLIDER_DEFAULT),
+                ("Zoom:", sg_zoom, Axis.ZOOM, mc.find_speed_zoom,
+                 FIND_SPEED_ZOOM_MIN, FIND_SPEED_ZOOM_MAX, FIND_SPEED_ZOOM_DEFAULT)):
+            spin = QSpinBox(); spin.setRange(lo, hi); spin.setValue(dflt)
+            spin.setSingleStep(5 if axis == Axis.SLIDER else 30)
+            spin.setToolTip(
+                "How fast Find Limits and Home run at the end stops.\n\n"
+                "Faster makes an end easier to tell from free running: raise it when\n"
+                "a threshold that notices the ends in time also trips on the way.\n"
+                "The threshold belongs to the speed: check it again after a change.\n\n"
+                f"Usually {dflt}. Greyed out: this mount's Teensy firmware has no\n"
+                "such setting yet.")
+            self._show_find_speed(spin, speed)
+            row_w  = QWidget()
+            row_hl = QHBoxLayout(row_w); row_hl.setContentsMargins(0, 0, 0, 0)
+            row_hl.addWidget(sg)
+            row_hl.addWidget(QLabel(f"  Find speed ({find_speed_unit(axis)}):")); row_hl.addWidget(spin)
+            sg_form.addRow(row, row_w)
+            find_speeds.append(spin)
         layout.addWidget(sg_box)
 
         # A StallGuard threshold is how hard an axis has to push before the
@@ -1018,6 +1050,8 @@ class ConfigDialog(QWidget):
         setattr(self, f"_{key}_zm_acc",     zm_acc)
         setattr(self, f"_{key}_sg_slider",  sg_slider)
         setattr(self, f"_{key}_sg_zoom",    sg_zoom)
+        setattr(self, f"_{key}_find_speed_slider", find_speeds[0])
+        setattr(self, f"_{key}_find_speed_zoom",   find_speeds[1])
 
         return scroll
 
@@ -1130,11 +1164,10 @@ class ConfigDialog(QWidget):
             zm = (mc.zoom_preset.max_speed, mc.zoom_preset.accel)
             self._mm.send_save_speeds(mount_id, pt, sl, zm)
 
-            # Stall thresholds (one command each → save_full_config on Teensy)
-            self._mm.send_set_stall_threshold(mount_id, _Axis.SLIDER,
-                                              mc.stall_threshold_slider)
-            self._mm.send_set_stall_threshold(mount_id, _Axis.ZOOM,
-                                              mc.stall_threshold_zoom)
+            # Stall thresholds and find speeds (one command an axis, kept by the mount)
+            for axis in (_Axis.SLIDER, _Axis.ZOOM):
+                threshold, speed = self._find_settings(mount_id, axis)
+                self._mm.send_set_stall_threshold(mount_id, axis, threshold, speed)
 
         save_config(self._config)
         self.accept()

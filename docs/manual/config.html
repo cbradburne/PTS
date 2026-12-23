@@ -87,8 +87,10 @@
     <table>
       <tr><th style="width:24%">Button</th><th>Action</th></tr>
       <tr><td><strong>Slider Home</strong></td><td>Drives the slider to its end
-      stop, zeroes it, then comes back to just inside its usable travel.</td></tr>
-      <tr><td><strong>Zoom Home</strong></td><td>Same for the zoom axis.</td></tr>
+      stop, touches it again to make sure, zeroes it, then comes back to just inside
+      its usable travel.</td></tr>
+      <tr><td><strong>Zoom Home</strong></td><td>Same for the zoom axis. Pressed while
+      the slider is still homing, it waits its turn.</td></tr>
       <tr><td><strong>Ref</strong></td><td>Zeroes the look-at angular reference at
       the camera's current position — the once-per-session <strong>Set Ref</strong>
       for <a href="lookat.html">look-at tracking</a>. No motion is commanded.</td></tr>
@@ -182,12 +184,25 @@
       <tr><td><strong>Zoom</strong> — 1 preset</td><td>deg/s and deg/s²</td></tr>
     </table>
 
-    <h3>StallGuard thresholds</h3>
+    <h3 id="stallguard">StallGuard thresholds and find speeds</h3>
     <p>How much load the axis must feel before the mount decides it's hit an end
     stop, for the slider and zoom. <strong>Higher is more sensitive</strong>: it
     stops at a lighter load. Lower it if homing stops before the end, raise it if
     the axis pushes into the stop. Used by <a href="mounts.html">homing</a> and
     Find Limits.</p>
+
+    <p><strong>Find speed</strong>, in the box beside it, is how fast the axis runs at
+    its end stops: 25&nbsp;mm/s on the slider and 180&nbsp;degrees a second of the
+    motor on the zoom, unless you change it. The faster a motor turns, the easier it
+    is to tell an end stop from free running. So raise the speed when no threshold
+    will do, because every one that notices the end in time also stops the axis on
+    the way. A threshold belongs to its speed: check it again after changing the
+    speed. The box is greyed out for a mount whose Teensy firmware does not have the
+    setting yet.</p>
+
+    <p>Home and Find Limits use the numbers in the boxes as they are, and the mount
+    keeps them. <a href="#find-limits">Find Limits</a> then says which of the two to
+    change, and which way, if anything needs changing.</p>
 
     <div class="note"><b>On a climbing rail the threshold is adjusted for you</b>
     Gravity is load. Driving <em>up</em> a tilted rail the motor is already working
@@ -198,47 +213,52 @@
     and it holds on a raked one.</div>
 
     <h3 id="find-limits">Find Limits</h3>
-    <p>Drives the slider and zoom to their end stops to measure the axis range in
-    millimetres. <strong>Required before using look-at tracking.</strong> Hidden if
-    the camera has no slider.</p>
+    <p>Drives the slider or the zoom to both of its end stops to measure its range, on
+    the slider in millimetres. <strong>Required before using look-at
+    tracking.</strong> An axis the camera does not have gets no button: the slider's
+    is hidden without a slider, the zoom's with LANC Zoom on.</p>
 
-    <p>The seek runs at a deliberately gentle speed and ramp. A stall is detected
-    from motor load, and a carriage arriving fast reads as a stall slightly late —
-    so a slow approach finds the true end rather than a point past it.</p>
+    <p>Each end stop is touched at least twice, and the travel is measured on the way
+    out and on the way back. So give it time: about two and a half minutes on a rail
+    of 1.3&nbsp;m and half a minute on a zoom, and longer when an end has to be
+    touched again. The popup says what the mount is doing. When it is done the axis
+    rests just inside its home end, and a position stored there can be recalled like
+    any other.</p>
 
-    <p>When both ends are found the axis comes back to just inside the far one,
-    and then the find is done. A position stored there can be recalled like any
-    other.</p>
+    <p>The mount feels an end stop by the load on the motor, and sometimes a little
+    late. What the motor does against a stop in the meantime is not travel, so the
+    mount takes off as much as its measurements leave in doubt, and the range comes
+    out a little short rather than too long. The popup says when that happened, how
+    much it was, and what to change to get it back.</p>
 
-    <div class="note"><b>Both ends are inset by 30&nbsp;mm</b> A tilted rail needs
-    more motor current and a less twitchy stall threshold to stop the carriage
-    stalling part-way along a move — and a less sensitive stall detector notices
-    the end stop <em>later</em>. By the time an end is recorded the carriage
-    has already run into it, so the stored limit sits somewhere inside the stop and
-    every later move to that limit grinds against it.
-    <br><br>
-    Pulling each usable end back by 30&nbsp;mm costs 60&nbsp;mm of travel in total
-    and means a move to either limit stops short of the stop rather than against
-    it. The home end takes the same inset as the far one: position 0 is the home
-    <em>stall</em>, which is a point the carriage reached by running into
-    something, so it is no safer to drive back to than the far end is. Until
-    2026-09-01 only the far end was inset, and a look-at run parked hard against
-    the stop at one end and about 32&nbsp;mm short at the other.
-    <br><br>
-    Home is still position 0 — the datum has not moved, only the usable range.
-    The millimetre range the app shows after a limit find is the usable one.
+    <p>When the mount cannot be sure where the ends are, it finishes with no limits
+    rather than wrong ones:</p>
+    <table>
+      <tr><th style="width:34%">The popup says</th><th>What to do</th></tr>
+      <tr><td><strong>No end stop found</strong></td><td>If the axis ran into its end
+      and kept pushing, raise the threshold, or the find speed when the threshold has
+      no room left.</td></tr>
+      <tr><td><strong>It kept stalling on the way</strong></td><td>Lower the threshold.
+      If the axis can only move a short way, lower the find speed instead.</td></tr>
+      <tr><td><strong>Not sure where the ends are</strong></td><td>It stalled where
+      there is no end, and was late where there is one. Raise the find speed.</td></tr>
+      <tr><td><strong>Stopped too soon</strong></td><td>Lower the threshold. If the
+      axis did reach both ends, lower the find speed, or the slider's end margin.</td></tr>
+      <tr><td><strong>No limits</strong> after you stopped it</td><td>Find them again
+      before using the axis. The old ones are kept whenever the mount still knows where
+      the axis is.</td></tr>
+    </table>
+
+    <div class="note"><b>Both ends are held back by the end margin</b> A move to
+    either limit stops that far short of the end stop: 30&nbsp;mm unless you change
+    it, which costs 60&nbsp;mm of travel in total. Position 0 is still the home stop
+    itself, and the range the app shows after a find is the usable one.
     <br><br>
     <b>It is a setting.</b> <i>Config &rarr; camera tab &rarr; End margin</i>, per
     mount, 3&ndash;200&nbsp;mm, stored on the mount and applied at the next
-    <i>Find Limits</i>. 30&nbsp;mm is a workaround for late detection, not a
-    measurement, so the right value is whatever your rig turns out to need:
-    lower it, run Find Limits, and listen at each end. If the carriage touches,
-    go back up. It is adjustable precisely so that finding out does not cost a
-    Teensy flash each time.
-    <br><br>
-    This is a workaround for late detection, not a fix for it. A stall threshold
-    that trips at the stop with the current the tilt demands, or a physical switch,
-    would let it go back to a millimetre or two.</div>
+    <i>Find Limits</i>. The right value is whatever your rig turns out to need: lower
+    it, run Find Limits, and listen at each end. If the carriage touches, go back
+    up.</div>
 
     <div class="warn"><b>Homing and Find Limits move the axis to its physical
     limit</b> Make sure the mount is clear to move before running either.</div>

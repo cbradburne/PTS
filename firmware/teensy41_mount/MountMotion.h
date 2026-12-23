@@ -32,6 +32,17 @@
 #else
   #include "shared/sg_readout.h"
 #endif
+#if __has_include("../shared/sg_reader.h")
+  #include "../shared/sg_reader.h"
+#else
+  #include "shared/sg_reader.h"
+#endif
+// How long an axis's travel is, from end stops that are noticed late.
+#if __has_include("../shared/limit_find.h")
+  #include "../shared/limit_find.h"
+#else
+  #include "shared/limit_find.h"
+#endif
 // The look-at slew grace is a window of time, kept so that it survives the
 // 32-bit millisecond clock wrapping after 49.7 days.
 #if __has_include("../shared/clock_window.h")
@@ -417,24 +428,28 @@ public:
     void setLimits(Axis axis, int32_t min_steps, int32_t max_steps);
 
     // Async limit-finding using StallGuard via DIAG1 pin.
-    // Moves axis to both ends; calls cb when complete.
-    // Only one axis can find limits at a time.
+    // Runs the axis at both its ends, there and back; calls cb when complete.
     void findLimits(Axis axis, LimitsFoundCb cb);
-    void findHome  (Axis axis, LimitsFoundCb cb);  // move to min stop, zero, back off
-    // Both leave the axis inside its limits, so a position stored there can be
-    // recalled: see _restInside().
+    void findHome  (Axis axis, LimitsFoundCb cb);  // the home stop only: 0 is there
+    // Both leave the axis inside its limits, near its home stop, so a position
+    // stored there can be recalled: see _restInside().  One axis at a time: what
+    // is asked for the other one meanwhile waits its turn.
+
+    // Called as each run at a stop ends, with the axis standing.
+    typedef void (*LimitRunCb)(const LimitRunReport &run);
+    void onLimitRun(LimitRunCb cb) { _lf_run_cb = cb; }
 
     bool hasLimits(Axis axis) const;
     int32_t getMinLimit(Axis axis) const;
     int32_t getMaxLimit(Axis axis) const;
 
-    // True once the last find or home ended WITHOUT a stall (it reached its
-    // travel cap or timed out), so it found no end and cleared that axis's
-    // limits.  Read by the callbacks, which report it as limits 0/0.
+    // True once the last find or home ended without knowing where the ends are
+    // and cleared that axis's limits (limitFindReport().result says why).  Read by
+    // the callbacks, which report it as limits 0/0.
     bool limitFindFailed() const { return _lf_failed; }
 
-    // What the last find or home measured, leg by leg — sent with its
-    // LIMITS_FOUND so the PC's Find Limits dialog can show it.
+    // What the last find or home measured — sent with its LIMITS_FOUND so the
+    // PC's Find Limits dialog can show it.
     const LimitFindReport &limitFindReport() const { return _lf_report; }
 
     // -----------------------------------------------------------------------
@@ -467,6 +482,12 @@ public:
     // this chip), and the PC app's label said the same, so anyone tuning by
     // the label moved the wrong way every time.
     void setStallThreshold(Axis axis, uint8_t threshold);
+
+    // How fast a find or a homing runs at the end stops: slider mm/s, zoom motor
+    // degrees/s (FIND_SPEED_* in protocol.h); 0 = the default.  Like the threshold
+    // it counts from the next find on.
+    void     setFindSpeed(Axis axis, uint16_t speed);
+    uint16_t getFindSpeed(Axis axis) const;
 
     // -----------------------------------------------------------------------
     // Status
@@ -595,10 +616,9 @@ private:
     // -----------------------------------------------------------------------
     enum class LimitFindState {
         IDLE,
-        MOVING_TO_MIN,
-        BACKING_OFF_MIN,
-        MOVING_TO_MAX,
-        BACKING_OFF_MAX         // off the far stop, to inside the limits just found
+        BACKING_OFF,            // to where the next run at the stop sets off from
+        RUNNING,                // at a stop, until its driver calls a stall
+        COMING_TO_REST          // all measured: off the home stop, to inside the limits
     };
 
     // -----------------------------------------------------------------------
@@ -637,24 +657,66 @@ private:
     LimitFindState  _lf_state;
     Axis            _lf_axis;
     LimitsFoundCb   _lf_cb;
+    LimitRunCb      _lf_run_cb = nullptr;
     uint8_t         _stall_threshold[4];
-    uint32_t        _lf_start_ms;
+    uint16_t        _find_speed[4] = {};  // 0 = the default
+    bool            _pulses_doubted[4] = {};    // see _startOver()
+    uint32_t        _lf_start_ms;   // of the run
     int32_t         _lf_min;        // the limits found, while the axis goes back
     int32_t         _lf_max;        //   inside them; its own from then on
-    bool            _homing_only;   // true → stop after BACKING_OFF_MIN (findHome)
-    bool            _lf_failed = false;   // the last find ended with no stall
-    // The tuning readout.  The SGTHRS value actually in the chip for this leg
-    // (after the zoom's divisor and the rail's slope), the step count the leg
-    // started from, the SG_RESULT samples taken while it moved, and the whole
-    // find's report as the PC will be sent it.
+    // How far a find held each axis's limits back from its stops.  0: they did not come
+    // from a find since power-on, and nobody knows.
+    int32_t         _found_inset[4] = {};
+    bool            _homing_only;   // only the home stop (findHome)
+    bool            _lf_failed = false;   // the last one ended with no limits
+    // The other axis's, asked for meanwhile.
+    struct LimitJob { LimitsFoundCb cb; bool homing; };
+    LimitJob        _lf_waiting[4] = {};
+
+    // This find: what it has measured, and the settings it runs with, kept from its
+    // start so that one changed meanwhile does not change it half-way.
+    LimitPlan       _lf_plan       = {};
+    uint8_t         _lf_threshold  = 0;
+    uint32_t        _lf_speed      = 0;   // steps/s
+    uint32_t        _lf_settle_ms  = 0;   // of a run, before a stall counts
+    int32_t         _lf_run_up     = 0;   // steps a run at a stop needs before it
+    bool            _lf_level_only = false;   // only a stall pin still high counts
+    uint8_t         _lf_runs       = 0;       // before it started over
+    uint8_t         _lf_strays     = 0;
+
+    // This run: at which stop, the SGTHRS value actually in the chip (after the
+    // zoom's divisor and the rail's slope), the counts where it set off and where
+    // the stall pin was first looked at, and the readings taken on the way.
+    bool            _lf_far        = false;
     uint8_t         _lf_sgthrs     = 0;
-    int32_t         _lf_leg_start  = 0;
+    int32_t         _lf_from       = 0;
+    int32_t         _lf_armed_at   = 0;
+    bool            _lf_armed      = false;
+    SgReader<HardwareSerial> _lf_reader;
+    int32_t         _lf_asked_at   = 0;
+    uint32_t        _lf_read_ms    = 0;
     SgReadout       _lf_sg         = {};
     LimitFindReport _lf_report     = {};
 
-    // StallGuard interrupt — set by ISR on RISING edge of DIAG pin
-    static volatile bool _stall_isr_fired;
-    static void _diag_isr()  { _stall_isr_fired = true; }
+    // The stall pin of the axis that runs at a stop, as its interrupt sees it.
+    //
+    // The driver pulses it.  The loop used to ask whether it was high just then,
+    // once a pass, and threw a pulse away that was over by the time it looked; the
+    // motor then pushed on until one happened to be caught.  And it took the count
+    // where it had got to by then, not where the stall was.
+    struct StallPin {
+        TS4::Stepper *stepper;
+        int      pin;
+        bool     high;                // since up_us, when the count was up_at
+        uint32_t up_us;
+        int32_t  up_at;
+        bool     seen;                // a whole pulse, which began at seen_at
+        int32_t  seen_at;
+        uint16_t pulses, blips;       // blips: shorter than LIMIT_PULSE_MIN_US
+        uint32_t longest_us, last_us;
+    };
+    static StallPin _pin;
+    static void _pinIsr();
 
     // Who moves an axis: see the section of that name in the .cpp.
     //
@@ -847,32 +909,45 @@ private:
 
     int16_t  _applyOrientation(Axis axis, int16_t velocity) const;
     int32_t  _applyOrientationPos(Axis axis, int32_t target) const;
-    bool     _checkStall(Axis axis);
     void     _clampToLimits(int32_t &target, Axis axis) const;
     // Where the usable travel begins, from an end stop, and where in it a find or
     // a homing leaves the axis.
     int32_t  _endInset(Axis axis) const;
     int32_t  _restInside(Axis axis, int32_t lo, int32_t hi) const;
     int32_t  _homeRest(Axis axis);
-    // Write SGTHRS for one leg of a limit find, compensating for the rail's
-    // slope.  Direction is the PHYSICAL sense the leg travels in.
-    void     _applyStallThreshold(Axis axis, bool phys_positive);
-    // Shared setup for findLimits() and findHome().  They differ only in what
-    // happens once the min stop is reached, so everything up to launching the
-    // first leg lives here — the two used to keep their own copies and drifted.
+    // Away from the home stop: +1 where that is the way the count goes up.  And a
+    // count as a place, in steps from the home stop, or back.
+    int      _outward(Axis axis) const { return axis == AXIS_ZOOM && _zoom_invert ? -1 : 1; }
+    int32_t  _place(int32_t count) const { return _outward(_lf_axis) * count; }
+    // Homed since power-on: the count says how far it is from the home stop.
+    bool     _countKnown(Axis axis) const;
+
+    // A find or a homing, in the order it goes.
     void     _beginLimitSeek(Axis axis, LimitsFoundCb cb, bool homing_only);
     void     _updateLimitFind();
-    // Where a limit-find leg is sent: as far as its travel cap allows, or
-    // effectively unbounded on an axis without one.
+    void     _backOffFrom(int32_t place, bool far_end);
+    void     _runAtStop();
+    void     _updateRun();
+    bool     _startOver();
+    void     _measured();
+    void     _endFind(int32_t lo, int32_t hi);
+    void     _abandonLimitFind(uint8_t why);
+    void     _breakOffFind();
+    void     _haltMotors();
+    // Write SGTHRS for one run, compensating for the rail's slope.  Direction is
+    // the PHYSICAL sense the run goes in.
+    void     _applyStallThreshold(Axis axis, bool phys_positive);
+    // Where a run is sent: as far as its travel cap allows, or effectively
+    // unbounded on an axis without one.
     int32_t  _limitSeekTarget(Axis axis, bool phys_positive) const;
-    // The start of a leg: remember where it began and forget the last leg's
-    // SG_RESULT samples.
-    void     _startLegReadout(Axis axis);
-    // When a leg ends: its entry in the report (leg 0 = the home end, 1 = the
-    // far end) and one line on USB serial.
-    void     _reportLeg(int leg, bool stalled, bool timed_out);
-    // A find that ended with no stall: report it and clear the axis's limits.
-    void     _abandonLimitFind();
+    void     _armStallPin();
+    bool     _stallNoticed(int32_t *at, bool *over);
+    void     _readSg();
+    bool     _slowReads() const;
+    // When a run ends: its part of the report, one line on USB serial, and
+    // everything about it to whoever listens (onLimitRun).
+    void     _reportRun(uint8_t outcome, LfRun kind, int32_t noticed, int32_t stands,
+                        int32_t past, bool over);
     // Normal running again after a find, however it ended.
     void     _restoreDriverAfterFind(Axis axis);
     // v2: 50 Hz look-at controller.  check_slider_arrival=false tracks the

@@ -48,6 +48,7 @@ MAIN = r'''
 #endif
 #include <random>
 bool g_diag[64];
+void (*g_pinIsr[64])();
 HardwareSerial Serial, Serial3, Serial4, Serial5, Serial8;
 
 static int pins = 0, dirLevel = 0, stepLevel = 0, dirUnderPulse = 0;

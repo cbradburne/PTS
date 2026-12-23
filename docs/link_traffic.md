@@ -31,9 +31,10 @@ Not radio. A private wire to one peer, so rate here is cheap.
 | `POSITION` | **on request only** — and only the PC app's move log asks, when it is on | 17 B |
 | `HEALTH` | 10 s | — |
 | `LOOK_AT_STATUS` | on change only | 14 B |
-| `CONFIG_REPORT` | on request | 77 B |
+| `CONFIG_REPORT` | on request | 83 B |
 | `STATE_REPORT` | on request | 182 B |
 | `SUBJECT_LIST` | on request / after a calibration | 232 B |
+| `FIND_RUN` | one for each run at an end stop, seconds apart: 2 in a homing, 6 to 20 or so in a find | up to 232 B |
 | `CALIB_PROMPT`, `LIMITS_FOUND`, `HOME_COMPLETE`, `REF_CONFIRMED`, `ACK`, `NACK` | one-off events | small |
 
 Framing costs 9 bytes on top of every payload.

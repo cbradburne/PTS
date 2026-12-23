@@ -20,10 +20,10 @@ from PyQt6.QtCore import QObject, pyqtSignal, QTimer
 
 from .protocol import (
     Packet, Cmd, MountState, Axis, AxisGroup,
-    decode_status, decode_limits_found, decode_home_complete,
+    decode_status, decode_limits_found, decode_find_run, decode_home_complete,
     decode_ack, decode_nack, decode_pong, NackError,
     decode_state_report, decode_config_report,
-    StatusPayload, LimitsFoundPayload, StateReportPayload, ConfigReportPayload,
+    StatusPayload, StateReportPayload, ConfigReportPayload,
     pkt_jog, pkt_goto, pkt_save_pos, pkt_set_speed_preset,
     pkt_set_limits, pkt_find_limits, pkt_find_home, pkt_set_orientation,
     pkt_e_stop, pkt_get_status, pkt_ping,
@@ -36,7 +36,6 @@ from .protocol import (
     pkt_cam_focus, pkt_cam_iris, pkt_cam_auto_iris, pkt_cam_zoom_norm,
     pkt_cam_zoom_speed, pkt_cam_shutter_speed, pkt_cam_transport, pkt_cam_tally, pkt_cam_tally_front, pkt_cam_tally_rear,
     describe_cam_param, TRANSPORT_RECORD, TRANSPORT_PREVIEW, CAM_MEASUREMENTS,
-    LIMIT_LEG_NOT_RUN, LIMIT_LEG_STALL, LIMIT_LEG_CAP, LIMIT_LEG_TIMEOUT,
     decode_subject_miss, SUBJECT_MISS_APPLIED, SUBJECT_MISS_TOO_BIG,
     pkt_cam_shutter_angle, pkt_cam_nd, pkt_cam_auto_wb, pkt_cam_restore_auto_wb,
     MOUNT_BROADCAST, NUM_MOUNTS, NUM_SLOTS,
@@ -80,6 +79,7 @@ from .protocol import (
 
 
 from .bridge import Bridge, _kb
+from .limit_find import axis_word, find_speed_unit, describe_limit_find, describe_find_run
 from .position_log import MoveLog, ASK_S
 from .reboot_check import NodeReport, rebooted, held_up
 
@@ -159,41 +159,6 @@ def _human_s(s: float) -> str:
     if s < 3600:
         return f"{int(s // 60)} min {int(s % 60):02d} s"
     return f"{int(s // 3600)} h {int(s % 3600 // 60):02d} min"
-
-
-_LEG_OUTCOME = {
-    LIMIT_LEG_STALL:   "stalled",
-    LIMIT_LEG_CAP:     "no stall, travel cap reached,",
-    LIMIT_LEG_TIMEOUT: "no stall, timed out,",
-}
-
-
-def describe_limit_find(mount_id: int, lf: LimitsFoundPayload) -> str:
-    """One comms.log line for a limit find that carried its readings:
-
-    LIMIT FIND cam1 zoom: threshold 80 — home end stalled after 1.42 turns
-    (lowest SG 61, last 58, trips at 32); far end no stall, travel cap
-    reached, after 6.00 turns (lowest SG -, last 40, trips at 32) — no end
-    found, limits cleared
-    """
-    rep = lf.report
-    per_turn = rep.usteps_per_turn or 1
-    sg = lambda v: "-" if v is None else str(v)
-    parts = []
-    for name, leg in zip(("home end", "far end"), rep.legs):
-        if leg.outcome == LIMIT_LEG_NOT_RUN:
-            continue
-        parts.append(f"{name} {_LEG_OUTCOME.get(leg.outcome, f'(outcome {leg.outcome})')} "
-                     f"after {leg.travelled / per_turn:.2f} turns (lowest SG "
-                     f"{sg(leg.sg_lowest)}, last {sg(leg.sg_last)}, trips at {leg.trip})")
-    if (lf.min_steps, lf.max_steps) == (0, 0):
-        result = ("no travel left between the end margins, limits cleared"
-                  if rep.both_stalled else "no end found, limits cleared")
-    else:
-        result = f"limits {lf.min_steps} to {lf.max_steps}"
-    axis = "slider" if lf.axis == Axis.SLIDER else "zoom"
-    return (f"LIMIT FIND cam{mount_id} {axis}: threshold {rep.threshold} — "
-            + ("; ".join(parts) or "no leg ran") + f" — {result}")
 
 
 def describe_subject_miss(mount_id: int, m) -> str:
@@ -659,6 +624,7 @@ class MountManager(QObject):
     mount_connected       = pyqtSignal(int)
     mount_disconnected    = pyqtSignal(int)
     limits_found          = pyqtSignal(int, int, int, int)  # mount_id, axis, min, max
+    find_run_received     = pyqtSignal(int, object)         # mount_id, LimitRunReport
     home_complete         = pyqtSignal(int, int)            # mount_id, axis
     nack_received         = pyqtSignal(int, int, int)       # mount_id, seq, error
     state_report_received = pyqtSignal(int)        # mount_id — state fully synced
@@ -782,11 +748,23 @@ class MountManager(QObject):
                                preset: int, max_speed: int, accel: int) -> None:
         self._send(pkt_set_speed_preset(mount_id, axis_group, preset, max_speed, accel))
 
-    def send_find_limits(self, mount_id: int, axis: Axis, stall_threshold: int = 80) -> None:
-        self._send(pkt_find_limits(mount_id, axis, stall_threshold))
+    def send_find_limits(self, mount_id: int, axis: Axis, stall_threshold: int = 80,
+                         find_speed: int | None = None) -> None:
+        self._log_find_asked("find limits", mount_id, axis, stall_threshold, find_speed)
+        self._send(pkt_find_limits(mount_id, axis, stall_threshold, find_speed))
 
-    def send_find_home(self, mount_id: int, axis: Axis, stall_threshold: int = 80) -> None:
-        self._send(pkt_find_home(mount_id, axis, stall_threshold))
+    def send_find_home(self, mount_id: int, axis: Axis, stall_threshold: int = 80,
+                       find_speed: int | None = None) -> None:
+        self._log_find_asked("home", mount_id, axis, stall_threshold, find_speed)
+        self._send(pkt_find_home(mount_id, axis, stall_threshold, find_speed))
+
+    @staticmethod
+    def _log_find_asked(what: str, mount_id: int, axis: Axis, threshold: int,
+                        find_speed: int | None) -> None:
+        """The command's own TX line has no room for the axis, and two homings one
+        after the other then look like the same one sent twice."""
+        speed = "" if find_speed is None else f", {find_speed} {find_speed_unit(axis)}"
+        log.info(f"ASKED cam{mount_id} to {what}: {axis_word(axis)}, threshold {threshold}{speed}")
 
     # ---- CV Track's claim on a camera (CMD_MC_PC_TRACK; cv/cv_claim.py) ----
     def send_mc_pc_track(self, cam: int, on: bool) -> None:
@@ -1240,9 +1218,10 @@ class MountManager(QObject):
         self._send(pkt_cam_white_balance(mount_id, kelvin, int(tint)))
 
     def send_set_stall_threshold(self, mount_id: int, axis: Axis,
-                                  threshold: int) -> None:
-        """Set and persist a StallGuard threshold on the mount."""
-        self._send(pkt_set_stall_threshold(mount_id, axis, threshold))
+                                  threshold: int, find_speed: int | None = None) -> None:
+        """Set and persist a StallGuard threshold on the mount, and the speed a find
+        runs at if there is one."""
+        self._send(pkt_set_stall_threshold(mount_id, axis, threshold, find_speed))
 
     def send_save_speeds(self, mount_id: int,
                          pt_presets: list[tuple[int, int]],
@@ -1830,9 +1809,23 @@ class MountManager(QObject):
             except Exception as e:
                 log.warning(f"Bad LIMITS_FOUND from mount {mid}: {e}")
 
+        elif pkt.cmd == Cmd.FIND_RUN:
+            try:
+                run = decode_find_run(pkt.payload)
+                log.info(describe_find_run(mid, run))
+                self.find_run_received.emit(mid, run)
+            except Exception as e:
+                log.warning(f"Bad FIND_RUN from mount {mid}: {e}")
+
         elif pkt.cmd == Cmd.HOME_COMPLETE:
             try:
                 axis = decode_home_complete(pkt.payload)
+                # It comes after a homing that failed too, which has just said that
+                # the limits are gone.  So they are in the line.
+                lo, hi = ((st.slider_min, st.slider_max) if axis == Axis.SLIDER
+                          else (st.zoom_min, st.zoom_max))
+                log.info(f"HOME COMPLETE cam{mid} {axis_word(axis)}: "
+                         + (f"limits {lo} to {hi}" if lo or hi else "it has no limits"))
                 self.home_complete.emit(mid, int(axis))
             except Exception as e:
                 log.warning(f"Bad HOME_COMPLETE from mount {mid}: {e}")

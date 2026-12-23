@@ -71,8 +71,9 @@ def box_of(w):
     return w
 
 
-def shown(w):
-    return not w.isHidden()
+def shown(w, box=None):
+    """In its box, for one that shares a row with others: the row is what is hidden."""
+    return w.isVisibleTo(box) if box else not w.isHidden()
 
 
 # ---- every camera tab, every combination -----------------------------------
@@ -104,7 +105,10 @@ for mount_id in range(1, 6):
         lanc_cb.setChecked(lanc)
         app.processEvents()
         got = (shown(sl_box), shown(zm_box), shown(sg_box),
-               shown(sg_slider), shown(sg_zoom))
+               shown(sg_slider, sg_box), shown(sg_zoom, sg_box))
+        for name, sg in (("slider", sg_slider), ("zoom", sg_zoom)):
+            assert shown(getattr(DLG, f"_{key}_find_speed_{name}"), sg_box) == shown(sg, sg_box), \
+                f"cam{mount_id}: the {name}'s find speed does not come and go with its threshold"
         for name, g, w in zip(NAMES, got, want):
             assert g == w, (
                 f"cam{mount_id} with has_slider={has_slider}, lanc_zoom={lanc}: "

@@ -3,9 +3,9 @@
 TWO ENDS. A look-at run to one end parked hard against the stop while the other
 stopped about 32 mm short. The safety margin was applied to the far end only,
 on the reasoning that the near end IS the datum — position 0 is the home stall.
-But the reason the far end needs it applies just as much at home: a stall is
-noticed late, so the position recorded at each end is already inside its stop,
-and driving back to it drives back into the stop. Same inset both ends now.
+Driving to a stop's own place drives into the stop, whichever end it is. Same
+inset both ends now: test_slider_end_margin.py measures it, and this checks what
+it adds up to.
 
 MILLIMETRES. Find-limits reported a step count, which is a number nobody can
 check against the rail in front of them. The app converts with the same
@@ -56,10 +56,6 @@ C = resolve(PROTO, HDR, CPP)
 
 # ---- 1. the two ends match ---------------------------------------------------
 print("1. where the usable rail ends:")
-lf = CPP[CPP.index("case LimitFindState::MOVING_TO_MAX:"):]
-lf = lf[:lf.index("_lf_state = LimitFindState::BACKING_OFF_MAX;")]
-assert lf.count("inset = _endInset(ax);") == 1, \
-    "the inset is no longer computed once for both ends"
 inset_fn = CPP[CPP.index("int32_t MountMotion::_endInset("):]
 inset_fn = inset_fn[:inset_fn.index("\n}\n")]
 assert "return LIMIT_BACK_OFF[idx] + margin;" in inset_fn, \
@@ -67,16 +63,6 @@ assert "return LIMIT_BACK_OFF[idx] + margin;" in inset_fn, \
 assert "_slider_end_margin_mm" in inset_fn, \
     "the slider's margin is not the per-mount setting, so the Settings field\n" \
     "    would do nothing"
-
-found = re.findall(r"_lf_min\s*=\s*([^;]+);[^\n]*\n\s*_lf_max\s*=\s*([^;]+);", lf)
-assert len(found) == 2, f"the MOVING_TO_MAX leg finds limits in {len(found)} orientation(s), not 2"
-for lo, hi in found:
-    lo, hi = re.sub(r"\s+", " ", lo).strip(), re.sub(r"\s+", " ", hi).strip()
-    assert "inset" in lo and "inset" in hi, \
-        f"one end takes no inset: {lo} .. {hi}.\n" \
-        "    The end left at the raw stall parks hard against the stop, and the " \
-        "other\n    stops short — which is the asymmetry measured on the rig."
-print(f"   both ends inset, in {len(found)} orientation(s)             OK")
 
 back_off = C["LIMIT_BACK_OFF"][2] if isinstance(C.get("LIMIT_BACK_OFF"), list) else None
 if back_off is None:                       # array literal did not evaluate
@@ -171,7 +157,8 @@ class _CR:
 class _St:
     last_config_report = _CR()
 class _MM(QObject):
-    limits_found = pyqtSignal(int, int, int, int)
+    limits_found      = pyqtSignal(int, int, int, int)
+    find_run_received = pyqtSignal(int, object)
     def send_find_limits(self, *a): pass
     def state(self, m): return _St()
 

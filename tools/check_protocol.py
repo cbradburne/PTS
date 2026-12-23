@@ -215,6 +215,30 @@ SCALAR_MAP = {
     "LIMITS_FOUND_LEN":              ("LIMITS_FOUND_LEN", True),
     "LIMIT_LEG_REPORT_LEN":          ("LIMIT_LEG_REPORT_LEN", True),
     "LIMITS_FOUND_REPORT_LEN":       ("LIMITS_FOUND_REPORT_LEN", True),
+    "LIMITS_FOUND_TRAVEL_LEN":       ("LIMITS_FOUND_TRAVEL_LEN", True),
+    "LIMIT_FIND_OK":                 ("LIMIT_FIND_OK", True),
+    "LIMIT_FIND_NO_STALL":           ("LIMIT_FIND_NO_STALL", True),
+    "LIMIT_FIND_STRAYS":             ("LIMIT_FIND_STRAYS", True),
+    "LIMIT_FIND_UNSURE":             ("LIMIT_FIND_UNSURE", True),
+    "LIMIT_FIND_NO_ROOM":            ("LIMIT_FIND_NO_ROOM", True),
+    "LIMIT_FIND_STOPPED":            ("LIMIT_FIND_STOPPED", True),
+    # Every run at an end stop, for the PC's log.
+    "LIMIT_RUN_FAR":                 ("LIMIT_RUN_FAR", True),
+    "LIMIT_RUN_HOMING":              ("LIMIT_RUN_HOMING", True),
+    "LIMIT_RUN_PULSE":               ("LIMIT_RUN_PULSE", True),
+    "LIMIT_RUN_LEVEL_ONLY":          ("LIMIT_RUN_LEVEL_ONLY", True),
+    "LIMIT_RUN_SLOW_READS":          ("LIMIT_RUN_SLOW_READS", True),
+    "LIMIT_PULSE_MIN_US":            ("LIMIT_PULSE_MIN_US", True),
+    "LIMIT_RUN_LEN":                 ("LIMIT_RUN_LEN", True),
+    "LIMIT_RUN_TRACE_MAX":           ("LIMIT_RUN_TRACE_MAX", True),
+    # The find speeds: the mount holds a number to its range, and the app offers it.
+    "CONFIG_REPORT_FIND_SPEED_LEN":  ("CONFIG_REPORT_FIND_SPEED_LEN", True),
+    "FIND_SPEED_SLIDER_DEFAULT":     ("FIND_SPEED_SLIDER_DEFAULT", True),
+    "FIND_SPEED_SLIDER_MIN":         ("FIND_SPEED_SLIDER_MIN", True),
+    "FIND_SPEED_SLIDER_MAX":         ("FIND_SPEED_SLIDER_MAX", True),
+    "FIND_SPEED_ZOOM_DEFAULT":       ("FIND_SPEED_ZOOM_DEFAULT", True),
+    "FIND_SPEED_ZOOM_MIN":           ("FIND_SPEED_ZOOM_MIN", True),
+    "FIND_SPEED_ZOOM_MAX":           ("FIND_SPEED_ZOOM_MAX", True),
     "LIMIT_LEG_NOT_RUN":             ("LIMIT_LEG_NOT_RUN", True),
     "LIMIT_LEG_STALL":               ("LIMIT_LEG_STALL", True),
     "LIMIT_LEG_CAP":                 ("LIMIT_LEG_CAP", True),
@@ -423,7 +447,16 @@ def golden_cases(pyproto) -> dict[str, tuple[int, int, int, bytes]]:
                                 + struct.pack(">BIHHH", pyproto.LIMIT_LEG_STALL,
                                               0x00012345, 61, 0x0102, 42)
                                 + struct.pack(">BIHHH", pyproto.LIMIT_LEG_CAP,
-                                              38400, pyproto.LIMIT_SG_NONE, 40, 42)),
+                                              38400, pyproto.LIMIT_SG_NONE, 40, 42)
+                                + struct.pack(">BHBBBBHHH", pyproto.LIMIT_FIND_UNSURE, 3200,
+                                              4, 19, 3, 2, 0x0203, 0x0405, 0x0607)),
+        "find_run": (1, 0x2324, Cmd.FIND_RUN,
+                     struct.pack(">BBBBBBHHiiiiiHIIHHHHi", 3, 7,
+                                 pyproto.LIMIT_RUN_FAR | pyproto.LIMIT_RUN_PULSE,
+                                 pyproto.LF_RUN_LATE, pyproto.LIMIT_LEG_STALL, 2, 3200, 24,
+                                 -1500, 0x00012345, 18122, 18130, -640, 3, 0x00010203, 512, 9,
+                                 pyproto.LIMIT_SG_NONE, 61, 0x0102, -32)
+                     + bytes((i + 76) & 0xFF for i in range(180))),
         "calib_solved_miss": (5, 0x3132, Cmd.CALIB_PROMPT,
                               struct.pack(">Bhhhh", int(pyproto.CalibPrompt.SOLVED),
                                           13, -45, -150, 299)
@@ -633,9 +666,10 @@ def check_golden(pyproto):
 
         # A limit find's readings: the C-built message decodes to every field,
         # the 0xFFFF "no sample" arrives as None, and the same first 9 bytes on
-        # their own (older firmware) decode with no readings at all.
+        # their own (older firmware) decode with no readings at all.  The first 34,
+        # from firmware before a find touched every stop twice, have no result.
         lp = c_pkts["limits_found_report"][7:-2]
-        if len(lp) != pyproto.LIMITS_FOUND_REPORT_LEN:
+        if len(lp) != pyproto.LIMITS_FOUND_TRAVEL_LEN:
             fail("the C-built LIMITS_FOUND with readings is not the length Python expects")
         lf = pyproto.decode_limits_found(lp)
         rp = lf.report
@@ -646,9 +680,25 @@ def check_golden(pyproto):
                 or legs != [(pyproto.LIMIT_LEG_STALL, 0x00012345, 61, 0x0102, 42),
                             (pyproto.LIMIT_LEG_CAP, 38400, None, 40, 42)]):
             fail("decode_limits_found() misread the C-built readings")
+        if rp is not None and ((rp.result, rp.speed, rp.crossings, rp.runs, rp.late, rp.strays,
+                                rp.latest, rp.taken_off, rp.spread)
+                               != (pyproto.LIMIT_FIND_UNSURE, 3200, 4, 19, 3, 2, 0x0203, 0x0405, 0x0607)):
+            fail("decode_limits_found() misread what came of the C-built find")
         if pyproto.decode_limits_found(lp[:pyproto.LIMITS_FOUND_LEN]).report is not None:
             fail("decode_limits_found() invented readings for a 9-byte message")
+        before = pyproto.decode_limits_found(lp[:pyproto.LIMITS_FOUND_REPORT_LEN]).report
+        if before is None or before.legs != rp.legs or before.result is not None:
+            fail("decode_limits_found() mishandles the 34-byte message of older firmware")
         ok("limit-find readings verified on C bytes")
+        fr = pyproto.decode_find_run(c_pkts["find_run"][7:-2])
+        if ((int(fr.axis), fr.run, fr.far, fr.homing, fr.flags, fr.kind, fr.outcome, fr.crossing,
+             fr.speed, fr.trip, fr.start, fr.armed, fr.noticed, fr.stands, fr.past, fr.pulses,
+             fr.longest_us, fr.last_us, fr.blips, fr.sg_lowest, fr.sg_mean, fr.sg_lost, fr.trace_from)
+                != (3, 7, True, False, 5, pyproto.LF_RUN_LATE, pyproto.LIMIT_LEG_STALL, 2, 3200, 24,
+                    -1500, 0x00012345, 18122, 18130, -640, 3, 0x00010203, 512, 9, None, 61, 0x0102, -32)
+                or fr.trace != bytes((i + 76) & 0xFF for i in range(pyproto.LIMIT_RUN_TRACE_MAX))):
+            fail("decode_find_run() misread the C-built run")
+        ok("a run at an end stop verified on C bytes")
 
         # A subject's sighting miss on SOLVED: hundredths of a degree, rounded
         # to nearest by the C side, read back as degrees; the prompt itself

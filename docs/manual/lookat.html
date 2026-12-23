@@ -63,11 +63,12 @@
     offset. It does not matter what the camera happens to be aimed at; Ref zeroes
     wherever the head is standing.</p>
 
-    <div class="warn"><b>The reference is lost on every power cycle</b> It lives in
-    RAM, not in the mount's saved settings, so a reboot or a firmware flash clears
-    it — which is exactly when you are most likely to want to recalibrate. Set Ref
-    at the start of every session, and again after anyone repositions the head by
-    hand.</div>
+    <div class="warn"><b>The reference and the subjects are lost on every power
+    cycle</b> They live in RAM, not in the mount's saved settings, so a reboot or a
+    firmware flash clears them. That is on purpose: afterwards the mount cannot know
+    which way the head points, and an old subject would be aimed at wrongly. Set Ref
+    at the start of every session, then calibrate the subjects. Do both again after
+    anyone has moved the head by hand.</div>
 
     <div class="warn"><b>Both calibrating and moving are gated on it</b> Start a
     look-at move without a reference and the mount rejects it; every controller

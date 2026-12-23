@@ -93,6 +93,25 @@
 // from older firmware and reads a level rail in that case.
 // 79 since the slider end margin was added at [77..78], uint16 whole mm.
 #define CONFIG_REPORT_PAYLOAD_LEN  79
+// 83 with the slider's and the zoom's find speed at [79..80] and [81..82],
+// uint16.  A length of its own: the hub hands the display the first
+// CONFIG_REPORT_PAYLOAD_LEN of whatever comes, and takes nothing shorter.
+#define CONFIG_REPORT_FIND_SPEED_LEN  83
+
+// How fast an axis runs at its end stops, in a find and in a homing: slider in
+// mm/s, zoom in degrees of its motor a second, as in the speed presets.
+//
+// A setting for the same reason as the end margin above.  StallGuard reads the
+// load from the voltage the turning motor makes, so there is a speed below which
+// a stop looks much like free running, and which one that is depends on the
+// motor, its current and what it moves.  The defaults are what was compiled in
+// before, so a threshold found at that speed still holds.
+#define FIND_SPEED_SLIDER_DEFAULT  25
+#define FIND_SPEED_SLIDER_MIN      10
+#define FIND_SPEED_SLIDER_MAX      50
+#define FIND_SPEED_ZOOM_DEFAULT    180
+#define FIND_SPEED_ZOOM_MIN        90
+#define FIND_SPEED_ZOOM_MAX        900
 
 // How far the usable rail is held back from EACH stall, in whole millimetres.
 //
@@ -581,7 +600,12 @@ typedef enum : uint8_t {
     CMD_MOVE_REL         = 0x11,   // move relative to current position — same payload as CMD_GOTO (17 bytes)
     CMD_GET_CONFIG       = 0x12,   // request speed presets + orientation from mount (no payload)
     CMD_FIND_HOME        = 0x13,   // home one axis to its min end stop (1 byte: axis)
-    CMD_SET_STALL_THRESHOLD = 0x14, // set and persist StallGuard threshold (2 bytes: axis, threshold)
+    // Set and persist an axis's StallGuard threshold and, in two bytes more, its
+    // find speed (FIND_SPEED_*): axis(1) + threshold(1) [ + find_speed(2) ].
+    // CMD_FIND_LIMITS and CMD_FIND_HOME take the same two after their axis, and
+    // keep them too.  A sender that leaves the speed out leaves it alone, and a
+    // threshold of 0 does the same, so either can be set without the other.
+    CMD_SET_STALL_THRESHOLD = 0x14,
     CMD_GET_POSITION     = 0x15,   // request an immediate CMD_POSITION reply (no payload)
 
     // PC -> Mount  (v2 — look-at tracking)
@@ -628,6 +652,7 @@ typedef enum : uint8_t {
     CMD_STATE_REPORT     = 0x85,   // full state: 10 slots + active presets + limits
     CMD_CONFIG_REPORT    = 0x86,   // config: orientation(1) + speeds(72: 4PT+4SL+1ZM × 8B) + stall(2) = 75 bytes
     CMD_HOME_COMPLETE    = 0x87,   // homing finished (1 byte: axis)
+    CMD_FIND_RUN         = 0x88,   // one run at an end stop, for the PC's log: see LimitRunReport
 
     // Mount -> PC  (v2)
     CMD_SUBJECT_LIST     = 0x90,   // all subjects: 8 × SUBJECT_RECORD_LEN bytes (232B)
@@ -1777,21 +1802,39 @@ static inline uint16_t build_limits_found(uint8_t *buf, uint8_t mount_id,
 //   [0..8]    axis, min, max — as build_limits_found()
 //   [9]       the threshold the find used (the box's number, 0-255)
 //   [10..11]  microsteps per motor turn on this axis
-//   [12..22]  the home-end leg, then [23..33] the far-end leg, each:
-//     +0      outcome, LIMIT_LEG_*
-//     +1..4   steps travelled on the leg
-//     +5..6   lowest SG_RESULT sampled while moving, leaving out the last
-//             150 ms before the leg ended (see sg_readout.h); 0xFFFF = none
-//     +7..8   last SG_RESULT sampled while moving; 0xFFFF = none
+//   [12..22]  the runs at the home end, then [23..33] those at the far end:
+//     +0      outcome, LIMIT_LEG_*, of the last of them
+//     +1..4   steps travelled on the longest of them
+//     +5..6   lowest SG_RESULT while it moved freely, of all of them (see
+//             sg_readout.h); 0xFFFF = none
+//     +7..8   last SG_RESULT of the last of them; 0xFFFF = none
 //     +9..10  trip point: the chip calls a stall at SG_RESULT <= this
+// and since a find touches every stop twice and measures the travel more than
+// once (see limit_find.h), what came of that:
+//   [34]      LIMIT_FIND_*: it worked, or why there are no limits
+//   [35..36]  the speed of the runs, steps/s
+//   [37]      crossings from one stop to the other
+//   [38]      runs at a stop, in all
+//   [39]      touches that noticed their stop late
+//   [40]      stalls that were no stop
+//   [41..42]  the latest a stop was noticed, steps
+//   [43..44]  steps taken off the travel because of that
+//   [45..46]  how far apart the crossings came out, steps
 #define LIMIT_LEG_NOT_RUN        0    // the find ended before this leg
 #define LIMIT_LEG_STALL          1    // stopped by a stall: the end, or a stiff spot
 #define LIMIT_LEG_CAP            2    // went its whole travel cap with no stall
 #define LIMIT_LEG_TIMEOUT        3    // ran out of time with no stall
 #define LIMIT_SG_NONE            0xFFFF
+#define LIMIT_FIND_OK            0
+#define LIMIT_FIND_NO_STALL      1    // a run ended without one
+#define LIMIT_FIND_STRAYS        2    // it kept stalling where no stop is
+#define LIMIT_FIND_UNSURE        3    // stops noticed late and false ones: not told apart
+#define LIMIT_FIND_NO_ROOM       4    // hardly any travel: all of it margin, or no more than a run-up
+#define LIMIT_FIND_STOPPED       5    // stopped part-way, with the count no longer sure
 #define LIMITS_FOUND_LEN         9
 #define LIMIT_LEG_REPORT_LEN     11
 #define LIMITS_FOUND_REPORT_LEN  34
+#define LIMITS_FOUND_TRAVEL_LEN  47
 static_assert(LIMITS_FOUND_REPORT_LEN == LIMITS_FOUND_LEN + 3 + 2 * LIMIT_LEG_REPORT_LEN,
               "the readings are the 9 bytes, threshold + turn size, and two legs");
 
@@ -1807,13 +1850,17 @@ typedef struct {
     uint8_t        threshold;
     uint16_t       usteps_per_turn;
     LimitLegReport leg[2];  // [0] the home end (found first), [1] the far end
+    uint8_t        result;  // LIMIT_FIND_*
+    uint16_t       speed;   // steps/s
+    uint8_t        crossings, runs, late, strays;
+    uint16_t       latest, taken_off, spread;   // steps
 } LimitFindReport;
 
 static inline uint16_t build_limits_found_report(uint8_t *buf, uint8_t mount_id,
                                                  uint16_t seq, Axis axis,
                                                  int32_t min_s, int32_t max_s,
                                                  const LimitFindReport *r) {
-    uint8_t p[LIMITS_FOUND_REPORT_LEN];
+    uint8_t p[LIMITS_FOUND_TRAVEL_LEN];
     p[0] = (uint8_t)axis;
     write_be32(p + 1, (uint32_t)min_s);
     write_be32(p + 5, (uint32_t)max_s);
@@ -1827,8 +1874,92 @@ static inline uint16_t build_limits_found_report(uint8_t *buf, uint8_t mount_id,
         write_be16(q + 7, r->leg[i].sg_last);
         write_be16(q + 9, r->leg[i].trip);
     }
+    p[34] = r->result;
+    write_be16(p + 35, r->speed);
+    p[37] = r->crossings;
+    p[38] = r->runs;
+    p[39] = r->late;
+    p[40] = r->strays;
+    write_be16(p + 41, r->latest);
+    write_be16(p + 43, r->taken_off);
+    write_be16(p + 45, r->spread);
     return build_packet(buf, mount_id, seq, CMD_LIMITS_FOUND, p,
-                        LIMITS_FOUND_REPORT_LEN);
+                        LIMITS_FOUND_TRAVEL_LEN);
+}
+
+// ── CMD_FIND_RUN ─────────────────────────────────────────────────────────────
+// One run at an end stop, sent as it ends, in a find and in a homing alike.  For
+// the PC app's log: with these a threshold and a find speed can be chosen from
+// what the driver reported, on a mount nobody can get a cable to.  No client
+// needs one, and nothing is lost if one goes missing.
+//
+//   [0]       axis
+//   [1]       which run of this find it was, from 1
+//   [2]       flags, LIMIT_RUN_*
+//   [3]       what it was taken for: LfRun in limit_find.h, 0 = no stall
+//   [4]       outcome, LIMIT_LEG_*
+//   [5]       crossings begun
+//   [6..7]    speed, steps/s
+//   [8..9]    trip point: the chip calls a stall at SG_RESULT <= this
+//   [10..25]  the count, steps from the home stop, four int32: where it set
+//             off, where the stall pin was first looked at, where the stall was
+//             noticed, and where it then stood
+//   [26..29]  int32, how far past the last touch of this stop it was noticed
+//   [30..31]  times the stall pin went high while it was looked at; saturates
+//   [32..35]  the longest of those, and [36..39] the last, in microseconds
+//   [40..41]  times it went high for less than LIMIT_PULSE_MIN_US: no stall
+//   [42..43]  lowest SG_RESULT while it moved freely; 0xFFFF = none
+//   [44..45]  and the mean
+//   [46..47]  questions the driver did not answer
+//   [48..51]  the count at the first of the readings that follow
+//   [52..]    the newest readings, oldest first, one byte for each full step (32
+//             steps of the count), up to LIMIT_RUN_TRACE_MAX: SG_RESULT / 2, or
+//             255 where there was none
+#define LIMIT_RUN_FAR            0x01   // at the far stop; clear: at the home stop
+#define LIMIT_RUN_HOMING         0x02   // a homing; clear: a find
+#define LIMIT_RUN_PULSE          0x04   // the pin was low again when the loop looked
+#define LIMIT_RUN_LEVEL_ONLY     0x08   // from here on only a pin still high counts
+#define LIMIT_RUN_SLOW_READS     0x10   // readings by the driver library, 50 ms apart
+#define LIMIT_PULSE_MIN_US       20
+#define LIMIT_RUN_LEN            52
+#define LIMIT_RUN_TRACE_MAX      180    // LIMIT_RUN_LEN + this = CMD_SUBJECT_LIST's 232 bytes
+
+typedef struct {
+    uint8_t  axis, run, flags, kind, outcome, crossing;
+    uint16_t speed, trip;
+    int32_t  from, armed, noticed, stands, past;
+    uint16_t pulses;
+    uint32_t longest_us, last_us;
+    uint16_t blips;
+    uint16_t sg_lowest, sg_mean, sg_lost;
+    int32_t  trace_from;
+    uint8_t  n_trace;
+    uint8_t  trace[LIMIT_RUN_TRACE_MAX];
+} LimitRunReport;
+
+static inline uint16_t build_find_run(uint8_t *buf, uint8_t mount_id, uint16_t seq,
+                                      const LimitRunReport *r) {
+    uint8_t p[LIMIT_RUN_LEN + LIMIT_RUN_TRACE_MAX];
+    p[0] = r->axis;  p[1] = r->run;     p[2] = r->flags;
+    p[3] = r->kind;  p[4] = r->outcome; p[5] = r->crossing;
+    write_be16(p + 6,  r->speed);
+    write_be16(p + 8,  r->trip);
+    write_be32(p + 10, (uint32_t)r->from);
+    write_be32(p + 14, (uint32_t)r->armed);
+    write_be32(p + 18, (uint32_t)r->noticed);
+    write_be32(p + 22, (uint32_t)r->stands);
+    write_be32(p + 26, (uint32_t)r->past);
+    write_be16(p + 30, r->pulses);
+    write_be32(p + 32, r->longest_us);
+    write_be32(p + 36, r->last_us);
+    write_be16(p + 40, r->blips);
+    write_be16(p + 42, r->sg_lowest);
+    write_be16(p + 44, r->sg_mean);
+    write_be16(p + 46, r->sg_lost);
+    write_be32(p + 48, (uint32_t)r->trace_from);
+    const uint8_t n = r->n_trace < LIMIT_RUN_TRACE_MAX ? r->n_trace : LIMIT_RUN_TRACE_MAX;
+    memcpy(p + LIMIT_RUN_LEN, r->trace, n);
+    return build_packet(buf, mount_id, seq, CMD_FIND_RUN, p, (uint8_t)(LIMIT_RUN_LEN + n));
 }
 
 static inline uint16_t build_pong(uint8_t *buf, uint8_t mount_id,

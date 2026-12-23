@@ -19,8 +19,9 @@ threshold that worked:
      failure too, where it used to be recorded as the end.
 
 The PC side is driven rather than read: the config dialog and the Find Limits
-dialog are built and asked what they show.  The firmware side can only be read
-here, so those checks pin the shape that makes it true.
+dialog are built and asked what they show.  Of the firmware this only reads the
+sketch, which cannot be run here; what the motion code does is measured by the
+tests named below.
 
 Run directly, or via tools/run_tests.sh with the rest.
 """
@@ -40,12 +41,6 @@ def body(src, signature):
     """The text of one function, from its signature to its closing brace."""
     start = src.index(signature)
     return src[start:src.index("\n}\n", start)]
-
-
-def block(src, label):
-    """One case of a switch, up to its break."""
-    start = src.index(label)
-    return src[start:src.index("break;", start)]
 
 
 from PyQt6.QtWidgets import QApplication, QGroupBox
@@ -117,22 +112,13 @@ assert "higher = MORE sensitive" in doc.splitlines()[0], \
     f"MountMotion.h's setStallThreshold comment reads {doc.splitlines()[0]!r}"
 print("   MountMotion.h says the same                            OK")
 
-# ---- 2. the serial readout shows the chip's trip point ----------------------
-print("\n2. the Teensy's readout:")
-lf = body(CPP, "void MountMotion::_updateLimitFind()")
-assert "_stall_threshold[idx] * 2" not in lf, \
-    "the readout still prints the box's threshold doubled — five times the real\n" \
-    "    trip point on the zoom, which divides it by 5 first"
-assert re.search(r"trip\s*=\s*\(uint16_t\)_lf_sgthrs \* 2;", lf), \
-    "the readout's trip point is not the value written to the chip, doubled"
-apply = body(CPP, "void MountMotion::_applyStallThreshold(")
-assert "_tmc[idx]->SGTHRS(_lf_sgthrs);" in apply, \
-    "_lf_sgthrs is not the value written to SGTHRS, so the readout can disagree\n" \
-    "    with the chip"
-print("   prints 2 x the SGTHRS actually in the chip              OK")
-
-# ---- 3. a find that never stalls gives up, and says so ----------------------
-print("\n3. a find that sees no stall:")
+# ---- 2. a find that never stalls gives up, and says so ----------------------
+# That it does, at the zoom's travel cap or the time limit, comes to rest, puts the
+# driver back to its full current and has no limits, is measured on the mount's own
+# code by test_limit_find_run.py; a Stop in the middle by test_limit_find_late.py;
+# and that the trip point the PC is told is the chip's by
+# test_stall_tilt_compensation.py.  The sketch cannot be run here, only read.
+print("\n2. a find that sees no stall:")
 caps = re.search(r"LIMIT_FIND_MAX_TURNS\[4\]\s*=\s*\{([^}]*)\}", CPP)
 assert caps, "LIMIT_FIND_MAX_TURNS is gone"
 turns = [float(x.strip().rstrip("f")) for x in caps.group(1).split(",")]
@@ -142,37 +128,6 @@ assert 0 < zoom_cap <= 10, \
     "    over ten is minutes of grinding at find speed"
 assert turns[2] == 0, "the slider has gained a travel cap — deliberately?"
 print(f"   the zoom gives up after {zoom_cap:g} motor turns              OK")
-
-begin = body(CPP, "void MountMotion::_beginLimitSeek(")
-assert "10000000L" not in begin and "_limitSeekTarget(axis, go_positive)" in begin, \
-    "the first leg is not sent to its capped target"
-assert "_lf_failed   = false;" in begin, \
-    "a new find does not clear the last one's failure"
-backoff = block(lf, "case LimitFindState::BACKING_OFF_MIN:")
-assert "10000000L" not in backoff and "_limitSeekTarget(ax, go_max_positive)" in backoff, \
-    "the second leg is not sent to its capped target"
-print("   both legs are sent no further than the cap             OK")
-
-assert "bool gave_up = !stalled && (timed_out || !_stepper[idx]->isMoving);" in lf, \
-    "a leg that stops without a stall, or times out, is no longer 'gave up'"
-for leg in ("MOVING_TO_MIN", "MOVING_TO_MAX"):
-    b = block(lf, f"case LimitFindState::{leg}:")
-    assert re.search(r"if \(gave_up\) \{\s*_abandonLimitFind\(\);\s*\} else if \(stalled\) \{", b), \
-        f"the {leg} leg does not abandon the find when it gave up — a timeout\n" \
-        "    used to be recorded as the end, wherever the axis happened to be"
-    found = "setPosition(0)" if leg == "MOVING_TO_MIN" else "_lf_min ="
-    assert b.index("_abandonLimitFind();") < b.index(found), \
-        f"the {leg} leg records an end before deciding whether it found one"
-print("   no stall -> no end recorded, on either leg              OK")
-
-ab = body(CPP, "void MountMotion::_abandonLimitFind()")
-for want, why in (("_limits_set[idx] = false;", "the old limits survive a failed find"),
-                  ("_lf_failed   = true;", "the failure is not flagged for the callbacks"),
-                  ("_lf_cb(ax, 0, 0);", "the app is not told the limits are gone"),
-                  ("_restoreDriverAfterFind(ax);", "the driver is left on find current"),
-                  ("_state       = STATE_IDLE;", "the mount is left in FINDING_LIMITS")):
-    assert want in ab, f"_abandonLimitFind: {why}"
-print("   it clears the limits and reports 0/0                   OK")
 
 found_cb = body(INO, "static void on_limits_found(")
 fail_at  = found_cb.index("if (mount.limitFindFailed())")
@@ -187,13 +142,8 @@ assert home_cb.index("send_limits_gone") < home_cb.index("CMD_HOME_COMPLETE"), \
     "HOME_COMPLETE goes before the failure, so the display re-enables first"
 print("   EEPROM forgets them too, and a failed home says so     OK")
 
-estop = body(CPP, "void MountMotion::emergencyStop()")
-assert "_restoreDriverAfterFind(_lf_axis);" in estop, \
-    "a find cancelled from the app leaves the axis on its reduced find current"
-print("   Stop mid-find puts the full current back               OK")
-
-# ---- 4. and the app shows it as a failure -----------------------------------
-print("\n4. what the PC shows:")
+# ---- 3. and the app shows it as a failure -----------------------------------
+print("\n3. what the PC shows:")
 from ui.dialogs.find_limits_dialog import FindLimitsDialog
 
 
@@ -206,7 +156,8 @@ class _FSt:
 
 
 class _FMM(QObject):
-    limits_found = pyqtSignal(int, int, int, int)
+    limits_found      = pyqtSignal(int, int, int, int)
+    find_run_received = pyqtSignal(int, object)
     def send_find_limits(self, *a): pass
     def send_e_stop(self, *a): pass
     def state(self, m): return _FSt()

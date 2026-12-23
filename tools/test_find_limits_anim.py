@@ -8,8 +8,9 @@ the frame.
   1. Each axis has its own picture, both on the same frames, timing and colours.
   2. Frame by frame the zoom's goes in: a longer lens, a narrower angle, a bigger
      person, and the two at the sides leave the picture.
-  3. It moves while the mount does, and stops where the lens is: zoomed in after a
-     find, whose far end comes second.
+  3. It moves while the mount does, from the end the mount says it is at, and stops
+     where the lens is: at the home end after a find, and at the far one after a find
+     by firmware from before 2026-12-23, which ended there.
 
 Run directly, or via tools/run_tests.sh with the rest.
 """
@@ -23,7 +24,8 @@ from PyQt6.QtWidgets import QApplication
 from PyQt6.QtCore import QObject, pyqtSignal
 from PyQt6.QtGui import QImage
 
-from comms.protocol import Axis
+from comms.protocol import (Axis, LimitFindReport, LimitLegReport, LimitRunReport, LF_RUN_ARRIVED,
+                            LF_RUN_AGREES, LIMIT_FIND_OK, LIMIT_LEG_STALL, LIMIT_RUN_FAR)
 
 app = QApplication.instance() or QApplication([])
 from ui.dialogs.find_limits_dialog import FindLimitsDialog
@@ -37,10 +39,12 @@ class _St:
 
 
 class _MM(QObject):
-    limits_found = pyqtSignal(int, int, int, int)
+    limits_found      = pyqtSignal(int, int, int, int)
+    find_run_received = pyqtSignal(int, object)
+    def __init__(self): super().__init__(); self.st = _St()
     def send_find_limits(self, *a): pass
     def send_e_stop(self, *a): pass
-    def state(self, m): return _St()
+    def state(self, m): return self.st
 
 
 def popup(axis):
@@ -110,15 +114,28 @@ for _ in range(2 * FAR):
     a._tick()
     seen.append(a._frame)
 assert seen == [*range(FAR + 1), *range(FAR - 1, -1, -1)], f"not in and out again, a frame at a time: {seen}"
-d._mm.limits_found.emit(1, int(Axis.ZOOM), -17649, -400)
-shown = set(pixels(a, 568).values())
-assert not a._timer.isActive() and a._frame == FAR, f"after a find the lens is zoomed in, and the picture at frame {a._frame}"
-assert MOVING not in shown and REST in shown, "it is still in the colour of something moving"
+leg = LimitLegReport(LIMIT_LEG_STALL, 18122, 30, 12, 24)
+for firmware, report, end in (("older firmware, without readings", None, FAR),
+                              ("older firmware", LimitFindReport(60, 6400, [leg, leg]), FAR),
+                              ("this one", LimitFindReport(60, 6400, [leg, leg], result=LIMIT_FIND_OK), 0)):
+    d._running = True; a.start(forward=True); a._tick()
+    d._mm.st.last_limit_find = report
+    d._mm.limits_found.emit(1, int(Axis.ZOOM), -17649, -400)
+    shown = set(pixels(a, 568).values())
+    assert not a._timer.isActive() and a._frame == end, f"{firmware}: a find leaves the lens at frame {end}, and the picture at {a._frame}"
+    assert MOVING not in shown and REST in shown, f"{firmware}: it is still in the colour of something moving"
+# Every run at an end says where the lens is, and that it is about to leave there.
+d._start()
+for _ in range(3): a._tick()
+for far, kind in ((False, LF_RUN_ARRIVED), (True, LF_RUN_ARRIVED), (True, LF_RUN_AGREES), (False, LF_RUN_AGREES)):
+    d._mm.find_run_received.emit(1, LimitRunReport(Axis.ZOOM, 1, LIMIT_RUN_FAR if far else 0, kind, LIMIT_LEG_STALL, *[0] * 16, b""))
+    assert a._timer.isActive() and (a._frame, a._step) == ((FAR, -1) if far else (0, 1)), \
+        f"the mount is at its {'far' if far else 'home'} end, the picture at frame {a._frame}, going {'out' if a._step > 0 else 'back'}"
 for name, end in (("no end found", lambda: d._mm.limits_found.emit(1, int(Axis.ZOOM), 0, 0)),
                   ("Stop", d._on_action), ("no answer", d._on_timeout), ("closed", d.close)):
     d._start()
     end()
     assert not a._timer.isActive(), f"{name}: it goes on moving"
-print("   in and out while it looks, zoomed in when it is done        OK")
+print("   in and out while it looks, and where the lens is after      OK")
 
 print("\nALL CHECKS PASSED")

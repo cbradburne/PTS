@@ -62,6 +62,16 @@ STATE_REPORT_PAYLOAD_LEN = 182   # 10 slots × 16 bytes + 22 bytes metadata
 # 75 and 77 from older firmware. check_protocol.py holds this equal to the C
 # header, which is the point of naming it here at all.
 CONFIG_REPORT_PAYLOAD_LEN    = 79
+# 83 with the find speeds at [79..82].  A length of its own: see the C header.
+CONFIG_REPORT_FIND_SPEED_LEN = 83
+# How fast an axis runs at its end stops in a find and a homing: slider mm/s,
+# zoom motor degrees/s.
+FIND_SPEED_SLIDER_DEFAULT = 25
+FIND_SPEED_SLIDER_MIN     = 10
+FIND_SPEED_SLIDER_MAX     = 50
+FIND_SPEED_ZOOM_DEFAULT   = 180
+FIND_SPEED_ZOOM_MIN       = 90
+FIND_SPEED_ZOOM_MAX       = 900
 SLIDER_END_MARGIN_MM_DEFAULT = 30
 SLIDER_END_MARGIN_MM_MIN     = 3
 SLIDER_END_MARGIN_MM_MAX     = 200
@@ -71,17 +81,43 @@ SAVE_SPEEDS_PAYLOAD_LEN  = 72    # (4 PT + 4 SL + 1 ZM) × 8 bytes
 NUM_SLOTS = 10
 
 # CMD_LIMITS_FOUND's readings, appended to its 9 bytes since 2026-11-09: what
-# the find measured on each leg, for the Find Limits dialog.  Layout in
+# the find measured at each end, for the Find Limits dialog.  Layout in
 # shared/protocol.h; check_protocol.py holds these equal to it and decodes a
-# C-built message.  A 9-byte LIMITS_FOUND is older firmware, with none.
+# C-built message.  9 bytes are older firmware, with none, and 34 firmware from
+# before a find touched every stop twice (2026-12-23).
 LIMITS_FOUND_LEN         = 9
 LIMIT_LEG_REPORT_LEN     = 11
 LIMITS_FOUND_REPORT_LEN  = 34
+LIMITS_FOUND_TRAVEL_LEN  = 47
 LIMIT_LEG_NOT_RUN        = 0     # the find ended before this leg
 LIMIT_LEG_STALL          = 1     # stopped by a stall: the end, or a stiff spot
 LIMIT_LEG_CAP            = 2     # went its whole travel cap with no stall
 LIMIT_LEG_TIMEOUT        = 3     # ran out of time with no stall
 LIMIT_SG_NONE            = 0xFFFF
+LIMIT_FIND_OK            = 0
+LIMIT_FIND_NO_STALL      = 1     # a run ended without one
+LIMIT_FIND_STRAYS        = 2     # it kept stalling where no stop is
+LIMIT_FIND_UNSURE        = 3     # stops noticed late and false ones: not told apart
+LIMIT_FIND_NO_ROOM       = 4     # hardly any travel: all of it margin, or no more than a run-up
+LIMIT_FIND_STOPPED       = 5     # stopped part-way
+
+# CMD_FIND_RUN: one run at an end stop, for the log.  Flags, and its length ahead
+# of the trace.
+LIMIT_RUN_FAR            = 0x01  # at the far stop; clear: at the home stop
+LIMIT_RUN_HOMING         = 0x02  # a homing; clear: a find
+LIMIT_RUN_PULSE          = 0x04  # the pin was low again when the loop looked
+LIMIT_RUN_LEVEL_ONLY     = 0x08  # from here on only a pin still high counts
+LIMIT_RUN_SLOW_READS     = 0x10  # readings by the driver library, 50 ms apart
+LIMIT_PULSE_MIN_US       = 20
+LIMIT_RUN_LEN            = 52
+LIMIT_RUN_TRACE_MAX      = 180
+LIMIT_RUN_TRACE_STEPS    = 32    # one reading for each full step
+# What a run was taken for (LfRun in shared/limit_find.h); 0 = no stall.
+LF_RUN_ARRIVED = 1               # the first time this stop is noticed
+LF_RUN_AGREES  = 2               # where it was the last time
+LF_RUN_LATE    = 3               # past that, and no further than a late driver goes
+LF_RUN_PASSED  = 4               # so far past that the last one was no stop
+LF_RUN_SHORT   = 5               # before it: a stall on the way
 
 # CALIB_SOLVED's tail since 2026-11-18: how far the subject's two sightings
 # missed its solved point, which the Teensy now puts back into the aim.
@@ -123,7 +159,7 @@ class Cmd(IntEnum):
     MOVE_REL          = 0x11   # move relative to current position — same payload as GOTO (17 bytes)
     GET_CONFIG        = 0x12   # request speed presets + orientation from mount (no payload)
     FIND_HOME             = 0x13   # home one axis to its min end stop (1 byte: axis)
-    SET_STALL_THRESHOLD   = 0x14   # set + persist StallGuard threshold (2 bytes: axis, threshold)
+    SET_STALL_THRESHOLD   = 0x14   # set + persist StallGuard threshold and find speed (axis, threshold [, speed u16])
     GET_POSITION          = 0x15   # request an immediate POSITION reply (no payload)
 
     # PC → Mount  (v2 — look-at tracking)
@@ -150,6 +186,7 @@ class Cmd(IntEnum):
     STATE_REPORT      = 0x85   # full state: 10 slots + active presets + limits
     CONFIG_REPORT     = 0x86   # config: orientation flags + 9 speed presets (73 bytes)
     HOME_COMPLETE     = 0x87   # homing finished (1 byte: axis)
+    FIND_RUN          = 0x88   # one run at an end stop, for the log: decode_find_run()
 
     # Mount → PC  (v2)
     SUBJECT_LIST      = 0x90   # all subjects: 8 × SUBJECT_RECORD_LEN bytes (232B)
@@ -555,12 +592,14 @@ def encode_set_limits(axis: Axis, min_steps: int, max_steps: int) -> bytes:
     return struct.pack(">Bii", int(axis), min_steps, max_steps)
 
 
-def encode_find_limits(axis: Axis, stall_threshold: int = 80) -> bytes:
-    return struct.pack(">BB", int(axis), max(1, min(255, stall_threshold)))
-
-
-def encode_find_home(axis: Axis, stall_threshold: int = 80) -> bytes:
-    return struct.pack(">BB", int(axis), max(1, min(255, stall_threshold)))
+def encode_find_settings(axis: Axis, stall_threshold: int = 80,
+                         find_speed: Optional[int] = None) -> bytes:
+    """What FIND_LIMITS, FIND_HOME and SET_STALL_THRESHOLD all carry.  Without a
+    find speed the mount keeps the one it has."""
+    p = struct.pack(">BB", int(axis), max(1, min(255, stall_threshold)))
+    if find_speed is not None:
+        p += struct.pack(">H", max(0, min(0xFFFF, int(find_speed))))
+    return p
 
 
 def encode_set_orientation(pan_invert: bool, slider_invert: bool,
@@ -663,10 +702,10 @@ class StateReportPayload:
 
 @dataclass
 class LimitLegReport:
-    """One leg of a limit find, as the mount measured it."""
+    """One end of a limit find, as the mount measured it."""
     outcome:   int            # LIMIT_LEG_*
     travelled: int            # steps
-    sg_lowest: Optional[int]  # lowest SG_RESULT while moving, last 150 ms left out
+    sg_lowest: Optional[int]  # lowest SG_RESULT while moving, the approach left out
     sg_last:   Optional[int]  # last SG_RESULT while moving
     trip:      int            # the driver calls a stall at SG_RESULT <= this
 
@@ -676,6 +715,16 @@ class LimitFindReport:
     threshold:       int      # the box's number the find ran with
     usteps_per_turn: int
     legs:            list     # [home end, far end], LimitLegReport each
+    # Since 2026-12-23; None from firmware before.
+    result:          Optional[int] = None   # LIMIT_FIND_*
+    speed:           int = 0  # of the runs, steps/s
+    crossings:       int = 0  # from one stop to the other
+    runs:            int = 0  # at a stop, in all
+    late:            int = 0  # touches that noticed their stop late
+    strays:          int = 0  # stalls that were no stop
+    latest:          int = 0  # the latest a stop was noticed, steps
+    taken_off:       int = 0  # steps taken off the travel because of that
+    spread:          int = 0  # how far apart the crossings came out, steps
 
     @property
     def both_stalled(self) -> bool:
@@ -683,6 +732,42 @@ class LimitFindReport:
         close together that nothing was left between the end margins: the find
         stopped too soon, where any other find with no limits never stopped."""
         return all(leg.outcome == LIMIT_LEG_STALL for leg in self.legs)
+
+
+@dataclass
+class LimitRunReport:
+    """One run at an end stop (CMD_FIND_RUN).  Places are steps from the home
+    stop, counted towards the far one."""
+    axis:       Axis
+    run:        int            # which one of this find, from 1
+    flags:      int            # LIMIT_RUN_*
+    kind:       int            # LF_RUN_*, 0 = no stall
+    outcome:    int            # LIMIT_LEG_*
+    crossing:   int            # crossings begun
+    speed:      int            # steps/s
+    trip:       int            # the driver calls a stall at SG_RESULT <= this
+    start:      int            # where it set off
+    armed:      int            # where the stall pin was first looked at
+    noticed:    int            # where the stall was noticed
+    stands:     int            # where it then stood
+    past:       int            # how far past the last touch of this stop
+    pulses:     int            # times the pin went high while it was looked at
+    longest_us: int
+    last_us:    int
+    blips:      int            # times it went high for less than LIMIT_PULSE_MIN_US
+    sg_lowest:  Optional[int]  # while it moved freely
+    sg_mean:    Optional[int]
+    sg_lost:    int            # questions the driver did not answer
+    trace_from: int            # the place of the first reading in the trace
+    trace:      bytes          # SG_RESULT / 2 for each full step, 255 = none
+
+    @property
+    def far(self) -> bool:
+        return bool(self.flags & LIMIT_RUN_FAR)
+
+    @property
+    def homing(self) -> bool:
+        return bool(self.flags & LIMIT_RUN_HOMING)
 
 
 @dataclass
@@ -798,7 +883,7 @@ def decode_state_report(payload: bytes) -> StateReportPayload:
 
 @dataclass
 class ConfigReportPayload:
-    """Decoded CMD_CONFIG_REPORT (75-byte payload)."""
+    """Decoded CMD_CONFIG_REPORT."""
     pan_invert:    bool
     tilt_invert:   bool
     slider_invert: bool
@@ -817,11 +902,15 @@ class ConfigReportPayload:
     # How far the usable rail is held back from EACH stall, whole mm. 0 = the
     # mount is on firmware from before the field existed.
     slider_end_margin_mm: int = 0
+    # How fast a find runs at the end stops: slider mm/s, zoom motor degrees/s.
+    # 0 = firmware from before it was a setting.
+    find_speed_slider: int = 0
+    find_speed_zoom:   int = 0
 
 
 def decode_config_report(payload: bytes) -> ConfigReportPayload:
     """
-    Decode CMD_CONFIG_REPORT (75-byte payload, 73-byte accepted for old firmware).
+    Decode CMD_CONFIG_REPORT (83-byte payload; 73 and up accepted for old firmware).
     Layout:
       [0]       orientation flags (bit0=pan_inv, bit1=slider_inv, bit2=has_slider, bit3=zoom_inv, bit4=lanc_zoom, bit5=tilt_inv)
       [1..32]   4 × PT preset: uint32 max_speed + uint32 accel (presets 1-4)
@@ -830,6 +919,8 @@ def decode_config_report(payload: bytes) -> ConfigReportPayload:
       [73]      stall_threshold[AXIS_SLIDER]
       [74]      stall_threshold[AXIS_ZOOM]
       [75..76]  slider tilt, int16, TENTHS of a degree, signed (0 = level)
+      [77..78]  slider end margin, uint16, mm
+      [79..82]  find speed, uint16: slider mm/s, zoom degrees/s
 
     Older firmware sends 73 or 75 bytes; the tilt then reads 0, which is a level
     rail and the behaviour those versions already had.
@@ -864,8 +955,12 @@ def decode_config_report(payload: bytes) -> ConfigReportPayload:
     # whatever it already had rather than showing a rail with no margin.
     slider_end_margin_mm = (struct.unpack(">H", payload[77:79])[0]
                             if len(payload) >= 79 else 0)
+    find_slider, find_zoom = (struct.unpack(">HH", payload[79:83])
+                              if len(payload) >= CONFIG_REPORT_FIND_SPEED_LEN else (0, 0))
 
     return ConfigReportPayload(
+        find_speed_slider=find_slider,
+        find_speed_zoom=find_zoom,
         slider_tilt_deg=slider_tilt_deg,
         slider_end_margin_mm=slider_end_margin_mm,
         pan_invert=pan_invert,
@@ -899,8 +994,28 @@ def decode_limits_found(payload: bytes) -> LimitsFoundPayload:
                 sg_last=None if last == LIMIT_SG_NONE else last,
                 trip=trip))
         report = LimitFindReport(threshold=threshold, usteps_per_turn=per_turn, legs=legs)
+        if len(payload) >= LIMITS_FOUND_TRAVEL_LEN:
+            (report.result, report.speed, report.crossings, report.runs, report.late,
+             report.strays, report.latest, report.taken_off, report.spread) = struct.unpack(
+                ">BHBBBBHHH", payload[LIMITS_FOUND_REPORT_LEN:LIMITS_FOUND_TRAVEL_LEN])
     return LimitsFoundPayload(axis=Axis(axis_raw), min_steps=min_steps,
                               max_steps=max_steps, report=report)
+
+
+def decode_find_run(payload: bytes) -> LimitRunReport:
+    if len(payload) < LIMIT_RUN_LEN:
+        raise ParseError(f"FIND_RUN payload too short: {len(payload)}")
+    (axis, run, flags, kind, outcome, crossing, speed, trip, start, armed, noticed,
+     stands, past, pulses, longest_us, last_us, blips, lowest, mean, lost,
+     trace_from) = struct.unpack(">BBBBBBHHiiiiiHIIHHHHi", payload[:LIMIT_RUN_LEN])
+    return LimitRunReport(
+        axis=Axis(axis), run=run, flags=flags, kind=kind, outcome=outcome,
+        crossing=crossing, speed=speed, trip=trip, start=start, armed=armed,
+        noticed=noticed, stands=stands, past=past, pulses=pulses,
+        longest_us=longest_us, last_us=last_us, blips=blips,
+        sg_lowest=None if lowest == LIMIT_SG_NONE else lowest,
+        sg_mean=None if mean == LIMIT_SG_NONE else mean,
+        sg_lost=lost, trace_from=trace_from, trace=bytes(payload[LIMIT_RUN_LEN:]))
 
 
 def decode_home_complete(payload: bytes) -> Axis:
@@ -1119,15 +1234,20 @@ def pkt_set_speed_preset(mount_id: int, axis_group: AxisGroup, preset: int,
 def pkt_set_limits(mount_id: int, axis: Axis, min_steps: int, max_steps: int) -> bytes:
     return build_packet(mount_id, Cmd.SET_LIMITS, encode_set_limits(axis, min_steps, max_steps))
 
-def pkt_find_limits(mount_id: int, axis: Axis, stall_threshold: int = 80) -> bytes:
-    return build_packet(mount_id, Cmd.FIND_LIMITS, encode_find_limits(axis, stall_threshold))
+def pkt_find_limits(mount_id: int, axis: Axis, stall_threshold: int = 80,
+                    find_speed: Optional[int] = None) -> bytes:
+    return build_packet(mount_id, Cmd.FIND_LIMITS,
+                        encode_find_settings(axis, stall_threshold, find_speed))
 
-def pkt_find_home(mount_id: int, axis: Axis, stall_threshold: int = 80) -> bytes:
-    return build_packet(mount_id, Cmd.FIND_HOME, encode_find_home(axis, stall_threshold))
+def pkt_find_home(mount_id: int, axis: Axis, stall_threshold: int = 80,
+                  find_speed: Optional[int] = None) -> bytes:
+    return build_packet(mount_id, Cmd.FIND_HOME,
+                        encode_find_settings(axis, stall_threshold, find_speed))
 
-def pkt_set_stall_threshold(mount_id: int, axis: Axis, threshold: int) -> bytes:
+def pkt_set_stall_threshold(mount_id: int, axis: Axis, threshold: int,
+                            find_speed: Optional[int] = None) -> bytes:
     return build_packet(mount_id, Cmd.SET_STALL_THRESHOLD,
-                        struct.pack(">BB", int(axis), max(1, min(255, threshold))))
+                        encode_find_settings(axis, threshold, find_speed))
 
 def pkt_set_orientation(mount_id: int, pan_invert: bool, slider_invert: bool,
                         has_slider: bool = True,

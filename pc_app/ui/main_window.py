@@ -40,12 +40,14 @@ from .widgets.slider_travel_anim import SliderTravelAnim
 from .dialogs.config_dialog import ConfigDialog
 from . import virtual_keyboard
 from . import ui_scale
+from comms import limit_find
 from comms.bridge import Bridge
 from comms.mount_manager import MountManager
 from comms.protocol import (TARGET_SLOT_LA_MIN, TARGET_SLOT_LA_MAX,
                             SLOT_LA_LEFT_END, SLOT_LA_RIGHT_END)
 from comms.protocol import MountState, MountFlag, Axis
 from comms.protocol import STATUS_RUN_POSITIONS, STATUS_RUN_LOOK_AT
+from comms.protocol import LIMIT_FIND_STOPPED
 from config.mount_config import AppConfig, save_config
 from config.position_store import PositionStore
 from motion.joystick import JoystickHandler
@@ -1231,25 +1233,23 @@ class MainWindow(QMainWindow):
                          min_steps: int, max_steps: int) -> None:
         mc = self._config.mount(mount_id)
         name = 'Slider' if axis == int(Axis.SLIDER) else 'Zoom'
+        rep  = self._mm.state(mount_id).last_limit_find
         if min_steps == 0 and max_steps == 0:
-            # The find (or a home) found no end stop: it ran out of travel or
-            # time without a stall, and the mount cleared the axis's limits.
-            # 0/0 is "no limits" everywhere, so record them as unknown rather
-            # than as a range from 0 to 0.
+            # The find (or a home) ended without knowing where the ends are, and
+            # the mount cleared the axis's limits.  0/0 is "no limits" everywhere,
+            # so record them as unknown rather than as a range from 0 to 0.
             if axis == int(Axis.SLIDER):
                 mc.slider_min = mc.slider_max = None
             elif axis == int(Axis.ZOOM):
                 mc.zoom_min = mc.zoom_max = None
             save_config(self._config)
-            rep = self._mm.state(mount_id).last_limit_find
-            if rep is not None and rep.both_stalled:
-                self._status_label.setText(
-                    f"Cam {mount_id} {name}: stopped too soon — limits cleared. "
-                    "Lower the StallGuard threshold.")
-                return
             self._status_label.setText(
-                f"Cam {mount_id} {name}: no end stop found — limits cleared. "
-                "If it ran into its end, raise the StallGuard threshold.")
+                f"Cam {mount_id} {name}: {limit_find.no_limits_short(axis, rep)}")
+            return
+        if limit_find.result_of(rep, no_limits=False) == LIMIT_FIND_STOPPED:
+            # Broken off in time: these are the limits it had.
+            self._status_label.setText(
+                f"Cam {mount_id} {name}: find stopped — the limits are as they were.")
             return
         if axis == int(Axis.SLIDER):
             mc.slider_min = min_steps

@@ -92,9 +92,10 @@
 
     <div class="note"><b>Pan and tilt are continuous</b> They have no hardware end
     stops, so on power-up the mount doesn't know their absolute angle. That's fine
-    for jogging and for storing/recalling positions. It only matters for
-    <a href="lookat.html">look-at tracking</a>, which needs a once-per-session
-    <strong>Set Ref</strong> — covered on that page.</div>
+    for jogging, and for storing and recalling positions until the power goes: after
+    that the stored positions are gone too, on purpose, since they would point
+    somewhere else. <a href="lookat.html">Look-at tracking</a> does need the angle,
+    from a once-per-session <strong>Set Ref</strong> — covered on that page.</div>
 
     <h2>The mount screen</h2>
     <p>The bridge board carries a <strong>1.75″ round AMOLED touchscreen</strong>.
@@ -138,8 +139,9 @@
     <p>The slider and zoom need to know where their travel ends are before stored
     positions mean anything. This is <strong>homing</strong>, and it uses
     <strong>StallGuard</strong> sensorless load detection built into the TMC2209
-    drivers — the mount drives the axis gently until it feels the end stop, then
-    zeroes there. <strong>No limit switches are fitted or needed.</strong></p>
+    drivers — the mount drives the axis gently until it feels the end stop, touches
+    it once more to make sure, then zeroes there. <strong>No limit switches are
+    fitted or needed.</strong></p>
     <ul>
       <li><strong>Slider</strong> and <strong>zoom</strong> are homed from
       <strong>Config → Homing &amp; Reference</strong> in the PC app, or from the
@@ -149,8 +151,10 @@
     </ul>
     <p>How firmly the axis has to push before the mount decides it's hit the end is
     set by the <strong>StallGuard threshold</strong> (higher = more sensitive),
-    tuned per camera in <a href="config.html">Configuration</a>. The full travel
-    range is measured with <strong>Find Limits</strong>, also per camera. Either way
+    tuned per camera in <a href="config.html#stallguard">Configuration</a>, together
+    with how fast it runs at the ends. The full travel range is measured with
+    <strong><a href="config.html#find-limits">Find Limits</a></strong>, also per
+    camera: once for each axis, and again after changing the rail or the lens. Either way
     the axis finishes just inside its usable travel, so a position can be stored
     straight away.</p>
 
@@ -165,10 +169,11 @@
     degrees per second, slider speeds in millimetres per second. Editing the preset
     values themselves is done in <a href="config.html">Configuration</a>.</p>
 
-    <div class="note"><b>Everything is stored on the mount</b> Positions, speeds,
-    orientation, stall thresholds and limits all live in the mount's own memory and
-    survive power cycles — controllers just read and change them. See
-    <a href="concepts.html">How it fits together</a>.</div>
+    <div class="note"><b>Everything is held on the mount</b> Speeds, orientation, stall
+    thresholds and limits live in the mount's own memory and survive power cycles —
+    controllers just read and change them. Stored positions and subjects are on the
+    mount as well, until it loses power. See
+    <a href="concepts.html#session">How it fits together</a>.</div>
 
     <p>Next: put those axes to work with <a href="positions.html">stored
     shots</a>.</p>

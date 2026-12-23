@@ -284,9 +284,11 @@ never told about, and the desk would show that walked number the moment the
 mount came back.
 
 The point is that a powered-off mount stops advertising anything a desk can
-act on: no locations to recall, no speed to step.  Its stored positions and
-presets survive in the mount's own memory and come back when it does; what
-goes away is the desk claiming they are there to press.
+act on: no locations to recall, no speed to step.  A mount that had only
+dropped off the radio comes back with its stored positions.  One that lost power
+comes back without them, on purpose: pan and tilt have no homing switch, so it
+cannot know which way the head points, and an old position would send it
+somewhere else.  Its speeds are kept either way.
 
 ### After the hub restarts
 
