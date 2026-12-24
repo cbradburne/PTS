@@ -107,6 +107,47 @@ def _kb(n: int) -> str:
     return f"{n / 1024:.1f}k" if n < 10 * 1024 else f"{n // 1024}k"
 
 
+def _where(params: dict) -> str:
+    """The hub's address, as the operator set it."""
+    return (params['port'] if params['type'] == 'serial'
+            else f"{params['host']}:{params['port']}")
+
+
+class _Away:
+    """What the log says while there is no hub.  There is an attempt every second,
+    all night if need be, so not each gets a line: a reason gets one when it is new,
+    and then there is one every ten minutes."""
+
+    AGAIN_S = 600.0
+
+    def __init__(self, never: bool, every_s: float) -> None:
+        self._since = self._told = time.monotonic()
+        self._tries = 0
+        self._reasons: set[str] = set()
+        if never:
+            log.warning("No hub yet — trying again every %.1fs", every_s)
+        else:
+            log.warning("Transport lost — reconnecting in %.1fs", every_s)
+
+    def tried(self, why: str) -> None:
+        """One more attempt, and why it failed ("" if it did not)."""
+        self._tries += 1
+        now = time.monotonic()
+        if not why or (why in self._reasons and now - self._told < self.AGAIN_S):
+            return
+        if why not in self._reasons:
+            log.warning(f"Auto-reconnect failed: {why}")
+        else:
+            log.warning("Still no hub after %s: %d attempts, the last: %s",
+                        timedelta(seconds=round(now - self._since)), self._tries, why)
+        self._reasons.add(why)
+        self._told = now
+
+    def over(self) -> None:
+        log.info("The hub is there after %s, at attempt %d",
+                 timedelta(seconds=round(time.monotonic() - self._since)), self._tries)
+
+
 # ---------------------------------------------------------------------------
 # Transport abstractions
 # ---------------------------------------------------------------------------
@@ -508,32 +549,42 @@ class Bridge:
             self._reconnect_cbs.append(cb)
 
     def connect(self, port_name: str) -> bool:
-        """Open a USB serial connection (bench / development use)."""
-        self._reconnect_params = {'type': 'serial', 'port': port_name}
-        try:
-            transport = _SerialTransport(port_name, self.USB_READ_TIMEOUT)
-        except serial.SerialException as e:
-            log.error(f"Serial connect failed ({port_name}): {e}")
-            return False
-        log.info(f"Connected via serial: {port_name}")
-        self._start(transport)
-        return True
+        """Open a USB serial connection (bench / development use).  False if the hub
+        is not there: from then on it is tried again and again, as after a loss."""
+        return self._connect({'type': 'serial', 'port': port_name})
 
     def connect_tcp(self, host: str = HUB_DEFAULT_HOST,
                     port: int = HUB_DEFAULT_PORT) -> bool:
-        """Open a TCP connection to the ESP32 hub AP (production use)."""
-        self._reconnect_params = {'type': 'tcp', 'host': host, 'port': port}
+        """The same over TCP, to the ESP32 hub (production use)."""
+        return self._connect({'type': 'tcp', 'host': host, 'port': port})
+
+    def _connect(self, params: dict) -> bool:
+        self._end_link()                # now: it may take 5 s to open the new one
+        self._reconnect_params = params
         try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            transport = self._open(params)
+        except Exception as e:
+            log.error(f"Connect failed ({_where(params)}): {e}")
+            transport = None
+        else:
+            how = "serial" if params['type'] == 'serial' else "TCP"
+            log.info(f"Connected via {how}: {_where(params)}")
+        self._start(transport)
+        return transport is not None
+
+    def _open(self, params: dict) -> _SerialTransport | _TcpTransport:
+        """The way to the hub.  Raises if it is not there."""
+        if params['type'] == 'serial':
+            return _SerialTransport(params['port'], self.USB_READ_TIMEOUT)
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
             sock.settimeout(5.0)
-            sock.connect((host, port))
+            sock.connect((params['host'], params['port']))
             sock.settimeout(self.READ_TIMEOUT)
-        except OSError as e:
-            log.error(f"TCP connect failed ({host}:{port}): {e}")
-            return False
-        log.info(f"Connected via TCP: {host}:{port}")
-        self._start(_TcpTransport(sock))
-        return True
+        except Exception:
+            sock.close()
+            raise
+        return _TcpTransport(sock)
 
     def disconnect(self) -> None:
         """Stop background threads and close the transport."""
@@ -576,16 +627,17 @@ class Bridge:
     # Internal
     # ------------------------------------------------------------------
 
-    def _start(self, transport: _SerialTransport | _TcpTransport) -> None:
-        """Attach a transport and start background threads."""
+    def _start(self, transport: Optional[_SerialTransport | _TcpTransport]) -> None:
+        """Attach a transport and start background threads.  None: there is no hub
+        yet, and _rx_loop goes on trying, as it does when a link is lost."""
         # The link before may be lost, and trying to reconnect: OK in Settings
-        # connects just then too.  What to reconnect with is this link's by now.
+        # connects just then too.
         self._end_link()
         link = self._link_no
-        self._reader = PacketReader()   # fresh reader per connection
+        reader = PacketReader()         # fresh reader per connection
         if isinstance(transport, _SerialTransport):
-            self._set_aside(transport)
-        self._go_live(link, transport, self._reader)
+            self._set_aside(transport, reader)
+        self._go_live(link, transport, reader)
         self._rx_thread = threading.Thread(target=self._rx_loop, args=(link,),
                                            daemon=True, name="bridge-rx")
         self._tx_thread = threading.Thread(target=self._tx_loop, args=(link,),
@@ -613,10 +665,11 @@ class Bridge:
         if old:
             old.close()
 
-    def _go_live(self, link: int, transport: _SerialTransport | _TcpTransport,
+    def _go_live(self, link: int, transport: Optional[_SerialTransport | _TcpTransport],
                  reader: PacketReader) -> bool:
-        """Link number `link` goes through `transport` from here on.  False, and
-        nothing is changed, if another link has taken its place meanwhile."""
+        """Link number `link` goes through `transport` from here on (None: no hub
+        yet).  False, and nothing is changed, if another link has taken its place
+        meanwhile."""
         with self._link_lock:
             if link != self._link_no:
                 return False
@@ -625,7 +678,8 @@ class Bridge:
             # What the link before has not sent was for then: a mount must not move
             # now for a button that was pressed while a write hung.
             late, self._send_queue = self._send_queue, queue.Queue()
-            self._running = self._connected = True
+            self._running = True
+            self._connected = transport is not None
         if not late.empty():
             log.warning("Not sent, as it would be late now: %d command(s) from before this "
                         "connection (%s)", late.qsize(), ", ".join(sorted(
@@ -637,8 +691,9 @@ class Bridge:
         # doesn't immediately re-escalate on stale entries.
         with self._diag_lock:
             self._pending_acks.clear()
-        # Restart the post-connect grace and probe clock on the fresh pipe.
-        self._last_connect_t = self._last_tracked_tx_t = time.monotonic()
+        if transport is not None:
+            # Restart the post-connect grace and probe clock on the fresh pipe.
+            self._last_connect_t = self._last_tracked_tx_t = time.monotonic()
         return True
 
     def _for_sending(self) -> tuple[Optional[_SerialTransport | _TcpTransport],
@@ -649,7 +704,7 @@ class Bridge:
         with self._link_lock:
             return self._transport, self._lock
 
-    def _set_aside(self, transport: _SerialTransport) -> None:
+    def _set_aside(self, transport: _SerialTransport, reader: PacketReader) -> None:
         """Skip what the hub kept for its USB port while no app was reading it.
 
         It keeps the FIRST 8 KB, so this is from just after the last app closed,
@@ -667,9 +722,9 @@ class Bridge:
         took = time.monotonic() - opened
         skipped = 0
         for i in range(0, len(old), 256):       # in the pieces _rx_loop reads
-            self._reader.feed(old[i:i + 256])
-            skipped += len(self._reader.packets())
-            for line in self._reader.text_lines():
+            reader.feed(old[i:i + 256])
+            skipped += len(reader.packets())
+            for line in reader.text_lines():
                 log.info(f"HUB SERIAL (earlier): {line}")
         if old:
             log.info("HUB USB: skipped %d message(s) from before the app connected "
@@ -686,6 +741,7 @@ class Bridge:
         # "looks connected but unresponsive" stall hides.  Log loudly on exit.
         link = self._link_no if link is None else link
         self._empty_reads = 0
+        away: Optional[_Away] = None
         try:
             while True:
                 with self._link_lock:
@@ -707,14 +763,16 @@ class Bridge:
                         except Exception as e:
                             log.warning(f"Transport close during reconnect raised: {e}")
                     if self._reconnect_params:
-                        log.warning("Transport lost — reconnecting in %.1fs",
-                                    self.RECONNECT_DELAY)
+                        away = away or _Away(transport is None, self.RECONNECT_DELAY)
                         time.sleep(self.RECONNECT_DELAY)
                         if self._mine(link):
-                            self._attempt_reconnect(link)
+                            away.tried(self._attempt_reconnect(link))
                     else:
                         time.sleep(0.1)
                     continue
+                if away:
+                    away.over()
+                    away = None
                 try:
                     data = transport.read(256)
                     if not self._mine(link):
@@ -741,36 +799,32 @@ class Bridge:
                 log.warning("RX thread EXITING — no more packets will be received "
                             "until reconnect")
 
-    def _attempt_reconnect(self, link: int) -> None:
-        """Called from _rx_loop when the transport has died.  Tries to restore
-        the connection using the parameters saved at connect time."""
+    def _attempt_reconnect(self, link: int) -> str:
+        """Called from _rx_loop when the transport has died, or there has been none
+        yet.  Tries to make the connection with the parameters saved at connect time.
+        Returns why it failed, or ""."""
         params = self._reconnect_params
         if not params:
-            return
-        log.info(f"Auto-reconnect: {params}")
+            return ""
+        # The first on this link, so the hub may have old messages for it as it has at
+        # a start.  After a loss everything is new.
+        first = self._transport is None
         try:
-            if params['type'] == 'tcp':
-                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                sock.settimeout(5.0)
-                sock.connect((params['host'], params['port']))
-                sock.settimeout(self.READ_TIMEOUT)
-                new_transport: _SerialTransport | _TcpTransport = _TcpTransport(sock)
-            else:
-                new_transport = _SerialTransport(params['port'], self.USB_READ_TIMEOUT)
-
-            if (params != self._reconnect_params       # Settings has a new address,
-                    or not self._go_live(link, new_transport, PacketReader())):
-                new_transport.close()                  # or a new link, or ended this one
-                return
+            new_transport, reader = self._open(params), PacketReader()
+            if first and isinstance(new_transport, _SerialTransport):
+                self._set_aside(new_transport, reader)
+            if not self._go_live(link, new_transport, reader):
+                new_transport.close()       # Settings has made a new link, or ended this one
+                return ""
             log.info("Auto-reconnect successful")
             for cb in self._reconnect_cbs:
                 try:
                     cb()
                 except Exception as e:
                     log.error(f"Reconnect callback error: {e}")
-
         except Exception as e:
-            log.warning(f"Auto-reconnect failed: {e}")
+            return str(e) or type(e).__name__
+        return ""
 
     def _tx_loop(self, link: Optional[int] = None) -> None:
         # Outer guard — see _rx_loop.  A silently-dead TX thread is the prime
@@ -867,6 +921,12 @@ class Bridge:
     def silent_for(self) -> float:
         """Seconds since anything at all came from the hub (0 before it has)."""
         return time.monotonic() - self._last_rx_t if self._last_rx_t is not None else 0.0
+
+    def no_answer_for(self) -> float:
+        """The same for this connection alone: from when it was made, if nothing has
+        come through it yet.  0 if there has been none."""
+        since = max(self._last_rx_t or 0.0, self._last_connect_t)
+        return time.monotonic() - since if since else 0.0
 
     # Last summary logged per mount, so the 60 s resend does not repeat an
     # unchanged line into the log forever.  A mount that is DOWN is exempt: its

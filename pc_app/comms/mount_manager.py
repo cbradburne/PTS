@@ -79,7 +79,7 @@ from .protocol import (
 )
 
 
-from .bridge import Bridge, _kb
+from .bridge import Bridge, _kb, _PKT_OFF_MOUNT, _PKT_OFF_CMD
 from .cam_power import CamPower
 from .limit_find import axis_word, find_speed_unit, describe_limit_find, describe_find_run
 from .position_log import MoveLog, ASK_S
@@ -230,6 +230,10 @@ def describe_subject_solved(mount_id: int, s) -> list[str]:
     lines.append(f"SUBJECT AIMS {who}: "
                  + ", ".join(aims if s.three or s.third_left_out else aims[:2]))
     return lines
+
+
+def _whom(mid: int) -> str:
+    return {MOUNT_BROADCAST: "every mount", 0xFE: "the hub"}.get(mid, f"cam{mid}")
 
 
 def _cmd_name(cmd) -> str:
@@ -693,6 +697,9 @@ class MountManager(QObject):
     la_move_dir_received   = pyqtSignal(int, int)      # mount_id, direction (0=◀, 1=▶, 0xFF=stopped)
     position_updated       = pyqtSignal(int, object)   # mount_id, PositionPayload
 
+    # No connection to the hub, so a command was dropped (True: an E-STOP)
+    not_sent               = pyqtSignal(bool)
+
     # Pairing management (hub-owned mount table; nothing stored locally)
     mount_table_updated    = pyqtSignal(list)          # [5 × 6-byte MAC]; all-zero = unbound
     mount_route_updated    = pyqtSignal(list)          # [5 × int]; 0 = direct, N = via satellite N
@@ -725,6 +732,7 @@ class MountManager(QObject):
         # key -> (window start, changes this window, gone quiet)
         self._cam_param_rate: dict[tuple[int, int, int], tuple] = {}
         self._cam_power: dict[int, CamPower] = {}      # one per camera heard from
+        self._dropped: set[tuple[int, str]] = set()    # (mount, what) logged by refuse()
 
         bridge.on_packet(self._on_packet)
         self.destroyed.connect(lambda: bridge.off_packet(self._on_packet))
@@ -771,8 +779,9 @@ class MountManager(QObject):
         axis_mask 0x0F = all axes (default).
         axis_mask 0x03 = pan+tilt only — used in CV-tracking mode.
         """
-        self._send(pkt_jog(mount_id, pan, tilt, slider, zoom,
-                           pt_preset, sz_preset, axis_mask))
+        if self._send(pkt_jog(mount_id, pan, tilt, slider, zoom,
+                              pt_preset, sz_preset, axis_mask)) is False:
+            return
 
         # In look-at mode, any physical axis movement deselects the active
         # subject immediately so the UI doesn't wait for a Teensy round-trip.
@@ -800,9 +809,9 @@ class MountManager(QObject):
         self._send(pkt_set_speed_preset(mount_id, axis_group, preset, max_speed, accel))
 
     def send_find_limits(self, mount_id: int, axis: Axis, stall_threshold: int = 80,
-                         find_speed: int | None = None) -> None:
+                         find_speed: int | None = None) -> bool:
         self._log_find_asked("find limits", mount_id, axis, stall_threshold, find_speed)
-        self._send(pkt_find_limits(mount_id, axis, stall_threshold, find_speed))
+        return self._send(pkt_find_limits(mount_id, axis, stall_threshold, find_speed))
 
     def send_find_home(self, mount_id: int, axis: Axis, stall_threshold: int = 80,
                        find_speed: int | None = None) -> None:
@@ -931,17 +940,20 @@ class MountManager(QObject):
                                        tilt_invert, look_at_mode,
                                        slider_tilt_deg, slider_end_margin_mm))
 
-    def send_e_stop(self, mount_id: int = MOUNT_BROADCAST) -> None:
-        """E-STOP bypasses the send queue for minimum latency.
+    def send_e_stop(self, mount_id: int = MOUNT_BROADCAST) -> bool:
+        """E-STOP bypasses the send queue for minimum latency.  False if it could not
+        be sent.
 
         Logged, sent or not.  An E-STOP that did nothing used to look in the log like
         one that was never pressed (2026-12-23)."""
         sent = self._bridge.send_immediate(pkt_e_stop(mount_id))
-        whom = "every mount" if mount_id == MOUNT_BROADCAST else f"cam{mount_id}"
         if sent is False:
-            log.warning("E-STOP pressed, but NOT SENT to %s: no connection to the hub", whom)
-        else:
-            log.info("E-STOP sent to %s", whom)
+            log.warning("E-STOP pressed, but NOT SENT to %s: no connection to the hub",
+                        _whom(mount_id))
+            self.not_sent.emit(True)
+            return False
+        log.info("E-STOP sent to %s", _whom(mount_id))
+        return True
 
     def send_get_status(self, mount_id: int) -> None:
         self._send(pkt_get_status(mount_id))
@@ -1091,6 +1103,8 @@ class MountManager(QObject):
                 if st.last_heard_cmd is not None else "")
         what = ("nothing heard from it for %.1f s (the limit is %.1f s%s)"
                 % ((now_ms - st.last_pong_ms) / 1000, HEARTBEAT_TIMEOUT_MS / 1000, last))
+        if not self._bridge.connected:
+            return "%s.  The PC has no connection to the hub, so this is not cam%d." % (what, mid)
         others = [m for m, o in self._states.items() if m != mid and o.connected]
         answering = [m for m in others
                      if (now_ms - self._states[m].last_pong_ms) <= HEARTBEAT_TIMEOUT_MS]
@@ -2067,35 +2081,18 @@ class MountManager(QObject):
     # ------------------------------------------------------------------
 
     def _heartbeat(self) -> None:
-        if not self._bridge.connected:
+        if self._bridge.connected:
+            self._dropped.clear()
+            self._ask_the_mounts()
+        else:
             # Ask again on the next connection, and say the route again with
             # it: a reconnect is exactly when the layout may have changed
             # underneath us, and repeating it costs one line.
             self._asked_for_table = False
             self._route_logged    = False
-            return
 
-        # Ask once per connection for the hub's pairing table.  The hub answers
-        # with the table, the ROUTES and the satellite names together, and until
-        # now nothing requested any of it except the pairing dialog — so a
-        # session where nobody opened that dialog never learned which base each
-        # mount was on, and the route logging added for exactly that question
-        # sat waiting for a packet that was never going to arrive.
-        if not self._asked_for_table:
-            self._asked_for_table = True
-            self.request_mount_table()
-
-        self._send(pkt_ping(MOUNT_BROADCAST))
-
-        # Idle probe — keep the OUT pipe exercised so a wedge is detected while
-        # the system sits unattended, not only when the user next acts.  Only
-        # fires when no tracked command has gone out recently, so it adds nothing
-        # during active operation.  GET_CONFIG is read-only and ack-tracked.
-        if self._bridge.seconds_since_tracked_tx() >= IDLE_PROBE_INTERVAL_S:
-            for mid, st in self._states.items():
-                if st.connected:
-                    self.send_get_config(mid)
-
+        # With or without a hub.  Until 2026-12-24 this was left out without one,
+        # so every mount went on showing active for as long as the hub was away.
         now_ms = time.monotonic() * 1000
         silent = [mid for mid, st in self._states.items()
                   if st.connected and (now_ms - st.last_pong_ms) > HEARTBEAT_TIMEOUT_MS]
@@ -2123,10 +2120,48 @@ class MountManager(QObject):
                 log.warning("PRESENCE cam%d GREYED at the end of its start-up — %s",
                             mid, self._why_silent(mid, now_ms))
 
+    def _ask_the_mounts(self) -> None:
+        """What the heartbeat sends."""
+        # Ask once per connection for the hub's pairing table.  The hub answers
+        # with the table, the ROUTES and the satellite names together, and until
+        # now nothing requested any of it except the pairing dialog — so a
+        # session where nobody opened that dialog never learned which base each
+        # mount was on, and the route logging added for exactly that question
+        # sat waiting for a packet that was never going to arrive.
+        if not self._asked_for_table:
+            self._asked_for_table = True
+            self.request_mount_table()
+
+        self._send(pkt_ping(MOUNT_BROADCAST))
+
+        # Idle probe — keep the OUT pipe exercised so a wedge is detected while
+        # the system sits unattended, not only when the user next acts.  Only
+        # fires when no tracked command has gone out recently, so it adds nothing
+        # during active operation.  GET_CONFIG is read-only and ack-tracked.
+        if self._bridge.seconds_since_tracked_tx() >= IDLE_PROBE_INTERVAL_S:
+            for mid, st in self._states.items():
+                if st.connected:
+                    self.send_get_config(mid)
+
     # ------------------------------------------------------------------
     # Internal
     # ------------------------------------------------------------------
 
-    def _send(self, data: bytes) -> None:
+    def _send(self, data: bytes) -> bool:
+        """False without a connection to the hub.  The command is dropped then: a
+        mount must not move later for a button pressed now."""
         if self._bridge.connected:
             self._bridge.send(data)
+            return True
+        mid, name = data[_PKT_OFF_MOUNT], _cmd_name(data[_PKT_OFF_CMD])
+        if name == "PING" or "GET" in name.split("_"):
+            return False           # nobody pressed anything: the app asks again by itself
+        self.refuse(mid, name)
+        return False
+
+    def refuse(self, mount_id: int, what: str) -> None:
+        """Say that something pressed was not sent, for want of a hub."""
+        if (mount_id, what) not in self._dropped:      # a stick sends twenty a second
+            self._dropped.add((mount_id, what))
+            log.warning("NOT SENT to %s, no connection to the hub: %s", _whom(mount_id), what)
+        self.not_sent.emit(False)

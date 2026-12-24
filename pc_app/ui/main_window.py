@@ -303,6 +303,7 @@ class MainWindow(QMainWindow):
                                shown=range(1, 6), parent=self)
         self._names.changed.connect(self._reload_names_ui)
         self._active_mount = 1
+        self._picked       = False   # the operator has selected a camera
         self._mode         = MODE_MOVE
         self._edit_active  = False   # Edit button (label-edit) toggle
         self._set_armed    = False   # SET button armed (waiting for position tap)
@@ -559,7 +560,7 @@ class MainWindow(QMainWindow):
             self._nudge_overlay._centre_on_parent()
 
     def _connect_signals(self) -> None:
-        self._estop_btn.pressed.connect(lambda: self._mm.send_e_stop())
+        self._estop_btn.pressed.connect(self._on_estop)
 
         self._pair_conflict_box = None   # open pairing-conflict QMessageBox, or None
         self._mm.mount_status_updated.connect(self._on_status_updated)
@@ -574,6 +575,14 @@ class MainWindow(QMainWindow):
         self._mm.limits_found.connect(self._on_limits_found)
         self._mm.state_report_received.connect(self._on_state_report)
         self._mm.pair_conflict.connect(self._on_pair_conflict)
+        self._mm.not_sent.connect(self._on_not_sent)
+
+        self._hub_trouble_said = ""          # what the label says is wrong with the hub
+        self._not_sent_said = ""             # and the status line, of what was pressed
+        self._estop_lost = False             # an E-STOP too, and it may have reached nobody
+        self._hub_timer = QTimer(self)
+        self._hub_timer.timeout.connect(self._watch_hub)
+        self._hub_timer.start(1000)
 
         self._grid.recall_requested.connect(self._on_recall)
         self._grid.store_requested.connect(self._on_store)
@@ -722,6 +731,8 @@ class MainWindow(QMainWindow):
             self._start_run(mount_id)
 
     def _start_run(self, mount_id: int) -> None:
+        if self._no_hub(mount_id, "START_RUN"):
+            return
         if self._config.mount(mount_id).look_at_mode:
             self._start_look_at_run(mount_id)
             return
@@ -826,6 +837,7 @@ class MainWindow(QMainWindow):
             elif self._edit_active:
                 self._rename_cam(mount_id)
             else:
+                self._picked = True
                 self._select_mount(mount_id)
         return handler
 
@@ -905,6 +917,8 @@ class MainWindow(QMainWindow):
 
     def _clear_entire_bank(self, mount_id: int) -> None:
         """Called when a Cam button is pressed while clear mode is active."""
+        if self._no_hub(mount_id, "CLEAR_POS, every position", self._exit_clear_mode):
+            return
         st = self._mm.state(mount_id)
         for slot in range(10):
             if st.slot_occupied_mask & (1 << slot):
@@ -930,6 +944,8 @@ class MainWindow(QMainWindow):
         # The slot border is NOT updated optimistically — the PC app only
         # reflects what the mount reports via STATUS packets (~100 ms later).
         # This keeps the PC app view consistent with the hub display and web app.
+        if self._no_hub(mount_id, f"STORE_POS, position {slot + 1}", self._disarm_set):
+            return
         self._mm.send_store_pos(mount_id, slot)
         self._status_label.setText(
             f"Stored: Camera {mount_id} → Position {slot + 1}")
@@ -940,7 +956,11 @@ class MainWindow(QMainWindow):
 
     @pyqtSlot(int, int)
     def _on_clear(self, mount_id: int, slot: int) -> None:
-        if self._config.mount(mount_id).look_at_mode:
+        look_at = self._config.mount(mount_id).look_at_mode
+        if self._no_hub(mount_id, f"DELETE_SUBJECT, subject {slot + 1}" if look_at
+                        else f"CLEAR_POS, position {slot + 1}"):
+            return
+        if look_at:
             # In look-at mode 'slot' is a subject_id — delete the subject.
             self._mm.send_delete_subject(mount_id, slot)
             self._grid.mark_subject_deleted(mount_id, slot)
@@ -961,7 +981,8 @@ class MainWindow(QMainWindow):
     @pyqtSlot(int, int)
     def _on_recall(self, mount_id: int, slot: int) -> None:
         st = self._mm.state(mount_id)
-        if not (st.slot_occupied_mask & (1 << slot)):
+        if (not st.slot_occupied_mask & (1 << slot)
+                or self._no_hub(mount_id, f"GOTO_SLOT, position {slot + 1}")):
             return
         pt_preset = self._grid.get_pt_preset(mount_id)
         sl_preset = self._mm.state(mount_id).active_sl_preset
@@ -1177,9 +1198,8 @@ class MainWindow(QMainWindow):
 
     @pyqtSlot(int)
     def _on_mount_connected(self, mount_id: int) -> None:
-        self._conn_label.setText(f"Cam {mount_id} connected")
-        self._conn_label.setStyleSheet(
-            _qss(f"color:{_accent_hex(mount_id)}; font-size:10px;"))
+        self._watch_hub()
+        self._say_link(f"Cam {mount_id} connected", _accent_hex(mount_id))
         # Apply the slot masks from the STATUS packet that triggered this signal
         # *before* removing the overlay, so correct borders are visible immediately
         # rather than waiting for the next _on_status_updated call.
@@ -1193,10 +1213,11 @@ class MainWindow(QMainWindow):
         # If the camera has a slider, _on_config_report also fetches the subject list.
         self._mm.send_get_config(mount_id)
 
-        # Auto-select the lowest-numbered connected camera whenever the currently
-        # active mount isn't online (covers the initial "no camera selected" state
-        # at startup without overriding an explicit user selection).
-        if not self._mm.state(self._active_mount).connected:
+        # At startup, select the lowest-numbered connected camera if the one that is
+        # selected has not been on yet, and nobody picked it.  Otherwise it stays
+        # selected while it is away: when the hub went and came back, the first camera
+        # heard was selected, and the stick then drove that one (found 2026-12-24).
+        if not self._picked and self._mm.state(self._active_mount).presence_since is None:
             first = next((m for m in range(1, 6) if self._mm.state(m).connected), None)
             if first is not None:
                 self._select_mount(first)
@@ -1206,8 +1227,10 @@ class MainWindow(QMainWindow):
 
     @pyqtSlot(int)
     def _on_mount_disconnected(self, mount_id: int) -> None:
-        self._conn_label.setText(f"Cam {mount_id} disconnected")
-        self._conn_label.setStyleSheet(_qss("color:#EF5350; font-size:10px;"))
+        self._watch_hub()
+        # resync_presence() calls this at the start too, for all that are not on.
+        if not self._hub_trouble_said and self._mm.state(mount_id).presence_since is not None:
+            self._say_link(f"Cam {mount_id} disconnected", "#EF5350")
         self._cam_containers[mount_id].set_connected(False)
         # A run this app drives cannot go on without it; one the MOUNT owns
         # goes on, and stops itself if the mount loses its base.
@@ -1453,6 +1476,8 @@ class MainWindow(QMainWindow):
         If a look-at move is already running, also sends CMD_SWITCH_SUBJECT so
         the Teensy retargets pan/tilt immediately without stopping the slider.
         """
+        if self._no_hub(mount_id, f"subject {slot + 1}"):
+            return
         st = self._mm.state(mount_id)
         # Presence comes from the STATUS bitmask, which the mount re-broadcasts
         # every 100 ms, NOT from the cached SUBJECT_LIST.  That cache is a
@@ -1530,7 +1555,8 @@ class MainWindow(QMainWindow):
     def _on_calibrate_subject(self, mount_id: int, slot: int) -> None:
         """SET + subject button: the first aim at it is taken where the slider stands,
         and the slider sets off for the far end."""
-        if not self._config.mount(mount_id).has_slider:
+        if (not self._config.mount(mount_id).has_slider
+                or self._no_hub(mount_id, f"ADD_SUBJECT_START, subject {slot + 1}", self._disarm_set)):
             return
         name = f"Subj {slot + 1}"
         self._mm.send_add_subject_start(mount_id, slot, name)
@@ -1601,28 +1627,19 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def _connect_bridge(self) -> None:
-        if self._bridge.connected:
-            self._bridge.disconnect()
-
+        """Connect to the hub that is set in Config.  One that is not there is tried
+        again and again: _on_bridge_reconnected tells when it is."""
+        self._bridge.disconnect()
+        self._bridge.on_reconnect(self._on_bridge_reconnected)
         cfg = self._config
         if cfg.bridge_mode == "tcp":
-            ok = self._bridge.connect_tcp(cfg.bridge_host, cfg.bridge_tcp_port)
-            label = f"{cfg.bridge_host}:{cfg.bridge_tcp_port}"
+            self._hub_was_there = self._bridge.connect_tcp(cfg.bridge_host, cfg.bridge_tcp_port)
         else:
-            if not cfg.bridge_port:
-                return
-            ok = self._bridge.connect(cfg.bridge_port)
-            label = cfg.bridge_port
-
-        if ok:
-            self._conn_label.setText(f"Hub: {label}")
-            self._conn_label.setStyleSheet(_qss("color:#4CAF50; font-size:10px;"))
-            # Register auto-reconnect callback (safe to register multiple times —
-            # _connect_bridge is called once at startup and again after config changes).
-            self._bridge.on_reconnect(self._on_bridge_reconnected)
-        else:
-            self._conn_label.setText(f"Failed: {label}")
-            self._conn_label.setStyleSheet(_qss("color:#EF5350; font-size:10px;"))
+            self._hub_was_there = bool(cfg.bridge_port) and self._bridge.connect(cfg.bridge_port)
+        self._hub_trouble_said = ""
+        self._watch_hub()
+        if not self._hub_trouble_said:
+            self._hub_is_back()
 
     def _on_bridge_reconnected(self) -> None:
         """Called from the Bridge RX thread after a successful auto-reconnect.
@@ -1633,14 +1650,101 @@ class MainWindow(QMainWindow):
         # UI update must happen on the Qt main thread
         QTimer.singleShot(0, self._on_bridge_reconnected_ui)
 
-    def _on_bridge_reconnected_ui(self) -> None:
+    def _hub_name(self) -> str:
         cfg = self._config
-        if cfg.bridge_mode == "tcp":
-            label = f"{cfg.bridge_host}:{cfg.bridge_tcp_port}"
+        return (f"{cfg.bridge_host}:{cfg.bridge_tcp_port}" if cfg.bridge_mode == "tcp"
+                else cfg.bridge_port)
+
+    NO_ANSWER_S = 3.0             # as long as a mount may be silent before it greys
+
+    def _hub_trouble(self) -> str:
+        """What keeps the window from talking to the hub, or "".  In short lines: a
+        long one moves the camera buttons in a narrow window."""
+        if not self._bridge.connected:
+            return (f"No hub at\n{self._hub_name()},\ntrying again" if self._hub_name()
+                    else "No USB port\nchosen for the hub,\nsee Config")
+        # It reports on itself every second.  Over the network one that has lost its
+        # power leaves the connection open, and a hub can hang.
+        if self._bridge.no_answer_for() > self.NO_ANSWER_S:
+            return f"No answer from\nthe hub at\n{self._hub_name()}"
+        return ""
+
+    def _watch_hub(self) -> None:
+        """Once a second, and as a mount greys: the label at the top says so when the
+        hub is away.  Until 2026-12-24 it went on saying "Cam 1 connected"."""
+        trouble = self._hub_trouble()
+        if trouble and trouble != self._hub_trouble_said:
+            self._hub_trouble_said = trouble
+            self._say_link(trouble, "#EF5350")
+            if self._HUB_IS_BACK in self._not_sent_said:       # not any more
+                self._unsay(self._not_sent_said)
+        elif self._hub_trouble_said and not trouble:
+            self._hub_is_back()
+
+    _HUB_IS_BACK = "The hub is back:<br>press E-STOP again if needed"
+    ESTOP_AGAIN_MS = 20_000       # how long it says that
+
+    def _hub_is_back(self, how: str = "", colour: str = "#4CAF50") -> None:
+        self._hub_trouble_said = ""
+        self._say_link(f"Hub: {self._hub_name()}{how}", colour)
+        if self._estop_lost:
+            # It is not sent late: nobody is waiting for it by now.  So say what to do.
+            self._estop_lost = False
+            self._say_not_sent(self._HUB_IS_BACK, big=True)
+            QTimer.singleShot(self.ESTOP_AGAIN_MS,
+                              lambda said=self._not_sent_said: self._unsay(said))
+        elif self._HUB_IS_BACK not in self._not_sent_said:
+            self._unsay(self._not_sent_said)
+
+    def _say_link(self, text: str, colour: str) -> None:
+        self._conn_label.setText(text)
+        self._conn_label.setStyleSheet(_qss(f"color:{colour}; font-size:10px;"))
+
+    def _on_not_sent(self, estop: bool) -> None:
+        if estop:
+            self._estop_lost = True
+            self._say_not_sent("E-STOP NOT SENT<br>no connection to the hub", big=True)
+        elif not self._estop_lost:                    # that one matters more
+            self._say_not_sent("Not sent: no connection to the hub")
+
+    def _say_not_sent(self, text: str, big: bool = False) -> None:
+        look = f"font-size:{_px(18)}px; font-weight:bold" if big else ""
+        self._not_sent_said = f"<span style='color:#EF5350; {look}'>{text}</span>"
+        self._status_label.setText(self._not_sent_said)
+
+    def _unsay(self, said: str) -> None:
+        """Take that message away, if it is still the one."""
+        if said and said == self._not_sent_said:
+            self._not_sent_said = ""
+            if self._status_label.text() == said:
+                self._status_label.setText("")
+
+    def _no_hub(self, mount_id: int, what: str, end_mode=None) -> bool:
+        """For a button that shows what it has started: without a hub it starts
+        nothing, and says so instead.  `end_mode` ends SET or Clear, as that press does
+        with a hub: left on, the next tap would store over a position."""
+        if self._bridge.connected:
+            return False
+        if end_mode:
+            end_mode()                         # empties the status line, so it goes first
+        self._mm.refuse(mount_id, what)        # it is said by _on_not_sent
+        return True
+
+    def _on_estop(self) -> None:
+        if not self._mm.send_e_stop():
+            return                             # _on_not_sent says so
+        self._estop_lost = bool(self._hub_trouble())
+        if self._estop_lost:
+            self._say_not_sent("E-STOP sent, but<br>the hub does not answer", big=True)
         else:
-            label = cfg.bridge_port or "serial"
-        self._conn_label.setText(f"Hub: {label} (reconnected)")
-        self._conn_label.setStyleSheet(_qss("color:#FFA726; font-size:10px;"))
+            self._unsay(self._not_sent_said)
+
+    def _on_bridge_reconnected_ui(self) -> None:
+        if self._hub_was_there:
+            self._hub_is_back("\n(reconnected)", "#FFA726")
+        else:
+            self._hub_was_there = True
+            self._hub_is_back()
         # Only re-query mounts that are actually present.  Querying absent mounts
         # produces GET_CONFIG commands that never ACK, which the bridge's wedge
         # detector then mistakes for a wedged link — causing an endless

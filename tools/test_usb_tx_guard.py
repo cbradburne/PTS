@@ -558,8 +558,15 @@ try:
     print("   a new link starts from nothing: time for the hub to boot       OK")
     b._last_rx_t = clock[0] - 3.4
     assert abs(b.silent_for() - 3.4) < 1e-6
+    b._last_connect_t = clock[0] - 1.2              # a new connection since
+    assert abs(b.silent_for() - 3.4) < 1e-6 and abs(b.no_answer_for() - 1.2) < 1e-6, \
+        "a new connection is said to be without an answer for longer than it is there"
+    b._last_rx_t = clock[0] - 0.4
+    assert abs(b.no_answer_for() - 0.4) < 1e-6
     b._last_rx_t = None
-    assert b.silent_for() == 0.0
+    assert b.silent_for() == 0.0 and abs(b.no_answer_for() - 1.2) < 1e-6
+    b._last_connect_t = 0.0
+    assert b.no_answer_for() == 0.0, "no answer, and there has been no connection"
 finally:
     B.time = real
 

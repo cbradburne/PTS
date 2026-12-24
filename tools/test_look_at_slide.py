@@ -193,7 +193,8 @@ def pick(slot, active, cv_mount):
     log = []
     me = SimpleNamespace(_active_la_subject={1: active}, _mm=Rec(log),
                          _grid=SimpleNamespace(set_active_la_subject=lambda *a: None),
-                         _cv_window=FakeCV(log, cv_mount) if cv_mount is not None else None)
+                         _cv_window=FakeCV(log, cv_mount) if cv_mount is not None else None,
+                         _no_hub=lambda *a: False)
     me._mm.state = lambda mid: SimpleNamespace(slot_occupied_mask=0b1111)
     mw.MainWindow._on_look_at_subject_selected(me, 1, slot)
     return log

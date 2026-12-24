@@ -112,7 +112,7 @@ class NameSync(QObject):
                 return
         for cam, slot, name in entries:
             self._pending[(cam, slot)] = name
-        if self._link_up:
+        if self._link_up and self._bridge.connected:      # else tick() sends it later
             self._flush()
 
     def _flush(self) -> None:
@@ -137,6 +137,7 @@ class NameSync(QObject):
             self._flush()                     # edits first: the answer then has them
             self._ask(self.shown)
             return
+        self._flush()                         # edits made in a gap that no tick saw
         if self.mode == "unknown" and now - self._link_up_at >= LOCAL_AFTER_S:
             self._set_mode("local")
             log.info("The hub keeps no names (firmware from before 2026-09-26) — "

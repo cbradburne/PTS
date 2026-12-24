@@ -79,6 +79,7 @@ class FindLimitsDialog(QDialog):
         self._find_speed = find_speed
         self._running    = False
         self._cancelled  = False      # stopped from here, and the mount has not answered yet
+        self._not_stopped = False     # stopped from here, but there was no hub to tell
         self._homing     = False      # the mount is at a homing of this axis, and the find waits
 
         name = _AXIS_NAME.get(axis, "Axis")
@@ -190,7 +191,8 @@ class FindLimitsDialog(QDialog):
         """
         if self._running:
             self._action_btn.setText("Stop")
-            self._close_btn.setText("Stop && Close")   # && escapes the mnemonic
+            # && escapes the mnemonic
+            self._close_btn.setText("Close" if self._not_stopped else "Stop && Close")
         else:
             self._action_btn.setText("Start")
             self._close_btn.setText("Close")
@@ -223,14 +225,22 @@ class FindLimitsDialog(QDialog):
             self._start()
 
     def _on_close(self) -> None:
-        # While running this reads "Cancel": stop the axis first, then close.
+        # While running this reads "Stop & Close": stop the axis first, then close.
         # Leaving a mount driving into a stop with nothing watching is the one
         # outcome worth going out of the way to prevent.
-        if self._running:
-            self._stop("Cancelled.")
+        again = self._not_stopped
+        if self._running and not self._stop("Cancelled.") and not again:
+            return                    # it says so, and this button now reads "Close"
+        self._timeout.stop()
+        self._anim.park()
         self.accept()
 
     def _start(self) -> None:
+        self._not_stopped = False
+        if self._mm.send_find_limits(self._mount_id, self._axis, self._threshold,
+                                     self._find_speed) is False:
+            self._say_no_hub("Not started")
+            return
         self._running   = True
         self._cancelled = False
         self._homing    = False
@@ -241,19 +251,28 @@ class FindLimitsDialog(QDialog):
         self._readings.setText("")
         self._anim.start(forward=True)
         self._apply_state()
-        self._mm.send_find_limits(self._mount_id, self._axis, self._threshold, self._find_speed)
         self._timeout.start()
 
-    def _stop(self, message: str) -> None:
-        self._timeout.stop()
+    def _say_no_hub(self, what: str) -> None:
+        self._status.setText(f"{what}: no connection to the hub.")
+        self._status.setStyleSheet(qss("font-size:14px; color:#EF5350;"))
+        self._apply_state()
+
+    def _stop(self, message: str) -> bool:
+        """False if there was no hub to tell: the find goes on, and is still watched."""
         if self._running:
-            self._mm.send_e_stop(self._mount_id)
+            self._not_stopped = self._mm.send_e_stop(self._mount_id) is False
+            if self._not_stopped:
+                self._say_no_hub("NOT STOPPED")
+                return False
             self._cancelled = True
+        self._timeout.stop()
         self._running = False
         self._anim.park(at_far_end=False)
         self._status.setText(message)
         self._status.setStyleSheet(qss("font-size:14px; color:#EF5350;"))
         self._apply_state()
+        return True
 
     # ------------------------------------------------------------------
     # Mount responses
@@ -269,6 +288,7 @@ class FindLimitsDialog(QDialog):
         if not self._running or run.homing:
             return
         self._timeout.start()                  # it lives
+        self._not_stopped = False              # and can be told to stop
         self._status.setText(limit_find.progress(run))
         # At that end now, and about to leave it, if only to touch it again.
         self._anim.start(forward=not run.far)

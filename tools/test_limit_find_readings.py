@@ -464,6 +464,34 @@ dlg._mm.result(Axis.SLIDER, *GONE)
 assert dlg._status.text() == "Done.", "a find of somebody else's, later, is taken for this one"
 print("   stopped: whether the old limits are still good              OK")
 
+# No connection to the hub.  It said "Cancelled." until 2026-12-24, and the motor ran on.
+def no_hub(dlg, *names):
+    for n in names:
+        setattr(dlg._mm, n, lambda *a, n=n: dlg._mm.told.append(n) or False)
+
+
+dlg = popup(Axis.ZOOM, 60); no_hub(dlg, "send_find_limits")
+dlg._on_action()
+assert dlg._status.text() == "Not started: no connection to the hub." and not dlg._running, dlg.said()
+assert not dlg._timeout.isActive() and not dlg._anim._timer.isActive() and dlg._action_btn.text() == "Start", "it looks started"
+dlg = popup(Axis.ZOOM, 60); dlg.show(); dlg._on_action()
+again = dlg._mm.send_e_stop
+no_hub(dlg, "send_e_stop")
+dlg._on_action()
+assert dlg._status.text() == "NOT STOPPED: no connection to the hub." and dlg._running and dlg._timeout.isActive(), dlg.said()
+assert (dlg._action_btn.text(), dlg._close_btn.text()) == ("Stop", "Close"), "Stop can be pressed again"
+dlg._mm.run(Axis.ZOOM, 1)                       # the hub is back, and the find goes on
+assert dlg._running and dlg._close_btn.text() == "Stop && Close" and "NOT STOPPED" not in dlg.said(), dlg.said()
+dlg._on_close()
+assert dlg.isVisible() and dlg._running and "NOT STOPPED" in dlg.said() and dlg._close_btn.text() == "Close", "it closes on a motor that runs on, and does not say so"
+dlg._on_close()
+assert not dlg.isVisible() and dlg._mm.told[-2:] == ["send_e_stop"] * 2 and not dlg._timeout.isActive() and not dlg._anim._timer.isActive(), "the second press closes it, after one more try"
+dlg = popup(Axis.ZOOM, 60); dlg.show(); dlg._on_action(); no_hub(dlg, "send_e_stop"); dlg._on_action()
+dlg._mm.send_e_stop = again.__func__.__get__(dlg._mm)                      # the hub is back, and the mount has said nothing yet
+dlg._on_close()
+assert not dlg.isVisible() and dlg._mm.told[-1] == "E-STOP" and dlg._status.text() == "Cancelled.", "it closes and does not stop it"
+print("   no connection to the hub: NOT STOPPED, and Stop once more    OK")
+
 # The find waits for a homing of the same axis, and that finds no stop.
 dlg = popup(Axis.ZOOM, 60); dlg._on_action()
 dlg._mm.run(Axis.ZOOM, 1, P.LIMIT_RUN_HOMING)

@@ -21,7 +21,8 @@ the first byte took.
      without the fix (the false lines) and with it (none, and only live messages);
   3. a hub that did restart is still reported, and what it printed is logged;
   4. nothing is lost where the old messages end and the live ones begin;
-  5. a reconnect and the network link: every message is live, as before;
+  5. a reconnect and the network link: every message is live, as before.  An app that
+     was started before the hub skips them too, and its log stays short meanwhile;
   6. frames that are dropped while the app reads are still reported;
   7. the numbers agree with the hub's sketch.
 
@@ -185,7 +186,8 @@ class Rig(B.Bridge):
 
 def start(*ports, state=None, attach=lambda b: None):
     """The app starts: connect(), then the receive loop until the last port has
-    nothing more to say.  -> the sequence numbers it was handed."""
+    nothing more to say.  A port that is not there is the reason, as text.
+    -> the sequence numbers it was handed."""
     STATE.unlink(missing_ok=True)
     if state:
         STATE.write_text(json.dumps(state))
@@ -195,6 +197,8 @@ def start(*ports, state=None, attach=lambda b: None):
     def opens(port, baudrate, timeout):
         timeouts.add(timeout)
         p = todo.pop(0)
+        if isinstance(p, str):
+            raise serial.SerialException(p)
         p.opened, p.timeout = clock[0], timeout
         if not todo:
             p.at_end = lambda: setattr(b, "_running", False)
@@ -204,14 +208,13 @@ def start(*ports, state=None, attach=lambda b: None):
     b.on_packet(lambda pkt: got.append(pkt.seq))
     keep = attach(b)                                     # noqa: F841 (kept alive)
     log.take()
-    first, usable = ports[0], []
-    arrive = first._arrive
-    first._arrive = lambda: (usable.append(b.connected), arrive())
-    assert b.connect("/dev/hub") is True
-    del first._arrive
-    # Or the reply to a command sent meanwhile would be skipped with the rest.
-    assert not any(usable), "the link counts as connected while it is read off"
+    usable, aside = [], b._set_aside
+    b._set_aside = lambda transport, reader: (usable.append(b.connected), aside(transport, reader),
+                                              usable.append(b.connected))
+    assert b.connect("/dev/hub") is isinstance(ports[0], Port) is b.connected
     b._rx_loop()
+    # Or the reply to a command sent meanwhile would be skipped with the rest.
+    assert usable == [False, False], f"read off {len(usable) // 2} times, connected meanwhile: {usable}"
     assert timeouts == {B.Bridge.USB_READ_TIMEOUT}, f"the port was opened with timeouts {timeouts}"
     return got
 
@@ -311,7 +314,7 @@ def that_start():
 SAID = ("NODE REBOOTED", "NODE UPTIME", "HUB USB", "HUB SERIAL", "PRESENCE", "HUB SILENT")
 with_manager = manager(Rig()) is not None
 fix = B.Bridge._set_aside, B.Bridge.HUB_LOOP_REPORT_S       # and without it, first:
-B.Bridge._set_aside, B.Bridge.HUB_LOOP_REPORT_S = lambda self, transport: None, 0.0
+B.Bridge._set_aside, B.Bridge.HUB_LOOP_REPORT_S = lambda self, transport, reader: None, 0.0
 got, last_old, _ = that_start()
 lines = log.take(*SAID)
 for false in ["NODE REBOOTED (while we were not watching) — hub uptime 0.90h, expected ~1.11h | "
@@ -407,12 +410,36 @@ print("\n5. where everything is live:")
 first_life = Port(usb(b"", 0.001, talk(0.4, 60.0, 9000)), dies=5.0)
 fresh = [frame(1, Cmd.STATUS, IDLE) for _ in range(40)]
 new = ids((0, f) for f in fresh)
-got = start(first_life, Port(usb(b"\n=== PTS Camera Mount Hub (XIAO) ===\n" + b"".join(fresh))))
-lines = log.take("HUB SERIAL", "HUB USB: skipped", "Auto-reconnect successful")
+got = start(first_life, "no such port", "no such port",
+            Port(usb(b"\n=== PTS Camera Mount Hub (XIAO) ===\n" + b"".join(fresh))))
+lines = log.take("HUB SERIAL", "HUB USB: skipped", "Transport lost", "No hub", "Auto-reconnect",
+                 "Still no hub", "The hub is there")
 assert got[-40:] == new, "messages of the hub's first seconds were skipped at a reconnect"
-assert lines[-2:] == ["Auto-reconnect successful",
+assert lines[-5:] == ["Transport lost — reconnecting in 1.0s", "Auto-reconnect failed: no such port",
+                      "Auto-reconnect successful", "The hub is there after 0:00:03, at attempt 3",
                       "HUB SERIAL: === PTS Camera Mount Hub (XIAO) ==="], lines
 print("   a reconnect after the hub restarted: nothing is skipped        OK")
+
+# The app is started first.  25 minutes later the hub is there, or whatever had taken
+# its port lets go of it, and what waits in it may be as old as at any other start.
+kept = keeps(talk(0.0, 60.0, 5000))
+live = talk(0.03, 8.0, 6000)
+sent = ids(live)
+got = start(*["no such port"] * 700, *["busy"] * 100, *["no such port"] * 700, Port(usb(kept, 0.001, live)))
+lines = log.take("HUB USB: skipped", "Connect", "Transport lost", "No hub", "Auto-reconnect",
+                 "Still no hub", "The hub is there")
+assert got and got == [s for s in sent if s >= got[0]], "old messages, at the first connection of all"
+skip = lines.pop(-3)
+assert lines == [
+    "Connect failed (/dev/hub): no such port", "No hub yet — trying again every 1.0s",
+    "Auto-reconnect failed: no such port",
+    "Still no hub after 0:10:01: 601 attempts, the last: no such port",
+    "Auto-reconnect failed: busy",
+    "Still no hub after 0:21:40: 1300 attempts, the last: no such port",
+    "Auto-reconnect successful", "The hub is there after 0:25:00, at attempt 1500"], lines
+assert skip.startswith("HUB USB: skipped "), skip
+print("   started before the hub: at the first connection of all the old")
+print("   is skipped, and 1500 attempts before it are five lines in the log  OK")
 
 
 class Sock:                              # the hub over the network

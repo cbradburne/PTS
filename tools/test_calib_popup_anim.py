@@ -235,6 +235,7 @@ class Window(QWidget):
         self._mm, self._calib_popups = StubMM(), {}
         self._config = SimpleNamespace(mount=lambda mid: SimpleNamespace(has_slider=True))
     def _disarm_set(self): pass
+    def _no_hub(self, *a): return False
     start, prompt, nack = MainWindow._on_calibrate_subject, MainWindow._on_calib_prompt, MainWindow._on_nack
 
 

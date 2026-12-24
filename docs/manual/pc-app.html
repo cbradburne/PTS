@@ -32,7 +32,7 @@ python3 main.py</code></pre>
     tracking (OpenCV and the YOLO model). See <a href="cv.html">CV tracking</a> for
     the tracking-specific packages.</p>
 
-    <h2>Connecting</h2>
+    <h2 id="connecting">Connecting</h2>
     <p>Open <strong>Config → Hub Connection</strong> and pick one:</p>
     <table>
       <tr><th style="width:26%">Mode</th><th>When to use</th><th>Setting</th></tr>
@@ -45,6 +45,27 @@ python3 main.py</code></pre>
     <div class="note"><b>Hub address</b> The hub's WiFi access point is at
     <strong><code>192.168.4.1</code></strong>. Join the hub's <code>PTS-</code>
     network, then point the app there on port <code>7777</code>.</div>
+    <p>It does not matter which you start first, the app or the hub. While there is no
+    hub, or when it goes away, the app keeps trying. The text at the top right says how
+    things stand:</p>
+    <table>
+      <tr><th style="width:40%">Top right</th><th>What it means</th></tr>
+      <tr><td><strong>Hub: 192.168.4.1:7777</strong>, then <strong>Cam 1
+      connected</strong> and so on</td><td>Connected, and the cameras come
+      on</td></tr>
+      <tr><td><strong>No hub at …, trying again</strong></td><td>No connection. The
+      cameras go grey and nothing you press is sent; the app says so at the bottom
+      left</td></tr>
+      <tr><td><strong>No answer from the hub at …</strong></td><td>The connection is
+      there, but the hub has said nothing for three seconds: it has lost its power, or
+      it hangs</td></tr>
+      <tr><td><strong>No USB port chosen for the hub, see
+      Config</strong></td><td>USB Serial is selected without a port</td></tr>
+    </table>
+    <p>When the hub is back, the camera that was selected still is.</p>
+    <div class="warn"><b>E-STOP without a hub</b> It cannot be sent, and the app says
+    <strong>E-STOP NOT SENT</strong> in large letters at the bottom left. It is not sent
+    later either: once the hub is back, press it again if you still need it.</div>
 
     <h2>The main window</h2>
     <p>Once connected, the five cameras come alive as they report in. From here you

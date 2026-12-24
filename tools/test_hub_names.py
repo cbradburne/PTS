@@ -352,6 +352,14 @@ assert store.get_label(1, 0) == "Offline edit", "a stale record overwrote an uns
 link.connected = True
 ns.tick()
 assert mm.log[0] == ("SET", [(1, 0, "Offline edit")]) and mm.log[1][0] == "GET", mm.log
+link.connected = False                               # and in a gap that no tick has seen,
+ns.set_position_name(1, 1, "In the gap")             # where they were lost until 2026-12-24
+link.connected = True
+mm.log.clear()
+ns.tick()
+assert mm.log == [("SET", [(1, 1, "In the gap")])], mm.log
+ns.tick()
+assert len(mm.log) == 1, "sent twice"
 print("   edits go at once; made offline, they are held, protected, and sent first")
 
 # 3f. another device's set of cameras: kept, not drawn; this one's own set asked for

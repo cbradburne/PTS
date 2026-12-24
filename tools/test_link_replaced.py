@@ -176,12 +176,16 @@ over(b); hub.off()
 # ---- 3. the old link is in the middle of connecting ----------------------------------------------
 print("\n3. while the old link is in the middle of connecting:")
 trying, go = threading.Event(), threading.Event()
+meanwhile = []
 
 
 class Slow(socket.socket):               # the app's own attempts wait for `go`
     def connect(self, where):
         if threading.current_thread().name == "bridge-rx":
             trying.set(); go.wait(10)
+        else:
+            for f in meanwhile:          # OK in Settings takes a while to get there
+                f()
         super().connect(where)
 
 
@@ -219,12 +223,21 @@ trying.clear(); go.clear()
 B.socket = types.SimpleNamespace(**{**vars(socket), "socket": Slow})
 hub.off(); assert trying.wait(8)         # on its way to the old address ...
 hub = Hub(port)
-assert b.connect_tcp(HOST, new) is False
-go.set()                                 # ... and gets through there
-assert until(lambda: hub.accepted == 1)
-assert until(lambda: not hub.clients, 3.0) and not b.connected, \
-    "the app is connected to the address that was replaced"
+
+
+went = []
+
+
+def gets_there():                        # ... and gets there, with OK still on its way
+    go.set()
+    went.append(until(lambda: hub.accepted == 1) and until(lambda: not hub.clients, 3.0) and not b.connected)
+
+
+meanwhile.append(gets_there)
+assert b.connect_tcp(HOST, new) is False and not b.connected
+meanwhile.clear()
 B.socket = socket
+assert went == [True], "the app is connected to the address that was replaced"
 print("   an attempt on its way to the old address: closed               OK")
 other = Hub(new)
 assert until(lambda: b.connected) and hears(b) and (other.accepted, hub.accepted) == (1, 1), \
