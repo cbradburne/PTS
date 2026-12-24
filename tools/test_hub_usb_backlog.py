@@ -9,8 +9,14 @@ off by now, the camera's old settings.  And its report on the time before the ap
 was there read "77% of frames dropped — something IS reading the port and not
 keeping up".
 
-  1. _SerialTransport.read_waiting(): all that waits, however it comes, and no
-     endless wait;
+The first cure let it all through again at the first start on the bench
+(2026-12-24 18:24:15): it had looked for 0.3 s and seen nothing.  The clock could end
+it between two looks at the port, for which another thread that keeps Python to itself
+for a moment is enough.  Now it goes by what a read brings, and the log says how long
+the first byte took.
+
+  1. _SerialTransport.read_waiting(): all that waits, however it comes, however busy
+     the app is, and no endless wait;
   2. the start of 2026-12-22 20:22:07 through the real Bridge and MountManager,
      without the fix (the false lines) and with it (none, and only live messages);
   3. a hub that did restart is still reported, and what it printed is logged;
@@ -35,8 +41,13 @@ clock = [0.0]
 WALL0 = 1.79e9
 
 
+busy = []                                # (from when, how long) another thread keeps Python
+
+
 def tick(s):
     clock[0] += s
+    while busy and clock[0] >= busy[0][0]:
+        clock[0] += busy.pop(0)[1]
 
 
 class NoThread:                          # the test runs the receive loop itself
@@ -54,14 +65,18 @@ STATE = TMP / "node_state.json"
 
 class Port:
     """The hub's USB port as pyserial shows it.  `plan` is what arrives, as
-    (seconds after opening, bytes); it dies after `dies` seconds."""
-    def __init__(self, plan, dies=None):
-        self.plan, self.dies, self.here = list(plan), dies, b""
+    (seconds after opening, bytes); it dies after `dies` seconds.  Its count of what
+    waits is right (`count` "right"), or 0 until something has been read ("late"),
+    or 0 for good ("never")."""
+    def __init__(self, plan, dies=None, count="right"):
+        self.plan, self.dies, self.here, self.count = list(plan), dies, b"", count
         self.opened, self.is_open, self.at_end = clock[0], True, lambda: None
+        self.timeout = None
 
     def _arrive(self):
         t = clock[0] - self.opened
         if self.dies is not None and t >= self.dies:
+            tick(0.001)
             raise serial.SerialException("device disconnected")
         while self.plan and self.plan[0][0] <= t + 1e-9:
             self.here += self.plan.pop(0)[1]
@@ -71,10 +86,12 @@ class Port:
     @property
     def in_waiting(self):
         self._arrive()
-        return len(self.here)
+        return len(self.here) if self.count == "right" else 0
 
     def read(self, n=1):                 # all n, or what has come in the timeout
-        end = clock[0] + B.Bridge.READ_TIMEOUT
+        if self.count == "late":
+            self.count = "right"
+        end = clock[0] + self.timeout
         self._arrive()
         while len(self.here) < n and clock[0] < end:
             tick(0.001)
@@ -172,12 +189,13 @@ def start(*ports, state=None, attach=lambda b: None):
     STATE.unlink(missing_ok=True)
     if state:
         STATE.write_text(json.dumps(state))
-    todo = list(ports)
+    todo, timeouts = list(ports), set()
     b = Rig()
 
     def opens(port, baudrate, timeout):
+        timeouts.add(timeout)
         p = todo.pop(0)
-        p.opened = clock[0]
+        p.opened, p.timeout = clock[0], timeout
         if not todo:
             p.at_end = lambda: setattr(b, "_running", False)
         return p
@@ -194,6 +212,7 @@ def start(*ports, state=None, attach=lambda b: None):
     # Or the reply to a command sent meanwhile would be skipped with the rest.
     assert not any(usable), "the link counts as connected while it is read off"
     b._rx_loop()
+    assert timeouts == {B.Bridge.USB_READ_TIMEOUT}, f"the port was opened with timeouts {timeouts}"
     return got
 
 
@@ -201,44 +220,64 @@ def start(*ports, state=None, attach=lambda b: None):
 print("1. what waits in the hub when the port is opened:")
 
 
-def read_off(plan, **kw):
-    """-> what read_waiting() took, how long it needed, and the transport."""
+def read_off(plan, busy_at=None, busy_for=0.0, **kw):
+    """-> what read_waiting() took, how long it needed, how long the first byte took,
+    and the transport.  Another thread keeps Python `busy_at` s after the opening."""
     port = Port(plan, **kw)
-    B.serial = types.SimpleNamespace(Serial=lambda *a, **k: port,
-                                     SerialException=serial.SerialException)
-    t = B._SerialTransport("/dev/hub")
+    B.serial = types.SimpleNamespace(Serial=lambda *a, timeout, **k: (
+        setattr(port, "timeout", timeout), port)[1], SerialException=serial.SerialException)
+    t = B._SerialTransport("/dev/hub", B.Bridge.USB_READ_TIMEOUT)
     port.opened = t0 = clock[0]
-    return t.read_waiting(), clock[0] - t0, t
+    busy[:] = [] if busy_at is None else [(t0 + busy_at, busy_for)]
+    old, first = t.read_waiting()
+    busy.clear()
+    return old, clock[0] - t0, first, t
 
 
 FULL = bytes(range(256)) * 32
 assert len(FULL) == 8192
 HOLDS = B._SerialTransport.HUB_HOLDS
 
-got, took, _ = read_off([])
-assert got == b"" and 0.29 < took < 0.35, f"nothing waits: {len(got)} bytes after {took:.3f} s"
-print("   nothing: goes on after 0.3 s                                OK")
-got, took, _ = read_off(usb(FULL))
-assert got == FULL and took < 0.25, f"a full buffer: {len(got)} bytes after {took:.3f} s"
+got, took, _, _ = read_off([])
+assert got == b"" and 1.15 < took < 1.3, f"nothing waits: {len(got)} bytes after {took:.3f} s"
+print("   nothing at all: goes on after 1.2 s                         OK")
+got, took, first, _ = read_off(usb(FULL))
+assert got == FULL and took < 0.2, f"a full buffer: {len(got)} bytes after {took:.3f} s"
+assert first < 0.010, f"the first byte came after 1 ms: {1000 * first:.0f} ms is said"
 print("   a full buffer: all of it, in %3.0f ms                        OK" % (1000 * took))
-got, took, _ = read_off(usb(FULL, first=0.262))
-assert got == FULL, f"the first byte after 262 ms: {len(got)} of 8192 bytes were taken"
-print("   the first byte after 262 ms (2026-12-22 20:22:07): all      OK")
+for late in (0.262, 0.307, 0.900):
+    got, took, first, _ = read_off(usb(FULL, first=late))
+    assert got == FULL, f"the first byte after {late} s: {len(got)} of 8192 bytes were taken"
+    assert -0.001 < first - late < 0.010, f"the first byte after {late} s: {first:.3f} s is said"
+print("   the first byte after 262, 307 or 900 ms: still all          OK")
+for ms in (80, 350):
+    for at in range(0, 200):
+        got, took, _, _ = read_off(usb(FULL), busy_at=at / 1000, busy_for=ms / 1000)
+        assert got == FULL, (f"the app is busy for {ms} ms, {at} ms after the opening: "
+                             f"{len(got)} of 8192 bytes were taken")
+print("   the app busy for 80 or 350 ms, whenever that is: still all  OK")
+for count in ("late", "never"):
+    got, took, _, _ = read_off(usb(FULL), count=count)
+    assert got == FULL, f"the port's count of what waits is {count} right: {len(got)} bytes taken"
+print("   the port does not say how much waits: still all             OK")
 half = [(t + (0.027 if i >= 64 else 0), d) for i, (t, d) in enumerate(usb(FULL))]
-got, took, _ = read_off(half)
+got, took, _, _ = read_off(half)
 assert got == FULL, f"a pause of 27 ms halfway: {len(got)} of 8192 bytes were taken"
 print("   a pause of 27 ms halfway: still all                         OK")
-got, took, _ = read_off([(0.012 * i, b"x" * 40) for i in range(1, 2000)])
+got, took, _, _ = read_off([(0.012 * i, b"x" * 40) for i in range(1, 2000)])
 assert took < 1.1, f"with five mounts talking it went on for {took:.1f} s"
 print("   five mounts talking, never a pause of 50 ms: %.1f s at most  OK" % took)
-got, took, _ = read_off(usb(FULL * 4))
+got, took, _, _ = read_off(usb(FULL * 4))
 assert len(got) == HOLDS, f"{len(got)} bytes were taken, the hub can hold {HOLDS}"
 print("   more than the hub can hold: that is live, and is left       OK")
 try:
-    got, took, t = read_off(usb(FULL), dies=0.050)
+    got, took, _, t = read_off(usb(FULL), dies=0.050)
 except serial.SerialException as e:
     raise AssertionError(f"a port that goes while it is read stops the app's start: {e}")
 assert 0 < len(got) < 8192 and not t.alive, "a port that goes while it is read"
+got, took, _, t = read_off(usb(FULL, first=0.5), dies=0.010)
+assert got == b"" and not t.alive and took < 0.1, \
+    f"a port that goes before its first byte: it went on for {took:.2f} s"
 print("   the port goes while it is read: no error, and it is noticed OK")
 
 # ---- 2. the start of 2026-12-22 20:22:07 --------------------------------------------------
@@ -271,7 +310,7 @@ def that_start():
 
 SAID = ("NODE REBOOTED", "NODE UPTIME", "HUB USB", "HUB SERIAL", "PRESENCE", "HUB SILENT")
 with_manager = manager(Rig()) is not None
-fix = B.Bridge._set_aside, B.Bridge.HUB_LOOP_REPORT_S
+fix = B.Bridge._set_aside, B.Bridge.HUB_LOOP_REPORT_S       # and without it, first:
 B.Bridge._set_aside, B.Bridge.HUB_LOOP_REPORT_S = lambda self, transport: None, 0.0
 got, last_old, _ = that_start()
 lines = log.take(*SAID)
@@ -300,10 +339,11 @@ since = live[ids(live).index(got[0])][0]
 assert since < 0.5, f"the first message handed on was sent {since:.2f} s after the start"
 print("   every message from %.2f s after the start on is handed on       OK" % since)
 skip = [re.fullmatch(r"HUB USB: skipped (\d+) message\(s\) from before the app connected "
-                     r"\((\d+) bytes in (\d+) ms\)", l) for l in lines if "skipped" in l]
+                     r"\((\d+) bytes in (\d+) ms, the first after (\d+) ms\)", l)
+        for l in lines if "skipped" in l]
 assert len(skip) == 1 and skip[0], lines
-n, size, ms = map(int, skip[0].groups())
-assert n > 200 and 8100 < size < 8400 and 300 < ms < 600, skip[0].group(0)
+n, size, ms, first = map(int, skip[0].groups())
+assert n > 200 and 8100 < size < 8400 and 300 < ms < 600 and 261 < first < 265, skip[0].group(0)
 print("   one line says so: %s" % skip[0].group(0))
 assert "HUB SERIAL (earlier): ESP-NOW peer 1 refreshed" in lines, lines
 print("   what the hub printed is logged, as earlier                     OK")
@@ -311,6 +351,13 @@ assert [l for l in lines if l.startswith("HUB USB serial")] == \
     ["HUB USB serial: being read cleanly, no frames dropped"], lines
 print("   77% dropped before the app was there: not said.  The next")
 print("   report, 30 s on: read cleanly                                  OK")
+
+# A hub that has nothing to say yet: one line for that too, so the log always tells
+# which of the two it was.
+start(Port([(1.5, frame(1, Cmd.STATUS, IDLE))]))
+lines = log.take("HUB USB")
+assert lines == ["HUB USB: the hub had nothing waiting, and said nothing in 1.2 s"], lines
+print("   a hub that says nothing for that long: a line says that        OK")
 
 # ---- 3. a hub that did restart ---------------------------------------------------------------
 print("\n3. the hub was flashed while the app was closed:")
@@ -388,6 +435,7 @@ live = talk(0.001, 6.0, 5000, report={3.1: 100})
 sent = ids(live)
 b._reconnect_params = {"type": "tcp", "host": "hub", "port": 7777}
 link = Sock(usb(b"", 0.001, live))
+link.port.timeout = B.Bridge.READ_TIMEOUT
 link.port.at_end = lambda: setattr(b, "_running", False)
 log.take()
 b._start(B._TcpTransport(link))

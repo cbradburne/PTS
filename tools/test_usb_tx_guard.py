@@ -505,10 +505,11 @@ class Link:
         if what[0] == "data":
             self.script.pop(0)
             return b"\n"
-        what[1] -= 1                                       # ["quiet", reads]
-        if what[1] <= 0:
+        waited = b.USB_READ_TIMEOUT if b._on_usb() else b.READ_TIMEOUT
+        what[1] -= waited                                  # ["quiet", seconds]
+        if what[1] < 1e-6:
             self.script.pop(0)
-        clock[0] += b.READ_TIMEOUT
+        clock[0] += waited
         return b""
 
 
@@ -518,7 +519,7 @@ def listen(kind, *script):
     b = B.Bridge()
     b._reconnect_params = {"type": kind}
     b._transport = Link([list(s) for s in script])
-    b._attempt_reconnect = lambda: setattr(b._transport, "alive", True)
+    b._attempt_reconnect = lambda link: setattr(b._transport, "alive", True)
     b._running = True
     lines.take()
     b._rx_loop()
@@ -529,29 +530,30 @@ real = B.time
 B.time = types.SimpleNamespace(monotonic=lambda: clock[0], perf_counter=lambda: clock[0],
                                sleep=lambda s: clock.__setitem__(0, clock[0] + s), time=real.time)
 try:
-    got = listen("serial", ("data",), ("quiet", 95), ("data",), ("quiet", 95))
+    got = listen("serial", ("data",), ("quiet", 9.5), ("data",), ("quiet", 9.5))
     assert got == [], got
     print("   under 10 s, twice: nothing                                     OK")
-    got = listen("serial", ("data",), ("quiet", 237600), ("data",), ("quiet", 50), ("data",))
+    got = listen("serial", ("data",), ("quiet", 23760), ("data",), ("quiet", 5), ("data",))
     assert len(got) == 2, got
     assert got[0][0] == "WARNING" and got[0][1].startswith(
         "HUB SILENT — nothing at all from it for 10 s, though the USB port is open.") \
         and "unplug the hub" in got[0][1], got
     assert got[1] == ("INFO", "HUB HEARD AGAIN after 6:36:00 of silence"), got
     print("   6.6 h of silence: one line after 10 s, one when it is back     OK")
-    got = listen("serial", ("data",), ("quiet", 150), ("lost",), ("quiet", 150), ("data",))
+    got = listen("serial", ("data",), ("quiet", 15), ("lost",), ("quiet", 15), ("data",))
     assert len(got) == 2 and got[1][1] == "HUB HEARD AGAIN after 0:00:31 of silence", got
     print("   the port lost and found on the way: still one silence          OK")
-    got = listen("serial", ("quiet", 150))
+    got = listen("serial", ("quiet", 15))
     assert len(got) == 1, got
     print("   never heard since the app connected: told as well              OK")
-    got = listen("tcp", ("data",), ("quiet", 150))
-    assert len(got) == 1 and got[0][1].endswith("though the connection is open."), got
+    got = listen("tcp", ("data",), ("quiet", 15))
+    assert len(got) == 1 and "nothing at all from it for 10 s" in got[0][1] \
+        and got[0][1].endswith("though the connection is open."), got
     print("   over the network: no word about unplugging it                  OK")
-    got = listen("serial", ("data",), ("quiet", 5), ("sleep", 30000), ("quiet", 5), ("data",))
+    got = listen("serial", ("data",), ("quiet", 0.5), ("sleep", 30000), ("quiet", 0.5), ("data",))
     assert got == [], got
     print("   the PC asleep for 8 h: not the hub's silence                   OK")
-    got = listen("serial", ("data",), ("quiet", 60), ("lost",), ("quiet", 60), ("data",))
+    got = listen("serial", ("data",), ("quiet", 6), ("lost",), ("quiet", 6), ("data",))
     assert got == [], got
     print("   a new link starts from nothing: time for the hub to boot       OK")
     b._last_rx_t = clock[0] - 3.4

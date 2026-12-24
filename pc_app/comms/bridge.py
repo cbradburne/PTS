@@ -119,7 +119,7 @@ class _SerialTransport:
     # sketch, and two USB packets on their way.
     HUB_HOLDS = 8192 + 2 * 64
 
-    def __init__(self, port: str, read_timeout: float = 0.1):
+    def __init__(self, port: str, read_timeout: float = 0.05):
         # NOTE: pyserial asserts DTR on open, which the ESP32-S3's native USB
         # treats as "host connected" — the hub needs it to send (with
         # setTxTimeoutMs(0) it drops TX when DTR is low).  Asserting DTR also
@@ -145,24 +145,32 @@ class _SerialTransport:
             self._alive = False
             return b""
 
-    def read_waiting(self) -> bytes:
+    def read_waiting(self) -> tuple[bytes, float]:
         """What the hub had waiting when the port was opened (Bridge._set_aside
-        says why).  It comes in one go, so a pause of 50 ms ends it.  With several
-        mounts on there may be no such pause: then the size of the hub's buffer
-        ends it, or a second."""
-        old, opened = b"", time.monotonic()
-        until = opened + 0.3        # the first of it: 262 ms at one start on 2026-12-22
-        try:
-            while len(old) < self.HUB_HOLDS and time.monotonic() < until:
-                n = self._s.in_waiting
-                if n:
-                    old += self._s.read(min(n, self.HUB_HOLDS - len(old)))
-                    until = min(time.monotonic() + 0.05, opened + 1.0)
-                else:
-                    time.sleep(0.005)
-        except (serial.SerialException, OSError, TypeError):
-            self._alive = False     # as in read()
-        return old
+        says why), and how many seconds its first byte took.
+
+        It comes in one go, so a pause ends it: a read that waited (USB_READ_TIMEOUT)
+        and brought nothing.  With several mounts on there may be no pause: then the
+        size of the hub's buffer ends it, or a second.  The hub reports on itself
+        every second, so that is how long the first byte is waited for.
+
+        The clock must not end it between two looks at the port.  At first it did,
+        after 0.3 s without a byte.  At the start of 2026-12-24 18:24:15 none was seen
+        in that time, and all the old messages came right after it, as news.  Why is
+        not known, but a thread that keeps Python to itself meanwhile is enough.
+        """
+        old, first, opened = b"", 0.0, time.monotonic()
+        while len(old) < self.HUB_HOLDS and self.alive:
+            got = self.read(self.HUB_HOLDS - len(old))
+            took = time.monotonic() - opened
+            if got:
+                first = first if old else took
+                old += got
+                if took > first + 1.0:
+                    break
+            elif old or took > 1.2:
+                break
+        return old, first
 
     def write(self, data: bytes) -> None:
         try:
@@ -251,7 +259,9 @@ class _TcpTransport:
 
 class Bridge:
 
-    READ_TIMEOUT     = 0.1   # seconds — applies to both serial and TCP reads
+    READ_TIMEOUT     = 0.1   # seconds — TCP: its reads, and its writes too
+    USB_READ_TIMEOUT = 0.05  # seconds — USB: shorter than the time between two
+                             # messages of a mount, so that read_waiting() ends
     RECONNECT_DELAY  = 1.0   # seconds before an auto-reconnect attempt (enough
                              # for the OS to release the serial handle); the
                              # reconnect retries on failure, so this can be short.
@@ -345,6 +355,13 @@ class Bridge:
         self._reconnect_cbs: list[Callable] = []
         self._reader = PacketReader()
         self._running = False
+        # The number of the link there is: one up with each new link, and with its
+        # end.  The threads of a link run while it is that one (_mine).  Until
+        # 2026-12-24 they went by _running alone, which a new link had set again
+        # before they looked: each change of the connection in Settings left three
+        # threads more, and each of those reconnected for itself.
+        self._link_no = 0
+        self._link_lock = threading.Lock()   # for which link that is; never held to send
         self._rx_thread: Optional[threading.Thread] = None
         self._tx_thread: Optional[threading.Thread] = None
         self._monitor_thread: Optional[threading.Thread] = None
@@ -485,14 +502,16 @@ class Bridge:
                 log.error(f"Sent-frame callback error: {e}")
 
     def on_reconnect(self, cb: Callable) -> None:
-        """Register a callback invoked after a successful auto-reconnect."""
-        self._reconnect_cbs.append(cb)
+        """Register a callback invoked after a successful auto-reconnect.  Once
+        is enough: the window does so at each connect."""
+        if cb not in self._reconnect_cbs:
+            self._reconnect_cbs.append(cb)
 
     def connect(self, port_name: str) -> bool:
         """Open a USB serial connection (bench / development use)."""
         self._reconnect_params = {'type': 'serial', 'port': port_name}
         try:
-            transport = _SerialTransport(port_name, self.READ_TIMEOUT)
+            transport = _SerialTransport(port_name, self.USB_READ_TIMEOUT)
         except serial.SerialException as e:
             log.error(f"Serial connect failed ({port_name}): {e}")
             return False
@@ -519,15 +538,12 @@ class Bridge:
     def disconnect(self) -> None:
         """Stop background threads and close the transport."""
         self._reconnect_params = None   # suppress auto-reconnect on intentional close
-        self._running = False
-        self._connected = False
-        if self._transport:
-            self._transport.close()
-            self._transport = None
+        self._end_link()
 
     @property
     def connected(self) -> bool:
-        return self._connected and self._transport is not None and self._transport.alive
+        transport = self._transport
+        return self._connected and transport is not None and transport.alive
 
     def send(self, packet_bytes: bytes) -> None:
         """Queue a packet for transmission. Non-blocking."""
@@ -538,14 +554,15 @@ class Bridge:
         """Write directly to the transport, bypassing the queue. Use for E-STOP only.
         True if it went out."""
         sent_t = None
-        with self._lock:
-            if self._transport and self._transport.alive:
+        transport, lock = self._for_sending()
+        with lock:
+            if transport and transport.alive:
                 try:
-                    self._transport.write(packet_bytes)
+                    transport.write(packet_bytes)
                     sent_t = time.perf_counter()
                 except Exception as e:
                     log.error(f"E-STOP send failed: {e}")
-                    self._connected = False
+                    transport.mark_dead()
         if sent_t is not None:
             self._tell_sent(packet_bytes, sent_t)
         return sent_t is not None
@@ -561,28 +578,76 @@ class Bridge:
 
     def _start(self, transport: _SerialTransport | _TcpTransport) -> None:
         """Attach a transport and start background threads."""
-        if self._running:
-            self.disconnect()
+        # The link before may be lost, and trying to reconnect: OK in Settings
+        # connects just then too.  What to reconnect with is this link's by now.
+        self._end_link()
+        link = self._link_no
         self._reader = PacketReader()   # fresh reader per connection
         if isinstance(transport, _SerialTransport):
             self._set_aside(transport)
-        self._transport = transport
-        self._connected = True
-        self._running = True
-        now = time.monotonic()
-        self._last_connect_t    = now   # start the post-connect grace
-        self._last_tracked_tx_t = now
-        self._rx_thread = threading.Thread(target=self._rx_loop, daemon=True,
-                                           name="bridge-rx")
-        self._tx_thread = threading.Thread(target=self._tx_loop, daemon=True,
-                                           name="bridge-tx")
+        self._go_live(link, transport, self._reader)
+        self._rx_thread = threading.Thread(target=self._rx_loop, args=(link,),
+                                           daemon=True, name="bridge-rx")
+        self._tx_thread = threading.Thread(target=self._tx_loop, args=(link,),
+                                           daemon=True, name="bridge-tx")
         self._rx_thread.start()
         self._tx_thread.start()
         # The monitor thread drives wedge detection + recovery, not just the
         # health log, so it must always run regardless of HEALTH_LOG_INTERVAL.
-        self._monitor_thread = threading.Thread(target=self._monitor_loop,
+        self._monitor_thread = threading.Thread(target=self._monitor_loop, args=(link,),
                                                 daemon=True, name="bridge-mon")
         self._monitor_thread.start()
+
+    def _mine(self, link: int) -> bool:
+        """For a thread of link number `link`: is that still the link there is?"""
+        return self._running and link == self._link_no
+
+    def _end_link(self) -> None:
+        """Close the link there is, if any.  Its threads end when they next look:
+        one may be asleep before an attempt to reconnect, or in the middle of it."""
+        with self._link_lock:
+            self._link_no += 1
+            self._running = self._connected = False
+            old = self._transport
+            self._transport, self._lock = None, threading.Lock()
+        if old:
+            old.close()
+
+    def _go_live(self, link: int, transport: _SerialTransport | _TcpTransport,
+                 reader: PacketReader) -> bool:
+        """Link number `link` goes through `transport` from here on.  False, and
+        nothing is changed, if another link has taken its place meanwhile."""
+        with self._link_lock:
+            if link != self._link_no:
+                return False
+            self._transport, self._lock = transport, threading.Lock()
+            self._reader = reader
+            # What the link before has not sent was for then: a mount must not move
+            # now for a button that was pressed while a write hung.
+            late, self._send_queue = self._send_queue, queue.Queue()
+            self._running = self._connected = True
+        if not late.empty():
+            log.warning("Not sent, as it would be late now: %d command(s) from before this "
+                        "connection (%s)", late.qsize(), ", ".join(sorted(
+                            {_cmd_name(d[_PKT_OFF_CMD]) for d in late.queue
+                             if len(d) > _PKT_OFF_CMD})))
+        # Commands in flight before this are void (the transport — and possibly
+        # the hub, if this followed a CMD_HUB_RESTART — was reset), and will
+        # never be ACKed.  Drop them so the wedge detector starts clean and
+        # doesn't immediately re-escalate on stale entries.
+        with self._diag_lock:
+            self._pending_acks.clear()
+        # Restart the post-connect grace and probe clock on the fresh pipe.
+        self._last_connect_t = self._last_tracked_tx_t = time.monotonic()
+        return True
+
+    def _for_sending(self) -> tuple[Optional[_SerialTransport | _TcpTransport],
+                                    threading.Lock]:
+        """The transport there is, and the lock to hold while writing to it, so that
+        one message goes out at a time.  Each has its own: a write that hangs on the
+        old one must not hold up the new one, the E-STOP least of all."""
+        with self._link_lock:
+            return self._transport, self._lock
 
     def _set_aside(self, transport: _SerialTransport) -> None:
         """Skip what the hub kept for its USB port while no app was reading it.
@@ -598,7 +663,7 @@ class Bridge:
         message cut in two here is not lost.
         """
         opened = time.monotonic()
-        old = transport.read_waiting()
+        old, first = transport.read_waiting()
         took = time.monotonic() - opened
         skipped = 0
         for i in range(0, len(old), 256):       # in the pieces _rx_loop reads
@@ -608,50 +673,63 @@ class Bridge:
                 log.info(f"HUB SERIAL (earlier): {line}")
         if old:
             log.info("HUB USB: skipped %d message(s) from before the app connected "
-                     "(%d bytes in %.0f ms)", skipped, len(old), 1000 * took)
+                     "(%d bytes in %.0f ms, the first after %.0f ms)",
+                     skipped, len(old), 1000 * took, 1000 * first)
+        else:
+            log.info("HUB USB: the hub had nothing waiting, and said nothing in %.1f s", took)
 
     def _on_usb(self) -> bool:
         return (self._reconnect_params or {}).get("type") == "serial"
 
-    def _rx_loop(self) -> None:
+    def _rx_loop(self, link: Optional[int] = None) -> None:
         # Outer guard: a daemon thread that dies silently is exactly how the
         # "looks connected but unresponsive" stall hides.  Log loudly on exit.
+        link = self._link_no if link is None else link
         self._empty_reads = 0
         try:
-            while self._running:
-                if not self._transport or not self._transport.alive:
-                    self._connected = False
+            while True:
+                with self._link_lock:
+                    if not self._mine(link):
+                        break
+                    transport, reader = self._transport, self._reader
+                    up = transport is not None and transport.alive
+                    if not up:
+                        self._connected = False
+                if not up:
                     self._empty_reads = 0      # the next link starts from nothing
-                    if self._transport:
+                    if transport:
                         # Release the dead handle so the OS frees the port before
                         # we try to reopen it.  Guard it: a close() that raises
                         # must never escape and kill this thread, or auto-reconnect
                         # (which only runs here) would be lost permanently.
                         try:
-                            self._transport.close()
+                            transport.close()
                         except Exception as e:
                             log.warning(f"Transport close during reconnect raised: {e}")
-                    if self._running and self._reconnect_params:
+                    if self._reconnect_params:
                         log.warning("Transport lost — reconnecting in %.1fs",
                                     self.RECONNECT_DELAY)
                         time.sleep(self.RECONNECT_DELAY)
-                        self._attempt_reconnect()
+                        if self._mine(link):
+                            self._attempt_reconnect(link)
                     else:
                         time.sleep(0.1)
                     continue
                 try:
-                    data = self._transport.read(256)
+                    data = transport.read(256)
+                    if not self._mine(link):
+                        break
                     self._note_hub_silence(bool(data))
                     if data:
                         self._last_rx_t = time.monotonic()
-                        self._reader.feed(data)
-                        for pkt in self._reader.packets():
+                        reader.feed(data)
+                        for pkt in reader.packets():
                             self._rx_pkt_count += 1
                             self._dispatch(pkt)
                         # The hub's own Serial.printf() diagnostics share this
                         # link with the binary protocol, so surface them here —
                         # in a raw terminal they're unreadable amongst the frames.
-                        for line in self._reader.text_lines():
+                        for line in reader.text_lines():
                             log.info(f"HUB SERIAL: {line}")
                 except Exception as e:
                     log.error(f"RX loop error: {e}")
@@ -659,10 +737,11 @@ class Bridge:
         except Exception:
             log.exception("RX thread died with an unhandled exception")
         finally:
-            log.warning("RX thread EXITING (running=%s) — no more packets will "
-                        "be received until reconnect", self._running)
+            if self._mine(link):         # it died: its link is still there
+                log.warning("RX thread EXITING — no more packets will be received "
+                            "until reconnect")
 
-    def _attempt_reconnect(self) -> None:
+    def _attempt_reconnect(self, link: int) -> None:
         """Called from _rx_loop when the transport has died.  Tries to restore
         the connection using the parameters saved at connect time."""
         params = self._reconnect_params
@@ -677,23 +756,12 @@ class Bridge:
                 sock.settimeout(self.READ_TIMEOUT)
                 new_transport: _SerialTransport | _TcpTransport = _TcpTransport(sock)
             else:
-                new_transport = _SerialTransport(params['port'], self.READ_TIMEOUT)
+                new_transport = _SerialTransport(params['port'], self.USB_READ_TIMEOUT)
 
-            now = time.monotonic()
-            with self._lock:
-                self._transport = new_transport
-                self._connected = True
-                self._reader    = PacketReader()
-            # Commands in flight before the reconnect are void (the transport — and
-            # possibly the hub, if this followed a CMD_HUB_RESTART — was reset), and
-            # will never be ACKed.  Drop them so the wedge detector starts clean and
-            # doesn't immediately re-escalate on stale entries.
-            with self._diag_lock:
-                self._pending_acks.clear()
-            # Restart the post-connect grace and probe clock on the fresh pipe.
-            self._last_connect_t    = now
-            self._last_tracked_tx_t = now
-
+            if (params != self._reconnect_params       # Settings has a new address,
+                    or not self._go_live(link, new_transport, PacketReader())):
+                new_transport.close()                  # or a new link, or ended this one
+                return
             log.info("Auto-reconnect successful")
             for cb in self._reconnect_cbs:
                 try:
@@ -704,27 +772,29 @@ class Bridge:
         except Exception as e:
             log.warning(f"Auto-reconnect failed: {e}")
 
-    def _tx_loop(self) -> None:
+    def _tx_loop(self, link: Optional[int] = None) -> None:
         # Outer guard — see _rx_loop.  A silently-dead TX thread is the prime
         # suspect for "speed dials do nothing but the camera still looks live".
+        link = self._link_no if link is None else link
         try:
-            while self._running:
+            while self._mine(link):
                 try:
                     data = self._send_queue.get(timeout=0.05)
                 except queue.Empty:
                     continue
                 sent_t = None
-                with self._lock:
-                    if self._transport and self._transport.alive:
+                transport, lock = self._for_sending()
+                with lock:
+                    if transport and transport.alive:
                         try:
-                            self._transport.write(data)
+                            transport.write(data)
                             self._tx_written_count += 1
                             sent_t = time.perf_counter()
                             self._last_tx_t = time.monotonic()
                             self._note_tx_command(data)
                         except Exception as e:
                             log.warning(f"TX error: {e}")
-                            self._connected = False
+                            transport.mark_dead()    # the RX loop reconnects
                     else:
                         # Transport gone but a command was queued — note it so
                         # the health line's queued/written gap is explained.
@@ -734,8 +804,9 @@ class Bridge:
         except Exception:
             log.exception("TX thread died with an unhandled exception")
         finally:
-            log.warning("TX thread EXITING (running=%s) — queued commands will "
-                        "NOT be sent until reconnect", self._running)
+            if self._mine(link):
+                log.warning("TX thread EXITING — queued commands will NOT be sent "
+                            "until reconnect")
 
     def _dispatch(self, pkt: Packet) -> None:
         # Any packet from a real mount (1-5) proves it's present — used by the
@@ -759,7 +830,7 @@ class Bridge:
             except Exception as e:
                 log.error(f"Packet callback error: {e}")
 
-    _empty_reads = 0             # in a row on this link, each READ_TIMEOUT long
+    _empty_reads = 0             # in a row on this link, each a read timeout long
     _silent_from = 0.0           # when the silence began
     _silent_told = False
 
@@ -783,10 +854,11 @@ class Bridge:
         if self._empty_reads == 0 and not self._silent_told:
             self._silent_from = now
         self._empty_reads += 1
-        if self._silent_told or self._empty_reads * self.READ_TIMEOUT < self.HUB_SILENT_S:
+        usb = self._on_usb()
+        each = self.USB_READ_TIMEOUT if usb else self.READ_TIMEOUT
+        if self._silent_told or self._empty_reads * each < self.HUB_SILENT_S:
             return
         self._silent_told = True
-        usb = self._on_usb()
         log.warning("HUB SILENT — nothing at all from it for %.0f s, though the %s is open.%s",
                     now - self._silent_from, "USB port" if usb else "connection",
                     "  Phones on its WiFi may still work.  If it stays silent, unplug "
@@ -2334,7 +2406,7 @@ class Bridge:
                 return mt
         return 0
 
-    def _monitor_loop(self) -> None:
+    def _monitor_loop(self, link: Optional[int] = None) -> None:
         """Periodic health snapshot — diagnostic aid for the stall where the UI
         still shows the camera connected but commands stop reaching the hub.
 
@@ -2349,10 +2421,11 @@ class Bridge:
                                                (UI not calling send(), or the
                                                mount_manager not dispatching)
         """
+        link = self._link_no if link is None else link
         last_health = 0.0
-        while self._running:
+        while self._mine(link):
             time.sleep(self.MONITOR_TICK_S)
-            if not self._running:
+            if not self._mine(link):
                 break
             now = time.monotonic()
 
@@ -2411,9 +2484,9 @@ class Bridge:
                     # Only MARK it dead — the RX loop is the single owner of
                     # close()+reconnect; closing here too races pyserial's Windows
                     # close() and can crash the RX thread.
-                    with self._lock:
-                        if self._transport:
-                            self._transport.mark_dead()
+                    transport = self._transport
+                    if transport:
+                        transport.mark_dead()
                 else:
                     # Serial: the USB link is healthy when this fires (hub_rx still
                     # climbing) — this is a hub→mount ESP-NOW send wedge that reopening
@@ -2454,7 +2527,8 @@ class Bridge:
                 tx_age = (now - self._last_tx_t) if self._last_tx_t is not None else -1.0
                 rx_alive = self._rx_thread.is_alive() if self._rx_thread else False
                 tx_alive = self._tx_thread.is_alive() if self._tx_thread else False
-                transport_alive = bool(self._transport and self._transport.alive)
+                transport = self._transport
+                transport_alive = bool(transport and transport.alive)
                 hub_diag_age = (now - self._hub_diag_rx_t
                                 if self._hub_diag_rx_t is not None else -1.0)
                 log.info(
