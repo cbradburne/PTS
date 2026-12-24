@@ -50,7 +50,7 @@ from .protocol import (PacketReader, Packet, Cmd, decode_health, bridge_reinits,
                        HUB_NET_TO_ALL, HUB_NET_TO_GROUP, HUB_NET_P_ARP,
                        HUB_NET_P_UDP4, HUB_NET_P_TCP4, HUB_NET_P_IP4,
                        HUB_NET_P_UDP6, HUB_NET_P_IP6, HUB_NET_P_OTHER)
-from .reboot_check import NodeReport, rebooted
+from .reboot_check import NodeReport, rebooted, wrapped
 from .startup_quiet import StartupQuiet, start_up_reason, START_UP_S
 
 log = logging.getLogger(__name__)
@@ -115,6 +115,9 @@ class _SerialTransport:
     """Wraps a pyserial Serial object with a uniform read/write interface."""
 
     BAUD = 921600
+    # The most the hub can have waiting for this port: SERIAL_TX_BUF in its
+    # sketch, and two USB packets on their way.
+    HUB_HOLDS = 8192 + 2 * 64
 
     def __init__(self, port: str, read_timeout: float = 0.1):
         # NOTE: pyserial asserts DTR on open, which the ESP32-S3's native USB
@@ -141,6 +144,25 @@ class _SerialTransport:
             # (TypeError: in_waiting on a port that disconnect() has just closed.)
             self._alive = False
             return b""
+
+    def read_waiting(self) -> bytes:
+        """What the hub had waiting when the port was opened (Bridge._set_aside
+        says why).  It comes in one go, so a pause of 50 ms ends it.  With several
+        mounts on there may be no such pause: then the size of the hub's buffer
+        ends it, or a second."""
+        old, opened = b"", time.monotonic()
+        until = opened + 0.3        # the first of it: 262 ms at one start on 2026-12-22
+        try:
+            while len(old) < self.HUB_HOLDS and time.monotonic() < until:
+                n = self._s.in_waiting
+                if n:
+                    old += self._s.read(min(n, self.HUB_HOLDS - len(old)))
+                    until = min(time.monotonic() + 0.05, opened + 1.0)
+                else:
+                    time.sleep(0.005)
+        except (serial.SerialException, OSError, TypeError):
+            self._alive = False     # as in read()
+        return old
 
     def write(self, data: bytes) -> None:
         try:
@@ -296,6 +318,10 @@ class Bridge:
     # The hub reports on itself every second, so this long with nothing at all
     # means that it has stopped sending.
     HUB_SILENT_S = 10.0
+
+    # How often the hub reports on its loop and its USB port (LOOP_REPORT_MS in
+    # its sketch), with a second to spare.
+    HUB_LOOP_REPORT_S = 31.0
 
     # Diagnostic: how often the health-monitor thread logs a status snapshot.
     # Set to 0 to disable.  Lower it (e.g. 5) when actively reproducing a stall.
@@ -537,13 +563,15 @@ class Bridge:
         """Attach a transport and start background threads."""
         if self._running:
             self.disconnect()
+        self._reader = PacketReader()   # fresh reader per connection
+        if isinstance(transport, _SerialTransport):
+            self._set_aside(transport)
         self._transport = transport
         self._connected = True
         self._running = True
         now = time.monotonic()
         self._last_connect_t    = now   # start the post-connect grace
         self._last_tracked_tx_t = now
-        self._reader = PacketReader()   # fresh reader per connection
         self._rx_thread = threading.Thread(target=self._rx_loop, daemon=True,
                                            name="bridge-rx")
         self._tx_thread = threading.Thread(target=self._tx_loop, daemon=True,
@@ -555,6 +583,35 @@ class Bridge:
         self._monitor_thread = threading.Thread(target=self._monitor_loop,
                                                 daemon=True, name="bridge-mon")
         self._monitor_thread.start()
+
+    def _set_aside(self, transport: _SerialTransport) -> None:
+        """Skip what the hub kept for its USB port while no app was reading it.
+
+        It keeps the FIRST 8 KB, so this is from just after the last app closed,
+        however long ago that was.  Until 2026-12-24 it was taken for news at
+        every start: a false NODE REBOOTED (the uptime was minutes or hours
+        short), a mount that was off shown as active, old camera readings logged
+        as today's.
+
+        What the hub printed is still logged, as earlier: its start-up, or a
+        crash, can be in it.  The live stream goes on in the same reader, so a
+        message cut in two here is not lost.
+        """
+        opened = time.monotonic()
+        old = transport.read_waiting()
+        took = time.monotonic() - opened
+        skipped = 0
+        for i in range(0, len(old), 256):       # in the pieces _rx_loop reads
+            self._reader.feed(old[i:i + 256])
+            skipped += len(self._reader.packets())
+            for line in self._reader.text_lines():
+                log.info(f"HUB SERIAL (earlier): {line}")
+        if old:
+            log.info("HUB USB: skipped %d message(s) from before the app connected "
+                     "(%d bytes in %.0f ms)", skipped, len(old), 1000 * took)
+
+    def _on_usb(self) -> bool:
+        return (self._reconnect_params or {}).get("type") == "serial"
 
     def _rx_loop(self) -> None:
         # Outer guard: a daemon thread that dies silently is exactly how the
@@ -729,7 +786,7 @@ class Bridge:
         if self._silent_told or self._empty_reads * self.READ_TIMEOUT < self.HUB_SILENT_S:
             return
         self._silent_told = True
-        usb = (self._reconnect_params or {}).get("type") == "serial"
+        usb = self._on_usb()
         log.warning("HUB SILENT — nothing at all from it for %.0f s, though the %s is open.%s",
                     now - self._silent_from, "USB port" if usb else "connection",
                     "  Phones on its WiFi may still work.  If it stays silent, unplug "
@@ -1677,10 +1734,14 @@ class Bridge:
             if was:
                 elapsed  = max(0.0, time.time() - was.get("at", 0.0))
                 expected = was.get("uptime_s", 0) + elapsed
-                if h.uptime_s + self.NODE_UPTIME_TOLERANCE_S < expected:
+                if wrapped(was.get("uptime_s", 0), elapsed, h.uptime_s):
+                    self._note_uptime_wrap(who)
+                elif h.uptime_s + self.NODE_UPTIME_TOLERANCE_S < expected:
                     log.warning("NODE REBOOTED (while we were not watching) — %s "
                                 "uptime %.2fh, expected ~%.2fh | reset reason: %s",
                                 who, h.uptime_s / 3600.0, expected / 3600.0, rname)
+        elif prev is not None and wrapped(prev.uptime_s, cur.at - prev.at, h.uptime_s):
+            self._note_uptime_wrap(who)
         self._node_uptime[who] = cur
         self._node_state_save(who, h.uptime_s, h.reset_reason)
 
@@ -1690,6 +1751,11 @@ class Bridge:
             log.warning("%s [ANOMALY]", line)
         else:
             log.info(line)
+
+    def _note_uptime_wrap(self, who: str) -> None:
+        """Said, so that "up 0.00h" in the log is not taken for a reboot."""
+        log.info("NODE UPTIME — %s: its uptime has started again from 0, as it does "
+                 "every 49.7 days.  It did not reboot", who)
 
     def _note_hub_event(self, pkt: Packet) -> None:
         """Log a hub event (Cmd.HUB_EVENT).
@@ -1784,6 +1850,11 @@ class Bridge:
             # so a rotated log always establishes its baseline rather than
             # leaving it to be inferred from silence.
             state = "unread" if drop >= 100 else ("partial" if drop else "clean")
+            # It counts over the 30 s before the report.  What was dropped before
+            # this app opened the port is not its doing: the next report tells.
+            if (drop and self._on_usb()
+                    and time.monotonic() - self._last_connect_t < self.HUB_LOOP_REPORT_S):
+                state = self._hub_usb_state
             if state != self._hub_usb_state:
                 first = self._hub_usb_state is None
                 self._hub_usb_state = state

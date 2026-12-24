@@ -22,6 +22,11 @@ report interval — a mount that crashes, comes up, and crashes again:
   2. through the real Bridge: NODE REBOOTED for both crashes, with what shows it;
   3. through the real MountManager: the accounts say "rebooted".
 
+And a node that did not boot at all: after 49.7 days its uptime starts again from
+0.  The Foyer satellite's did on 2026-12-10, "NODE REBOOTED ... reset reason:
+POWERON", and it was said to have lost its power.  In each part, with the reboots
+that must still be seen around that moment.
+
 Run directly, or via tools/run_tests.sh.
 """
 import os, sys, pathlib, logging, struct, threading, types
@@ -29,9 +34,11 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 REPO = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "pc_app"))
 
-from comms.reboot_check import NodeReport as R, rebooted, REBOOT_SLACK_S
+from comms.reboot_check import NodeReport as R, rebooted, REBOOT_SLACK_S, UPTIME_WRAP_S
 
 NAMES = {1: "POWERON", 11: "USB"}
+W = 4294967                              # 2^32 ms in seconds: the last uptime a board can give
+assert W < UPTIME_WRAP_S < W + 1
 
 # ---- 1. the rule ------------------------------------------------------------------
 print("1. reboot_check.rebooted():")
@@ -63,6 +70,19 @@ cases = [  # (was, now, what it should say (None: not a reboot), why)
     (R(800000, 65535, 1, 0.0), R(800010, 65535, 1, 10.0), None,
      "a satellite's failed sends stopped at 65535"),
     (R(3, None, None, 0.0), R(4, 0, 1, 4.5), None, "nothing known to compare"),
+    # 49.7 days up: the uptime starts again from 0 by itself.
+    (R(W - 7, 9, 1, 0.0), R(2, 9, 1, 10.0), None, "49.7 days up: its uptime starts again"),
+    (R(W - 7, 9, 1, 0.0), R(592, 9, 1, 600.0), None, "the same, in a silence of 10 min"),
+    (R(W - 7, 9, 1, 0.0), R(2, 9, 1, 100.0), None, "the same, its report 90 s late"),
+    (R(W - 7, 9, 1, 0.0), R(2, 0, 1, 10.0),
+     "its failed sends went down from 9 to 0, and they count from boot",
+     "a reboot at that very moment"),
+    (R(W - 7, 0, 1, 0.0), R(2, 0, 11, 10.0), "its reset reason changed from POWERON to USB",
+     "flashed at that very moment"),
+    (R(W - 607, 9, 1, 0.0), R(3, 9, 1, 10.0), "its uptime went down",
+     "a reboot 10 min before that moment"),
+    (R(W - 7, 9, 1, 0.0), R(3, 9, 1, 3600.0), "its uptime went down",
+     "off from that moment on, back an hour later"),
     (R(3, 0, 1, 0.0), R(3, 0, 1, 3 + REBOOT_SLACK_S), None, "exactly the slack: not yet"),
     (R(3, 0, 1, 0.0), R(3, 0, 1, 3 + REBOOT_SLACK_S + 0.1),
      "it has been up 3 s, but its last report was 5 s ago", "just past the slack"),
@@ -91,6 +111,10 @@ for was, now, back, want, why in [
      "7 s on, back at 10 s: built before"),
     (R(3, 0, 3, 0.0), R(3, 0, 3, 15.0), 13.0, False,
      "younger than the silence: could have rebooted"),
+    (R(W - 7, 9, 1, 0.0), R(12, 9, 1, 20.0), 15.0, False,
+     "its uptime started again in the silence"),
+    (R(W - 7, 9, 1, 0.0), R(2, 9, 1, 60.0), 50.0, True,
+     "the same, built before it came back"),
 ]:
     got = held_up(was, now, back)
     assert got == want, f"{why}: got {got}, want {want}"
@@ -166,6 +190,41 @@ got = rb.take()
 assert got == [], f"a running mount with late, early and wrapping reports was called rebooted: {got}"
 print("   a running mount: late and early reports, failed sends wrapping:")
 print("   no NODE REBOOTED                                                OK")
+
+# 49.7 days up.  A mount that was powered up (POWERON) and the hub.
+again = Lines("NODE UPTIME")
+logging.getLogger(B.__name__).addHandler(again)
+said = ("NODE UPTIME — %s: its uptime has started again from 0, as it does every 49.7 days.  "
+        "It did not reboot")
+b = bare_bridge()
+for t, up in [(0, W - 17), (10, W - 7), (20, 2), (30, 12), (40, 22)]:
+    report(b, t, 2, up, 9, 1)
+    report(b, t, 0xFE, up, 377, 11)
+got, noted = rb.take(), again.take()
+assert got == [], f"boards up for 49.7 days were called rebooted: {got}"
+assert noted == [said % "cam2/bridge", said % "hub"], noted
+assert not b.startup.quiet(2, 21.0), "the mount was taken as just powered up"
+print("   49.7 days up, uptime from 0 again: said once, as that, and")
+print("   neither a NODE REBOOTED nor a START-UP                          OK")
+
+# The same while the app was closed: closed at W - 1000 s, for 5000 s.
+def opened(uptime_s, closed_at=W - 1000, away=5000.0):
+    b = bare_bridge()
+    b._node_state_prev = {"hub": {"uptime_s": closed_at, "reset": 11, "at": 1.79e9 - away}}
+    report(b, 0.0, 0xFE, uptime_s, 377, 11)
+    return rb.take(), again.take()
+
+for up, kw, what in [(4000, {}, "to the second"), (3930, {}, "70 s slow"), (4070, {}, "70 s fast"),
+                     (1000, dict(closed_at=1000, away=2 * UPTIME_WRAP_S), "twice, 99 days on")]:
+    got = opened(up, **kw)
+    assert got == ([], [said % "hub"]), f"{what}: {got}"
+got = opened(500)                        # it did reboot, an hour after that
+assert got == (["NODE REBOOTED (while we were not watching) — hub uptime 0.14h, expected "
+                "~1194.16h | reset reason: USB"], []), got
+got = opened(9000, closed_at=4000)       # neither: it ran on
+assert got == ([], []), got
+print("   the same while the app was closed, once or twice, its clock a")
+print("   minute off; a real reboot after it is still reported            OK")
 
 # ---- 3. the real mount manager ---------------------------------------------------------
 print("\n3. crashes in a grey-out, through the real MountManager's PRESENCE account:")
@@ -246,5 +305,13 @@ assert got == ("PRESENCE cam3 — its own account of the 9.5 s greyed: 0 sends f
                "ESP-NOW restart, no reboot: its radio saw nothing wrong, so the silence "
                "was on the way to it"), got
 print("   a running mount's silence is still put on the way to it          OK")
+
+got = account(5, [(0.0, "health", (W - 7, 9, 1)),
+                  (4.0, "beat", ()),
+                  (13.5, "pong", ()),
+                  (16.0, "health", (8, 12, 1))])     # its uptime started again meanwhile
+assert got.startswith("PRESENCE cam5 — its own account of the 9.5 s greyed: 3 sends failed, "
+                      "no ESP-NOW restart, no reboot"), got
+print("   49.7 days up in the silence: its account, not \"rebooted\"        OK")
 
 print("\nALL CHECKS PASSED")
