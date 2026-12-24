@@ -134,6 +134,12 @@
 
 #include "../shared/net_rx_count.h"   // what arrives over the wire, for CMD_HUB_NET
 #include "../shared/ws_status_gate.h"  // STATUS to the web app: rate-limited, never lost
+#include "../shared/usb_tx_guard.h"    // the USB port starts sending again by itself
+#if ARDUINO_USB_MODE                   // hardware CDC: the port usb_tx_guard.h is about
+#pragma GCC diagnostic ignored "-Wvolatile"      // as the board library includes it
+#include "hal/usb_serial_jtag_ll.h"
+#pragma GCC diagnostic warning "-Wvolatile"
+#endif
 #if HUB_WIRED
 #include "../shared/board_eth.h"   // W5500 pins and bring-up — the wired board only
 #include <esp_netif_net_stack.h>   // esp_netif_get_netif_impl(): the lwIP interface under ETH
@@ -1641,6 +1647,20 @@ static void serial_write_frame(const uint8_t *d, uint16_t n) {
     else                                      _ser_dropped++;
 }
 
+// The library can lose the interrupt that sends the next packet, and then this
+// port never sends again: see usb_tx_guard.h.  Called on every pass of loop().
+#define SERIAL_TX_BUF 8192               // see setup()
+static UsbTxGuard _usb_guard;
+static void usb_tx_guard_poll(uint32_t now) {
+#if ARDUINO_USB_MODE
+    if (!_usb_guard.due(now)) return;
+    const bool port_empty = usb_serial_jtag_ll_txfifo_writable();
+    if (!_usb_guard.look(SERIAL_TX_BUF - Serial.availableForWrite(), port_empty)) return;
+    usb_serial_jtag_ll_ena_intr_mask(USB_SERIAL_JTAG_INTR_SERIAL_IN_EMPTY);
+    usb_serial_jtag_ll_txfifo_flush();   // sends what the port has, if only an empty packet
+#endif
+}
+
 // Dropped frames per client, reported below.  A slow client losing status
 // frames is not interesting; a client losing them steadily is.
 static uint32_t _bcast_dropped = 0, _bcast_sent = 0;
@@ -3022,10 +3042,11 @@ static uint8_t  _reset_reason      = 0;
 // broadcast_to_all()/_ws so TCP and WebSocket clients are untouched — this is a
 // point-to-point diagnostic for the directly-wired PC.
 static void send_usb_diag() {
-    // 13 bytes: rx_bytes(u32) + rx_pkts(u32) + reset_reason(1) + ghost_drops(u32).
-    // The trailing ghost-drops field is backward-compatible — older PC builds
-    // read only the first 9 bytes.
-    uint8_t payload[13];
+    // 15 bytes: rx_bytes(u32) + rx_pkts(u32) + reset_reason(1) + ghost_drops(u32)
+    // + times this port stopped sending and was freed (u16, usb_tx_guard.h).
+    // The trailing fields are backward-compatible — older PC builds read only
+    // the first 9 or 13 bytes.
+    uint8_t payload[15];
     payload[0] = (_usb_rx_bytes >> 24) & 0xFF;
     payload[1] = (_usb_rx_bytes >> 16) & 0xFF;
     payload[2] = (_usb_rx_bytes >>  8) & 0xFF;
@@ -3039,9 +3060,11 @@ static void send_usb_diag() {
     payload[10] = (_ghost_rx_drops >> 16) & 0xFF;
     payload[11] = (_ghost_rx_drops >>  8) & 0xFF;
     payload[12] =  _ghost_rx_drops        & 0xFF;
+    payload[13] = (_usb_guard.freed >> 8) & 0xFF;
+    payload[14] =  _usb_guard.freed       & 0xFF;
     uint8_t buf[PKT_BUF_SIZE + 4];
     uint16_t n = build_packet(buf, 0xFE /*hub sentinel mount_id*/, ++_usb_diag_seq,
-                              CMD_HUB_DIAG, payload, 13);
+                              CMD_HUB_DIAG, payload, sizeof(payload));
     // To all clients — the last of the three hub-telemetry messages to stop
     // being Serial-only.  Without it the PC app on TCP reports "no HUB_DIAG
     // received - hub firmware may predate the diagnostic", which is both
@@ -4138,7 +4161,7 @@ void setup() {
     // that stops draining must never stall the hub, and the drop is the correct
     // behaviour once the buffer really is full — it just should not be full
     // during ordinary traffic.
-    Serial.setTxBufferSize(8192);
+    Serial.setTxBufferSize(SERIAL_TX_BUF);
     Serial.begin(921600);
     // Make USB CDC TX non-blocking.  Default timeout is 100 ms — if the PC app
     // stops draining the port (Python thread stall, GIL contention, etc.) every
@@ -4685,6 +4708,7 @@ void loop() {
     // Measures only, and above every early return below — the floor is what
     // keeps the bound from reading leaked buffers as live traffic.
     espnow_leak_poll(now);
+    usb_tx_guard_poll(now);      // also above every early return below
 
     // One-shot if the wire never comes up.  Silence here would look exactly
     // like a satellite that is switched off, so it is worth a line in the log.

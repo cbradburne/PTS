@@ -25,7 +25,7 @@ import threading
 import queue
 import time
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Callable, Optional
 
 import serial
@@ -293,6 +293,10 @@ class Bridge:
     HUB_RESTART_AFTER_S       = 30.0
     HUB_RESTART_MIN_INTERVAL_S = 90.0   # the hub takes several seconds to come back
 
+    # The hub reports on itself every second, so this long with nothing at all
+    # means that it has stopped sending.
+    HUB_SILENT_S = 10.0
+
     # Diagnostic: how often the health-monitor thread logs a status snapshot.
     # Set to 0 to disable.  Lower it (e.g. 5) when actively reproducing a stall.
     HEALTH_LOG_INTERVAL = 30.0   # seconds
@@ -555,10 +559,12 @@ class Bridge:
     def _rx_loop(self) -> None:
         # Outer guard: a daemon thread that dies silently is exactly how the
         # "looks connected but unresponsive" stall hides.  Log loudly on exit.
+        self._empty_reads = 0
         try:
             while self._running:
                 if not self._transport or not self._transport.alive:
                     self._connected = False
+                    self._empty_reads = 0      # the next link starts from nothing
                     if self._transport:
                         # Release the dead handle so the OS frees the port before
                         # we try to reopen it.  Guard it: a close() that raises
@@ -578,6 +584,7 @@ class Bridge:
                     continue
                 try:
                     data = self._transport.read(256)
+                    self._note_hub_silence(bool(data))
                     if data:
                         self._last_rx_t = time.monotonic()
                         self._reader.feed(data)
@@ -694,6 +701,43 @@ class Bridge:
                 cb(pkt)
             except Exception as e:
                 log.error(f"Packet callback error: {e}")
+
+    _empty_reads = 0             # in a row on this link, each READ_TIMEOUT long
+    _silent_from = 0.0           # when the silence began
+    _silent_told = False
+
+    def _note_hub_silence(self, heard: bool) -> None:
+        """One line when the hub goes silent on an open link, one when it is back.
+
+        On 2026-12-24 the bench hub's USB port stopped sending for 6.6 h.  The
+        window said connected, the mount was grey, and the log had nothing about
+        the hub.
+
+        Counted in reads that came back empty, not in time: while the PC itself
+        is asleep nothing is read, and that is not the hub's silence.
+        """
+        now = time.monotonic()
+        if heard:
+            if self._silent_told:
+                log.info("HUB HEARD AGAIN after %s of silence",
+                         timedelta(seconds=round(now - self._silent_from)))
+            self._empty_reads, self._silent_told = 0, False
+            return
+        if self._empty_reads == 0 and not self._silent_told:
+            self._silent_from = now
+        self._empty_reads += 1
+        if self._silent_told or self._empty_reads * self.READ_TIMEOUT < self.HUB_SILENT_S:
+            return
+        self._silent_told = True
+        usb = (self._reconnect_params or {}).get("type") == "serial"
+        log.warning("HUB SILENT — nothing at all from it for %.0f s, though the %s is open.%s",
+                    now - self._silent_from, "USB port" if usb else "connection",
+                    "  Phones on its WiFi may still work.  If it stays silent, unplug "
+                    "the hub and plug it in again." if usb else "")
+
+    def silent_for(self) -> float:
+        """Seconds since anything at all came from the hub (0 before it has)."""
+        return time.monotonic() - self._last_rx_t if self._last_rx_t is not None else 0.0
 
     # Last summary logged per mount, so the 60 s resend does not repeat an
     # unchanged line into the log forever.  A mount that is DOWN is exempt: its
@@ -1278,6 +1322,17 @@ class Bridge:
         # Optional trailing ghost-drop counter (firmware ≥ the phantom-cam guard).
         if len(pkt.payload) >= 13:
             self._hub_ghost_drops = int.from_bytes(pkt.payload[9:13], "big")
+        # Times the hub's USB port stopped sending and the hub started it again
+        # (firmware/shared/usb_tx_guard.h).
+        if len(pkt.payload) >= 15:
+            freed = int.from_bytes(pkt.payload[13:15], "big")
+            if freed > self._hub_usb_freed:
+                log.warning("HUB USB: the hub's USB port had stopped sending, and the hub "
+                            "started it again by itself — %d time(s) since the hub started",
+                            freed)
+            self._hub_usb_freed = freed
+
+    _hub_usb_freed = 0
 
     # Mount state names for the hub-event log (mirrors MountState).
     _STATE_NAMES = {

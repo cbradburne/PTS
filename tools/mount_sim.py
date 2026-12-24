@@ -345,9 +345,9 @@ class HubSim:
             if t - last_diag >= 1.0:
                 last_diag = t
                 self.emit(0xFE, Cmd.HUB_DIAG,
-                          struct.pack(">IIBI", self.rx_bytes & 0xFFFFFFFF,
+                          struct.pack(">IIBIH", self.rx_bytes & 0xFFFFFFFF,
                                       self.rx_pkts & 0xFFFFFFFF,
-                                      self.reset_reason, 0))
+                                      self.reset_reason, 0, 0))
 
             if t - last_health >= 10.0:
                 last_health = t

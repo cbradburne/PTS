@@ -1101,6 +1101,11 @@ class MountManager(QObject):
         if others:
             return ("%s.  No other mount is answering either, so this is the hub "
                     "or the PC's link to it, not cam%d." % (what, mid))
+        # The hub reports on itself every second, so it can be the comparison.
+        hub = getattr(self._bridge, "silent_for", None)
+        if hub and hub() > 2.5:
+            return ("%s.  The hub itself has gone silent too, so this is the hub "
+                    "or the PC's link to it, not cam%d." % (what, mid))
         return "%s.  No other mount is on to compare with." % what
 
     def _note_radio_health(self, mid: int, pkt: Packet) -> None:
