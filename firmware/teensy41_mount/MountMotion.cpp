@@ -500,10 +500,11 @@ void MountMotion::update() {
 
     // Over once everything has come to rest and nobody is holding a stick.  Not
     // while the head is still to turn to another subject: that eases in, so it
-    // begins by standing still.
+    // begins by standing still.  Nor while a move has an axis that stands only to
+    // turn round: the step interrupt can have ended its stop since _watchGlides().
     if (_state == STATE_MOVING_TO_POS && !_gliding())
         _state = _sticksHeld() ? STATE_JOGGING : STATE_IDLE;
-    if (_state == STATE_JOGGING && !_sticksHeld() && !isMoving() &&
+    if (_state == STATE_JOGGING && !_sticksHeld() && !_gliding() && !isMoving() &&
         !(_tracking() && _laBlendPhase() < 1.0f))
         _state = STATE_IDLE;
 }
@@ -525,7 +526,11 @@ void MountMotion::update() {
 //                          (_stopTracker, from update()).
 //   a limit find           its own moves; nothing else runs while it does.
 //
-// The newest command has the axis, and takes it over at the speed it has.
+// The newest command has the axis, and takes it over at the speed it has.  What the
+// other axes are doing goes on: a pan arrow is about the pan, and the slider keeps
+// going to where a subject's second aim is taken.  Only a move of every axis, a
+// recall, is one thing (Glide::whole): with pan, tilt or the slider taken out of it
+// nothing is left of the shot it was going to, and the rest of it comes to rest.
 //
 // _state says what the mount is doing.  Nothing depends on it to STOP an axis,
 // and that is the point.  A move to a position used to be a rotation too, which
@@ -616,21 +621,24 @@ void MountMotion::_jogAxes(uint8_t mask, const int16_t sent[4],
         // The state stays: it is what notices the slider arriving, and a
         // subject chosen again on the way picks the tracking straight back up.
         mask &= ~(1u << AXIS_SLIDER);
-        if (head) clearLaSubject();
-        else if (_la_subject_id != 0xFF) mask &= ~0x03;
-    } else if (_state == STATE_MOVING_TO_POS && !head && !rail) {
-        // On its way to a position: the zoom alone can be taken over, and the
-        // rest of the move finishes.  A jog of nothing at all changes nothing:
-        // it is also how a speed preset is announced, and every screen's safety
-        // stop.
-        mask &= 1u << AXIS_ZOOM;
-    } else {
-        // Grabbing pan, tilt or the slider abandons a move.  Whatever the move
-        // still has comes to rest; the axes under the stick are taken over below.
-        if (_state == STATE_MOVING_TO_POS) _dropMove();
-        if (head || rail || stick[AXIS_ZOOM] != 0) _state = STATE_JOGGING;
+        if (head) { clearLaSubject(); _dropMove(HEAD); }
+        else if (_la_subject_id != 0xFF) mask &= ~HEAD;
+    } else if (head || rail) {
+        // Grabbing pan, tilt or the slider abandons a recall, and what it still has
+        // comes to rest.  A stick on the head has all of the head, so an arrow's move
+        // of the other of the two ends as well.  The slider on its way by itself goes
+        // on.  The axes under the stick are taken over below.
+        _dropMove(head ? HEAD : 0);
+        _state = STATE_JOGGING;
+    } else if (stick[AXIS_ZOOM] != 0 && _state != STATE_MOVING_TO_POS) {
+        // (On its way to a position the zoom alone can be taken over, and the rest
+        // of the move finishes.)
+        _state = STATE_JOGGING;
     }
 
+    // A jog of nothing at all, which is also how a speed preset is announced and
+    // every screen's safety stop, lets go of what a stick has, whatever the state,
+    // and changes nothing else.
     for (int i = 0; i < 4; i++)
         if (mask >> i & 1) _jogAxis(i, stick[i], i < AXIS_SLIDER ? pt_preset : sz_preset);
 }
@@ -764,7 +772,7 @@ void MountMotion::clearLaSubject() {
     _la_fix            = SubjectAimFix();   // nothing to aim at, nothing to correct
     _la_blend_from_fix = SubjectAimFix();
     // The swing to the subject before the slider sets off has nowhere to go now.
-    if (had_subject && _state == STATE_LOOK_AT_PRE_AIM) _dropMove();
+    if (had_subject && _state == STATE_LOOK_AT_PRE_AIM) _dropMove(HEAD);
 }
 
 // Pan and tilt are being kept on the subject: during a look-at move, and during
@@ -810,6 +818,7 @@ void MountMotion::_stopTracker() {
 //
 // mask: bit per axis (0 = pan).  target: physical (motor) steps, inside the
 // limits.  together: land all at once; otherwise each at its own full preset.
+// whole: one move, given up as one (_dropMove).
 //
 // shared/move_plan.h works out how fast each axis goes, from where it is AND
 // how fast it is moving; the library's glideTo() does the rest from the step
@@ -827,7 +836,7 @@ void MountMotion::_stopTracker() {
 // move of a degree or two stopped dead from 3 degrees a second.
 
 void MountMotion::_send(uint8_t mask, const int32_t target[4], uint8_t pt_preset,
-                        uint8_t sl_preset, bool together) {
+                        uint8_t sl_preset, bool together, bool whole) {
     AxisMove move[4];
     for (int i = 0; i < 4; i++) {
         move[i] = AxisMove();                 // nowhere to go: left out of the plan
@@ -847,6 +856,7 @@ void MountMotion::_send(uint8_t mask, const int32_t target[4], uint8_t pt_preset
         _rest_acc[i] = m.a_full;
         Glide &g  = _glide[i];
         g.target  = target[i];
+        g.whole   = whole;
         if (m.way == 0.0f && m.speed == 0.0f) {
             // There already, unless another command has just set the motor off
             // and it has yet to make its first step: nobody has it any more, and
@@ -968,10 +978,12 @@ int32_t MountMotion::_easeToRest(int i) {
     return pos + (int32_t)lroundf(copysignf(plan_run_on(speed, _rest_acc[i], room), speed));
 }
 
-// A move to a position is given up: every axis it still has comes to rest.
-void MountMotion::_dropMove() {
+// A move of every axis is given up: those it still has come to rest.  And so do the
+// moves of the axes in `also`, a bit for each, whatever they are.
+void MountMotion::_dropMove(uint8_t also) {
     for (int i = 0; i < 4; i++)
-        if (_glide[i].stage != Glide::NONE) _easeToRest(i);
+        if (_glide[i].stage != Glide::NONE && (_glide[i].whole || (also >> i & 1)))
+            _easeToRest(i);
 }
 
 // ---------------------------------------------------------------------------
@@ -1021,13 +1033,24 @@ void MountMotion::moveTo(int32_t pan, int32_t tilt, int32_t slider, int32_t zoom
     };
     for (int i = 0; i < 4; i++) _clampToLimits(target[i], (Axis)i);
 
-    _send(0x0F, target, pt_preset, sl_preset, sync);
+    _send(0x0F, target, pt_preset, sl_preset, sync, /*whole=*/true);
     _state = STATE_MOVING_TO_POS;
 }
 
 // ---------------------------------------------------------------------------
 // moveRel() — relative move, deltas in logical (user-facing) steps
 // ---------------------------------------------------------------------------
+//
+// The Move panel's arrows.  It moves the axes it has a delta for, and leaves the
+// others to whoever has them.  Until 2026-12-25 it was a move of all four, and the
+// others were sent to rest: with the camera aimed by the arrows while the slider was
+// on its way to where a subject's second aim is taken, the slider stopped a quarter
+// of the way along, and the second aim was asked for there.  In the same way two
+// arrows pressed one after the other cut each other short, and while CV Track was
+// following somebody the slider's arrows did nothing.
+//
+// A recall is given up by it, as by a stick (_jogAxes), and what the recall still
+// has comes to rest; and on a slide it takes the head, as a stick does.
 //
 // Worked out in the motors' own positions, so it is only the DELTA that turns
 // with an axis's orientation.  Handing moveTo() a position read from a motor
@@ -1038,7 +1061,7 @@ void MountMotion::moveTo(int32_t pan, int32_t tilt, int32_t slider, int32_t zoom
 // for one that stands still that is the same thing, and one that is moving eases
 // off instead of being pulled back to where it was when the button was pressed.
 //
-// An axis it has no delta for is not brought inside its limits either.  One can
+// An axis that only comes to rest is not brought inside its limits either.  One can
 // stand a little outside them, after a find stopped half-way, and a pan nudge
 // then moved the slider 10 mm.
 
@@ -1048,15 +1071,31 @@ void MountMotion::moveRel(int32_t d_pan, int32_t d_tilt, int32_t d_slider, int32
     if (sl_preset == 0) sl_preset = pt_preset;
 
     const int32_t by[4] = { d_pan, d_tilt, _has_slider ? d_slider : 0, d_zoom };
-    int32_t target[4];
+    const bool head = by[AXIS_PAN] != 0 || by[AXIS_TILT] != 0;
+    const bool rail = by[AXIS_SLIDER] != 0;
+    uint8_t mask = 0;
+    int32_t target[4] = {};
     for (int i = 0; i < 4; i++) {
+        const bool given_up = (head || rail) && _glide[i].whole &&
+                              _glide[i].stage != Glide::NONE;
+        if (by[i] == 0 && !given_up) continue;
+        mask |= (uint8_t)(1u << i);
         target[i] = _restPos(i, pt_preset, sl_preset);
         if (by[i] == 0) continue;
         target[i] += _applyOrientationPos((Axis)i, by[i]);
         _clampToLimits(target[i], (Axis)i);
     }
-    _send(0x0F, target, pt_preset, sl_preset, /*together=*/true);
-    _state = STATE_MOVING_TO_POS;
+    if (mask == 0) return;
+
+    // A slide goes on without the head: the state stays, for the reasons _jogAxes()
+    // gives.  Sent somewhere else itself, the slider is on no slide any more.  And
+    // under a stick on another axis the mount is still jogging, with the head on the
+    // subject if that is a slide by hand and the arrow the zoom's.
+    const bool slide = !rail && (_state == STATE_LOOK_AT_MOVE ||
+                                 _state == STATE_LOOK_AT_PRE_AIM);
+    if (head && (slide || _tracking())) clearLaSubject();
+    _send(mask, target, pt_preset, sl_preset, /*together=*/true);
+    if (!slide && _state != STATE_JOGGING) _state = STATE_MOVING_TO_POS;
 }
 
 int32_t MountMotion::getRestPosition(Axis axis, uint8_t preset) const {
@@ -1071,7 +1110,7 @@ void MountMotion::stopAll() {
     // A find or a homing goes on; E-STOP ends one.  Brought to rest half-way it would
     // take that for a run that met no stop, and clear the limits.
     if (_state == STATE_FINDING_LIMITS) return;
-    _dropMove();                     // a move to a position eases to rest ...
+    _dropMove(0x0F);                 // a move to a position eases to rest ...
     for (int i = 0; i < 4; i++) {    // ... a rotation stops, as when its stick is let go
         _takeAxis(i);
         noInterrupts();
@@ -2579,14 +2618,14 @@ bool MountMotion::startLookAtMove(int32_t slider_start_steps, int32_t slider_end
     // Nothing else is stopped dead for it.  It used to open with an emergency
     // stop of every axis, a jolt on a live shot whenever anything was moving.
     // Pan and tilt already on the subject stay on it and only the rail is sent
-    // somewhere new; otherwise a move that was running eases to rest.  A stick
-    // keeps its axis: the zoom, and in a slide pan and tilt too, which may be
-    // CV tracking's.
+    // somewhere new; otherwise a recall that was running eases to rest.  A stick
+    // or an arrow keeps its axis: the zoom, and in a slide pan and tilt too, which
+    // may be CV tracking's.
     const bool on_subject = _tracking();
     int32_t sl_rest = _stepper[AXIS_SLIDER]->getPosition();
     if (!on_subject) {
         if (aiming) sl_rest = _easeToRest(AXIS_SLIDER);   // it waits for the swing, below
-        _dropMove();
+        _dropMove(aiming ? HEAD : 0);
     }
 
     sl_preset = constrain(sl_preset, 1, 4);
@@ -2750,7 +2789,7 @@ bool MountMotion::aimAtSubject(uint8_t pt_preset) {
     //
     // Slot recalls have always synced. This is the same expectation applied to
     // the same kind of move.
-    _send(0x0F, target, pt_preset, pt_preset, /*together=*/true);
+    _send(0x0F, target, pt_preset, pt_preset, /*together=*/true, /*whole=*/true);
     _state = STATE_MOVING_TO_POS;
     return true;
 }
@@ -2767,11 +2806,12 @@ void MountMotion::stopLookAtMove() {
     // four: under CV tracking that cut pan/tilt off at every rail end until the
     // next jog restarted them, a stutter in a live shot.  Left running, the
     // mount carries on as a jog, under the jog's own dead-man (_watchSticks).
+    // Nor does it cut an arrow's move of the head short.
     //
     // The tracker's axes are update()'s to stop, now that the state has changed
     // (see _tracking()).
-    _dropMove();
-    _state = _sticksHeld() ? STATE_JOGGING : STATE_IDLE;
+    _dropMove(1u << AXIS_SLIDER);
+    _state = _sticksHeld() ? STATE_JOGGING : _gliding() ? STATE_MOVING_TO_POS : STATE_IDLE;
 }
 
 // ---------------------------------------------------------------------------
@@ -2782,13 +2822,14 @@ void MountMotion::stopLookAtMove() {
 // ---------------------------------------------------------------------------
 
 void MountMotion::_updatePreAim() {
+    const bool aiming = _la_subject_id != 0xFF;
     int32_t err[2];
     for (int i = AXIS_PAN; i <= AXIS_TILT; i++) {
         err[i] = labs(_glide[i].target - _stepper[i]->getPosition());
-        // Settled = arrived, or as good as.  (No move left at all: the subject
-        // was dropped on the way, and the slider goes without one.  Not GOING
-        // yet: it is on its way through, to come back from the other side.)
-        if (_glide[i].stage == Glide::NONE) continue;
+        // Settled = arrived, or as good as.  (The subject dropped on the way: the
+        // slider goes without one, and waits for nobody.  Not GOING yet: it is on
+        // its way through, to come back from the other side.)
+        if (!aiming || _glide[i].stage == Glide::NONE) continue;
         if (err[i] > PRE_AIM_STEPS || _glide[i].stage != Glide::GOING) return;
     }
 

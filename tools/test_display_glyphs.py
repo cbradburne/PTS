@@ -109,9 +109,8 @@ print("   nothing outside ASCII, degree, bullet and LV_SYMBOL   OK")
 print("\n2. the homing message:")
 assert "\\xE2\\x9C\\x93" not in src and "✓" not in strip_comment(src), \
     "a literal tick is back — LVGL has no glyph for U+2713"
-assert '"%s: homed " LV_SYMBOL_OK' in src, \
-    "the homing message no longer uses LVGL's own tick"
-print("   uses LV_SYMBOL_OK                                     OK")
+assert '"homed"' in src, "the homing buttons no longer say homed"
+print("   a word, and no tick                                   OK")
 
 # ---- 3. and the ranges are the font's, not invented ---------------------
 print("\n3. where those ranges come from:")

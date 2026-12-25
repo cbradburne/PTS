@@ -24,6 +24,7 @@
  *   DISP_MSG_UPDATE_CLIENTS    (2 bytes)
  *   DISP_MSG_LIMITS_FOUND     (10 bytes)
  *   DISP_MSG_HOME_COMPLETE     (2 bytes)
+ *   DISP_MSG_LIMITS           (17 bytes)
  *
  * Display → Hub:
  *   DISP_MSG_SEND_CMD          (variable: mount_id, cmd, plen, data[plen])
@@ -95,6 +96,10 @@
                                           //          camera's number, then up to 13 × MAC(6)
 #define DISP_MORE_MOUNTS_MAX       13
 
+#define DISP_MSG_LIMITS            0x1A   // 17 bytes: a mount's limits as it has them, with each
+                                          //           of its STATE_REPORTs (LIMITS_FOUND is
+                                          //           the end of a find): homed, or not?
+
 #define DISP_UART_MAX_PAYLOAD      80
 
 static inline uint8_t disp_uart_checksum(uint8_t type, uint8_t len,
@@ -155,4 +160,8 @@ static inline void disp_uart_send(S &serial, uint8_t type,
  *   [2..5] min_steps  int32_t big-endian
  *   [6..9] max_steps  int32_t big-endian
  *
+ * LIMITS payload (17 bytes), all int32_t big-endian but the first; 0 to 0 = none known:
+ *   [0]      mount_id
+ *   [1..8]   slider min_steps, max_steps
+ *   [9..16]  zoom min_steps, max_steps
  */

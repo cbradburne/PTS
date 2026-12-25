@@ -23,6 +23,7 @@
 #include "../shared/disp_run.h"
 #include "../shared/on_air.h"
 #include "../shared/locations.h"
+#include "../shared/homing.h"
 #include "../shared/fw_esp.h"     // which firmware this is, for the health report
 #include <lvgl.h>
 #include <Preferences.h>
@@ -370,7 +371,6 @@ static int32_t _cfg_accels[2][4] = {
 static bool _cfg_pan_inv    = false;
 static bool _cfg_slider_inv = false;
 static bool _cfg_zoom_inv   = false;
-static bool _cfg_lanc_zoom  = false;
 static bool _cfg_has_slider = true;
 
 // Per-camera background colours matching the PC app CAM_COLORS palette.
@@ -545,11 +545,6 @@ static float     _cfg_slider_tilt = 0.0f;
 // FLAGS ONLY.  The mount reads a short packet as "tilt unchanged", so a mount
 // whose firmware is too old to report its angle cannot have its rail levelled.
 static bool      _cfg_tilt_known  = false;
-static lv_obj_t *_cfg_btn_findsl  = nullptr;  // "Find: Slider" button
-static lv_obj_t *_cfg_btn_findzm  = nullptr;  // "Find: Zoom" button
-static lv_obj_t *_cfg_find_lbl    = nullptr;  // status label (e.g. "Slider: 4800 steps")
-static lv_obj_t *_cfg_btn_manualref= nullptr;
-static lv_obj_t *_cfg_ref_lbl      = nullptr;  // confirmation label
 
 // ============================================================
 //  Helpers
@@ -758,7 +753,7 @@ static void make_hdivider(lv_obj_t *parent, int y) {
     lv_obj_set_style_border_width(d, 0, 0);
     lv_obj_set_style_radius(d, 0, 0);
     lv_obj_set_style_pad_all(d, 0, 0);
-    lv_obj_remove_flag(d, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(d, (lv_obj_flag_t)(LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE));
 }
 
 // ============================================================
@@ -906,34 +901,53 @@ static void flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map)
     board_display_draw(area->x1, area->y1, area->x2, area->y2, px_map);
 }
 
-// Two indev instances share one GT911 read per LVGL tick.
-// Indev 0 (always called first by LVGL) does the I2C read; indev 1 reuses the result.
-static int16_t _touch_x[2], _touch_y[2];
-static int     _touch_n = 0;
+// Every finger on the glass has a pointer device of its own, from when it lands until it
+// lifts, and so keeps what it holds.  By the chip's number for it, not by its place in the
+// chip's list: when the first of two fingers lifts, the second moves up into its place, and
+// the stick that was just let go went over to the finger on the zoom.  The camera swung
+// towards it at nearly full speed until that one lifted too, and the zoom stopped (found
+// 2026-12-25).
+struct Finger {
+    int8_t  id    = -1;                     // the chip's number, or -1: none
+    bool    ready = true;                   // LVGL has been told that the last one lifted
+    int16_t x = 0, y = 0;
+};
+static Finger _fingers[TOUCH_POINTS];
 
-static void _touch_fill(lv_indev_data_t *data, int idx) {
-    bool active = _touch_n > idx;
-    data->state = active ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
-    if (active) {
-        data->point.x = _touch_x[idx];
-        data->point.y = _touch_y[idx];
+static void fingers_read() {
+    TouchPoint p[TOUCH_POINTS];
+    const int  n = board_touch_read(p);
+    for (Finger &f : _fingers) {
+        if (f.id < 0) continue;
+        int k = 0;
+        while (k < n && p[k].id != f.id) k++;
+        if (k < n) { f.x = p[k].x; f.y = p[k].y; }
+        else       f.id = -1;
+    }
+    for (int k = 0; k < n; k++) {
+        Finger *to = nullptr;
+        for (Finger &f : _fingers) {
+            if (f.id == p[k].id) { to = nullptr; break; }               // it has one
+            if (!to && f.id < 0 && f.ready) to = &f;
+        }
+        if (!to) continue;
+        to->id = p[k].id;  to->ready = false;
+        to->x  = p[k].x;   to->y     = p[k].y;
+        // The first few presses go to the log with where they landed, to check the
+        // touch's orientation on a new board (TOUCH_MIRROR_XY in board_p4.h).
+        static uint8_t shown = 0;
+        if (shown < 5) { shown++; Serial.printf("[TOUCH] press at (%d, %d)\n", to->x, to->y); }
     }
 }
-static void touch_read_cb_0(lv_indev_t *, lv_indev_data_t *data) {
-    // The first few presses go to the log with where they landed, to check the
-    // touch's orientation on a new board (TOUCH_MIRROR_XY in board_p4.h).
-    static uint8_t _shown = 0;
-    static bool    _was = false;
-    _touch_n = board_touch_read(_touch_x, _touch_y, 2);   // single I2C read per tick, done here
-    if (_touch_n && !_was && _shown < 5) {
-        _shown++;
-        Serial.printf("[TOUCH] press at (%d, %d)\n", _touch_x[0], _touch_y[0]);
-    }
-    _was = _touch_n > 0;
-    _touch_fill(data, 0);
-}
-static void touch_read_cb_1(lv_indev_t *, lv_indev_data_t *data) {
-    _touch_fill(data, 1);   // reuse data already read by cb_0
+
+// The last device reads the chip for all of them: LVGL asks the one made last first.
+static void finger_cb(lv_indev_t *dev, lv_indev_data_t *data) {
+    Finger &f = _fingers[(intptr_t)lv_indev_get_user_data(dev)];
+    if (&f == &_fingers[TOUCH_POINTS - 1]) fingers_read();
+    data->state = f.id < 0 ? LV_INDEV_STATE_RELEASED : LV_INDEV_STATE_PRESSED;
+    if (f.id < 0) { f.ready = true; return; }
+    data->point.x = f.x;
+    data->point.y = f.y;
 }
 
 // ============================================================
@@ -1099,6 +1113,310 @@ static void air_tick() {
 
 // ============================================================
 // ============================================================
+//  Home Zoom, Home Slider, Ref 0/0
+// ============================================================
+// What a mount is asked for each time it has been switched on, the most used first.  They
+// are in Config, and under a camera's own button that is held for half a second: its tile
+// on Home, its CAM button on a camera's screen.  The PC app and the web app have the same.
+//
+// Each says how it stands, in a small line and with its border, in the positions' colours:
+// green for done since the mount was switched on, flashing yellow while it goes on, red for
+// one that found no end stop.
+
+#define HOME_HOLD_MS  500                    // held for so long, it is no press any more
+#define HOME_REF      0xFF                   // in the place of an axis
+#define REF_ASKS_MS   8000                   // CLEAR waits for its CONTINUE? as long
+#define REF_SENT_MS   600                    // green for a moment, as the crosshair is
+#define HOME_POP_W    190
+#define HOME_POP_H    242
+
+static const uint8_t     HOME_WHAT[3] = { AXIS_ZOOM, AXIS_SLIDER, HOME_REF };
+static const char *const HOME_TEXT[3] = { "Home Zoom", "Home Slider", "Ref 0/0" };
+
+// By camera, not by row.  What the mounts say of it comes in on loop(), which can not wait
+// for the screen, and none of it may be lost: so this has a lock of its own.
+static Homing       _homing[NUM_MOUNTS];
+static portMUX_TYPE _homing_lock = portMUX_INITIALIZER_UNLOCKED;
+struct HomingLock {
+    HomingLock()  { taskENTER_CRITICAL(&_homing_lock); }
+    ~HomingLock() { taskEXIT_CRITICAL(&_homing_lock); }
+};
+static volatile bool _home_ended[NUM_MOUNTS] = {};     // one has: where are its limits now?
+
+enum LancZoom : uint8_t { LANC_NOT_SAID, LANC_NO, LANC_YES };
+static LancZoom _lanc_zoom[NUM_MOUNTS] = {};           // it has no zoom motor, so nothing to home
+
+// How one of them stands.
+struct HomeLook {
+    bool        there  = false;              // it can be pressed
+    uint32_t    border = C_BTN_BORDER_EMPTY;
+    uint32_t    bg     = 0;                  // 0: its own
+    const char *text   = "";
+    const char *say    = "";
+    bool operator==(const HomeLook &o) const {
+        return there == o.there && border == o.border && bg == o.bg && text == o.text && say == o.say;
+    }
+};
+
+// The three buttons, twice: the popup's, and those in Config.
+struct HomeButtons {
+    lv_obj_t *btn[3], *text[3], *say[3];
+    lv_obj_t *note;                          // what another 0/0 would do
+    uint32_t  bg, fg;
+    HomeLook  shown[3];
+    uint8_t   cam;                           // whose they are; 0: nobody's yet, or it is off
+};
+static HomeButtons _pop_home = {}, _cfg_home = {};
+
+static lv_obj_t   *_home_pop    = nullptr;
+static lv_obj_t   *_home_name   = nullptr;
+static int8_t      _home_row    = -1;        // whose it is; -1: it is closed
+static lv_indev_t *_home_closer = nullptr;   // the finger that closed it, until it is down again
+static lv_timer_t *_home_timer  = nullptr;
+static bool        _home_lit    = true;      // the flash
+static lv_obj_t   *_home_estop  = nullptr;   // the E-STOPs of the two screens it opens on
+static lv_obj_t   *_det_estop   = nullptr;
+
+enum RefState : uint8_t { REF_REST, REF_ASKS, REF_SENT };
+static RefState _ref    = REF_REST;
+static uint32_t _ref_ms = 0;
+
+static HomeLook home_look(int i, int k) {
+    const uint8_t what = HOME_WHAT[k];
+    HomeLook l;
+    l.text = HOME_TEXT[k];
+    if (!_cam[i].connected) return l;
+    l.there = true;
+    if (what == HOME_REF) {
+        if (_cam[i].flags & FLAG_REF_SET) { l.border = C_BTN_BORDER_AT; l.say = "set"; }
+        if (_ref == REF_SENT)   l.bg = C_GREEN;
+        if (_ref == REF_ASKS) { l.bg = C_ORANGE; l.text = "Tap again"; l.say = ""; }
+        return l;
+    }
+    if (what == AXIS_SLIDER ? !cam_has_slider(i) : _lanc_zoom[_row_cam[i] - 1] == LANC_YES) {
+        l.there = false;
+        l.say   = what == AXIS_SLIDER ? "no slider" : "over LANC";
+        return l;
+    }
+    Homed how;
+    { HomingLock lock; how = _homing[_row_cam[i] - 1].of(what); }
+    switch (how) {
+        case HOMED_RUNNING: l.border = _home_lit ? C_BTN_BORDER_TGT : C_BORDER; l.say = "homing...";  break;
+        case HOMED_YES:     l.border = C_BTN_BORDER_AT;                         l.say = "homed";      break;
+        case HOMED_FAILED:  l.border = C_BTN_BORDER_OCC;                        l.say = "no end stop"; break;
+        case HOMED_NOT:     break;
+    }
+    return l;
+}
+
+// How many subjects another 0/0 would leave aimed wrongly.  Without a reference there are
+// none: the mount has restarted since this display heard of them.
+static int subjects_at_stake(int i) {
+    return _cam[i].flags & FLAG_REF_SET ? __builtin_popcount(_subject_mask[i]) : 0;
+}
+
+// Row i's, as they stand now.  Every pass, so it touches only what is different.
+static void home_show(HomeButtons &set, int i) {
+    const uint8_t cam = _cam[i].connected ? _row_cam[i] : 0;
+    if (cam != set.cam) {
+        set.cam = cam;
+        if (cam) {                           // it may have restarted, and nobody noticed
+            to_cam(i, CMD_GET_STATE,    nullptr, 0);
+            to_cam(i, CMD_GET_SUBJECTS, nullptr, 0);
+            if (&set == &_pop_home && _lanc_zoom[cam - 1] == LANC_NOT_SAID)
+                to_cam(i, CMD_GET_CONFIG, nullptr, 0);       // Config asks that itself
+        }
+    }
+    for (int k = 0; k < 3; k++) {
+        const HomeLook l = home_look(i, k);
+        if (l == set.shown[k]) continue;
+        set.shown[k] = l;
+        if (l.there) lv_obj_remove_state(set.btn[k], LV_STATE_DISABLED);
+        else         lv_obj_add_state(set.btn[k], LV_STATE_DISABLED);
+        lv_obj_set_style_border_color(set.btn[k], lv_color_hex(l.border), 0);
+        lv_obj_set_style_bg_color(set.btn[k], lv_color_hex(l.bg ? l.bg : set.bg), 0);
+        lv_obj_set_style_text_color(set.text[k], lv_color_hex(l.bg ? 0xFFFFFF : set.fg), 0);
+        lv_label_set_text(set.text[k], l.text);
+        lv_label_set_text(set.say[k], l.say);
+        show(set.say[k], l.say[0] != 0);
+    }
+    const bool asks = _ref == REF_ASKS;
+    if (lv_obj_has_flag(set.note, LV_OBJ_FLAG_HIDDEN) == asks) {
+        const int n = subjects_at_stake(i);
+        char buf[160];
+        snprintf(buf, sizeof(buf), n == 1
+                 ? "It has a subject taught, aimed from the 0/0 it has now. With another 0/0 it will miss it, "
+                   "unless it points exactly where it did then."
+                 : "It has %d subjects taught, aimed from the 0/0 it has now. With another 0/0 it will miss "
+                   "them, unless it points exactly where it did then.", n);
+        lv_label_set_text(set.note, buf);
+        show(set.note, asks);
+        if (&set == &_pop_home) for (int k = 0; k < 2; k++) show(set.btn[k], !asks);   // in their place
+    }
+}
+
+static void home_press(int i, uint8_t what) {
+    const bool sure = _ref == REF_ASKS;
+    _ref = REF_REST;
+    if (i < 0 || !_cam[i].connected) return;
+    if (what != HOME_REF) {
+        to_cam(i, CMD_FIND_HOME, &what, 1);              // with the mount's own threshold and speed
+        { HomingLock lock; _homing[_row_cam[i] - 1].asked(what, millis()); }
+        _home_lit = true;
+        lv_timer_reset(_home_timer);
+        return;
+    }
+    // Another 0/0 changes where every subject of the camera is looked for: one tap beside
+    // the button that was meant must not do it.
+    _ref_ms = millis();
+    if (subjects_at_stake(i) && !sure) { _ref = REF_ASKS; return; }
+    const uint8_t here = SET_REF_MANUAL;
+    to_cam(i, CMD_SET_REF, &here, 1);
+    _ref = REF_SENT;
+}
+
+static void ev_pop_home(lv_event_t *e) { home_press(_home_row, HOME_WHAT[(intptr_t)lv_event_get_user_data(e)]); }
+static void ev_cfg_home(lv_event_t *e) { home_press(_cfg_cam,  HOME_WHAT[(intptr_t)lv_event_get_user_data(e)]); }
+
+static void make_home_buttons(HomeButtons &set, lv_obj_t *parent, const lv_font_t *font, uint32_t bg,
+                              lv_event_cb_t cb) {
+    set = HomeButtons();
+    set.bg = bg;
+    set.fg = 0xFFFFFF;
+    for (int k = 0; k < 3; k++) {
+        lv_obj_t *b = set.btn[k] = lv_button_create(parent);
+        lv_obj_set_style_bg_color(b, lv_color_hex(bg), 0);
+        lv_obj_set_style_border_color(b, lv_color_hex(set.shown[k].border), 0);
+        lv_obj_set_style_border_width(b, C_BTN_BORDER_W, 0);
+        lv_obj_set_style_radius(b, 6, 0);
+        lv_obj_set_style_pad_all(b, 0, 0);
+        lv_obj_set_style_pad_row(b, 0, 0);
+        lv_obj_set_flex_flow(b, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_flex_align(b, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, (void *)(intptr_t)k);
+        set.text[k] = make_label(b, HOME_TEXT[k], font, 0xFFFFFF);
+        set.say[k]  = make_label(b, "", &lv_font_montserrat_10, 0xFFFFFF);
+        show(set.say[k], false);
+    }
+}
+
+static void home_close() {
+    if (_home_row < 0) return;
+    _home_row = -1;
+    _ref      = REF_REST;
+    show(_home_pop, false);
+}
+
+// For row i, under its button.
+static void home_open(int i) {
+    lv_area_t a;
+    const bool tile = lv_screen_active() == _scr_status;
+    lv_obj_get_coords(tile ? _tile_top[i] : _det_cam_btns[i], &a);
+    char name[8];
+    snprintf(name, sizeof(name), "CAM %u", _row_cam[i]);
+    lv_label_set_text(_home_name, name);
+    lv_obj_set_style_text_color(_home_name, lv_color_hex(CAM_BTN_TEXT[i]), 0);
+    lv_obj_set_style_bg_color(_home_pop, lv_color_hex(CAM_ROW_BG[i]), 0);
+    lv_obj_set_style_border_color(_home_pop, lv_color_hex(CAM_BTN_TEXT[i]), 0);
+    _pop_home.bg  = CAM_BTN_BG[i];
+    _pop_home.fg  = CAM_BTN_TEXT[i];
+    _pop_home.cam = 0;                       // it is asked again, each time
+    for (HomeLook &l : _pop_home.shown) l = HomeLook();
+    const int w = ui_sx(HOME_POP_W), gap = ui_ss(6), right = ui_sx(LCD_WIDTH) - gap - w;
+    const int x = (a.x1 + a.x2) / 2 - w / 2, y = (tile ? a.y2 : ui_sy(50)) + gap;
+    (lv_obj_set_pos)(_home_pop, x < gap ? gap : x > right ? right : x, y);      // pixels already
+    _ref      = REF_REST;
+    _home_row = (int8_t)i;
+    home_show(_pop_home, i);
+    show(_home_pop, true);
+}
+
+// A finger on a camera's button for half a second.  Letting go of it is no press then.
+static void ev_home_hold(lv_event_t *e) {
+    const int   i      = (int)(intptr_t)lv_event_get_user_data(e);
+    lv_indev_t *finger = lv_indev_active();
+    lv_point_t  p;
+    lv_area_t   a;
+    lv_indev_get_point(finger, &p);
+    lv_obj_get_coords(lv_event_get_target_obj(e), &a);
+    const bool off = p.x < a.x1 || p.x > a.x2 || p.y < a.y1 || p.y > a.y2;      // it has slid off
+    if (off || !_cam[i].connected) return;
+    lv_indev_wait_release(finger);
+    home_open(i);
+}
+
+static void holds_for_home(lv_obj_t *o, int i) {
+    lv_obj_add_event_cb(o, ev_home_hold, LV_EVENT_LONG_PRESSED, (void *)(intptr_t)i);
+}
+
+// Every press there is, before what it is on hears of it.  While the popup is open one
+// beside it closes it, and does nothing else: what is there moves cameras.  But the E-STOP
+// and the other cameras' buttons are there as ever.
+static void ev_finger_down(lv_event_t *e) {
+    lv_indev_t *finger = lv_indev_active();
+    if (_home_closer == finger) _home_closer = nullptr;
+    if (_home_row < 0) return;
+    bool there = false;
+    for (lv_obj_t *o = (lv_obj_t *)lv_event_get_param(e); o; o = lv_obj_get_parent(o)) {
+        if (o == _home_pop) return;
+        if (o == _home_estop || o == _det_estop) there = true;
+        for (int i = 0; i < 5; i++)
+            if (i != _home_row && (o == _tile_top[i] || o == _tile_obj[i] || o == _det_cam_btns[i])) there = true;
+    }
+    home_close();
+    _home_closer = finger;
+    if (there) return;
+    lv_indev_stop_processing(finger);        // what it is on hears nothing
+    lv_indev_wait_release(finger);           // nor of its way up again
+}
+
+static void build_home_popup() {
+    _home_pop = lv_obj_create(lv_layer_top());
+    lv_obj_add_flag(_home_pop, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_size(_home_pop, HOME_POP_W, HOME_POP_H);
+    card_style(_home_pop, C_SURF);
+    lv_obj_set_style_border_width(_home_pop, 2, 0);
+    lv_obj_set_style_pad_all(_home_pop, 10, 0);
+    lv_obj_remove_flag(_home_pop, LV_OBJ_FLAG_SCROLLABLE);
+    _home_name = make_label(_home_pop, "", &lv_font_montserrat_16, C_TEXT);
+    make_home_buttons(_pop_home, _home_pop, &lv_font_montserrat_16, C_SURF2, ev_pop_home);
+    static const int Y[3] = { 26, 90, 162 };             // the last apart: it is no homing
+    for (int k = 0; k < 3; k++) {
+        lv_obj_set_size(_pop_home.btn[k], LV_PCT(100), 56);
+        lv_obj_set_pos(_pop_home.btn[k], 0, Y[k]);
+    }
+    _pop_home.note = make_label(_home_pop, "", &lv_font_montserrat_12, C_TEXT);
+    lv_obj_set_width(_pop_home.note, LV_PCT(100));
+    lv_obj_set_pos(_pop_home.note, 0, 30);
+    lv_obj_add_flag(_pop_home.note, LV_OBJ_FLAG_HIDDEN);
+}
+
+// Twice a second: the flash, and those that ended without a word.
+static void home_timer_cb(lv_timer_t *) {
+    _home_lit = !_home_lit;
+    const uint32_t now = millis();
+    HomingLock lock;
+    for (int i = 0; i < 5; i++)
+        if (_cam[i].connected && _cam[i].state == STATE_FINDING_LIMITS) _homing[_row_cam[i] - 1].at_it(now);
+    for (int m = 0; m < NUM_MOUNTS; m++)
+        if (_homing[m].over(now)) _home_ended[m] = true;
+}
+
+// The LVGL task, every pass.
+static void home_tick() {
+    const uint32_t since = millis() - _ref_ms;
+    if ((_ref == REF_ASKS && since >= REF_ASKS_MS) || (_ref == REF_SENT && since >= REF_SENT_MS)) _ref = REF_REST;
+    for (int m = 0; m < NUM_MOUNTS; m++) {
+        if (!_home_ended[m]) continue;
+        _home_ended[m] = false;
+        const int i = row_of((uint8_t)(m + 1));
+        if (i >= 0 && _cam[i].connected) to_cam(i, CMD_GET_STATE, nullptr, 0);
+    }
+    if (_home_row >= 0) home_show(_pop_home, _home_row);
+    if (_scr_config)    home_show(_cfg_home, _cfg_cam);
+}
+
+// ============================================================
 //  Shared top bar — forward declarations + build helper
 // ============================================================
 
@@ -1108,6 +1426,14 @@ static void ev_tab_positions (lv_event_t *e);
 static void ev_tab_config    (lv_event_t *e);
 // E-STOP callback (implemented in the navigation section)
 static void ev_estop         (lv_event_t *e);
+
+// It goes out as the finger comes down, not when it lifts: somebody in a hurry may well
+// hold on to it.
+static lv_obj_t *make_estop(lv_obj_t *header) {
+    lv_obj_t *b = make_button(header, LV_SYMBOL_STOP "  E-STOP", C_RED, nullptr);
+    lv_obj_add_event_cb(b, ev_estop, LV_EVENT_PRESSED, nullptr);
+    return b;
+}
 
 static void top_place_refresh() {
     const char *name = several_places() && !place_gone() ? place_name(_here) : "";
@@ -1201,7 +1527,8 @@ static void build_top_bar(lv_obj_t *screen, int active_tab) {
     }
 
     // E-STOP — top-right
-    lv_obj_t *estop_btn = make_button(hdr, LV_SYMBOL_STOP "  E-STOP", C_RED, ev_estop);
+    lv_obj_t *estop_btn = make_estop(hdr);
+    if (active_tab == 0) _home_estop = estop_btn;
     lv_obj_set_size(estop_btn, 150, 34);
     lv_obj_align(estop_btn, LV_ALIGN_RIGHT_MID, 0, 0);
     lv_obj_set_style_text_color(lv_obj_get_child(estop_btn, 0), lv_color_hex(0xFFFFFF), 0);
@@ -1671,6 +1998,7 @@ static void destroy_detail_screen() {
     _det_hdr       = nullptr;
     for (int i = 0; i < 5; i++) _det_cam_btns[i] = _det_cam_pad[i] = nullptr;
     _det_air       = {};
+    _det_estop     = nullptr;
     for (int s = 0; s < 10; s++) _det_pos_btn[s] = nullptr;
     _det_set_btn   = nullptr;
     _det_set_lbl   = nullptr;
@@ -1710,32 +2038,10 @@ static void destroy_config_screen() {
     _cfg_sw_lookAt   = nullptr;
     _cfg_lbl_tilt    = nullptr;
     _cfg_tilt_known  = false;
-    _cfg_btn_findsl  = nullptr;
-    _cfg_btn_findzm  = nullptr;
-    _cfg_find_lbl    = nullptr;
-    _cfg_btn_manualref= nullptr;
-    _cfg_ref_lbl      = nullptr;
+    _cfg_home        = {};
     for (int i = 0; i < 5; i++) _cfg_cam_btns[i] = nullptr;
     for (int g = 0; g < 2; g++)
         for (int p = 0; p < 4; p++) _cfg_sliders[g][p] = nullptr;
-}
-
-// ============================================================
-//  Find-home helpers
-// ============================================================
-
-// Enable/disable the Find Home buttons to match current mount config.
-// Must be called while holding _lvgl_mux (or from the LVGL task).
-static void _cfg_update_find_btns() {
-    if (!_cfg_btn_findsl || !_cfg_btn_findzm) return;
-    if (_cfg_has_slider)
-        lv_obj_clear_state(_cfg_btn_findsl, LV_STATE_DISABLED);
-    else
-        lv_obj_add_state(_cfg_btn_findsl, LV_STATE_DISABLED);
-    if (!_cfg_lanc_zoom)
-        lv_obj_clear_state(_cfg_btn_findzm, LV_STATE_DISABLED);
-    else
-        lv_obj_add_state(_cfg_btn_findzm, LV_STATE_DISABLED);
 }
 
 // ============================================================
@@ -1788,6 +2094,7 @@ static void cfg_show_unknown() {
 // A camera's settings, or the page about all the mounts, and its button lit.
 static void cfg_show_page(bool mounts) {
     _cfg_on_mounts = mounts;
+    _ref = REF_REST;                             // it asked about another camera
     for (lv_obj_t *col : { _cfg_left, _cfg_right }) {
         if (mounts) lv_obj_add_flag(col, LV_OBJ_FLAG_HIDDEN);
         else        lv_obj_remove_flag(col, LV_OBJ_FLAG_HIDDEN);
@@ -1836,7 +2143,6 @@ static void cfg_next_cam(uint8_t idx) {
     _cfg_has_slider = (_cam[idx].flags & FLAG_HAS_SLIDER) != 0;
     // zoom_invert / lanc_zoom are not in STATUS flags — clear now, CONFIG_REPORT fills them.
     _cfg_zoom_inv   = false;
-    _cfg_lanc_zoom  = false;
     if (_cfg_pan_inv)    lv_obj_add_state(_cfg_sw_paninv, LV_STATE_CHECKED);
     else                 lv_obj_clear_state(_cfg_sw_paninv, LV_STATE_CHECKED);
     if (_cfg_slider_inv) lv_obj_add_state(_cfg_sw_slinv, LV_STATE_CHECKED);
@@ -1851,24 +2157,6 @@ static void cfg_next_cam(uint8_t idx) {
     // one on screen belongs to the camera we just left.
     _cfg_tilt_known = false;
     _cfg_tilt_show();
-    if (_cfg_find_lbl) lv_label_set_text(_cfg_find_lbl, "");  // clear previous status
-    _cfg_update_find_btns();
-    if (_cfg_ref_lbl) lv_label_set_text(_cfg_ref_lbl, "");
-}
-
-static void ev_find_home(lv_event_t *e) {
-    uint8_t axis = (uint8_t)(uintptr_t)lv_event_get_user_data(e);
-    to_cam(_cfg_cam, CMD_FIND_HOME, &axis, 1);
-    if (_cfg_find_lbl) lv_label_set_text(_cfg_find_lbl, "Homing...");
-    // Disable both buttons while homing runs — re-enabled on HOME_COMPLETE
-    if (_cfg_btn_findsl) lv_obj_add_state(_cfg_btn_findsl, LV_STATE_DISABLED);
-    if (_cfg_btn_findzm) lv_obj_add_state(_cfg_btn_findzm, LV_STATE_DISABLED);
-}
-
-static void ev_manual_ref(lv_event_t *e) {
-    uint8_t subj = 0xFF;   // sentinel: zero both angles at current position
-    to_cam(_cfg_cam, CMD_SET_REF, &subj, 1);
-    if (_cfg_ref_lbl) lv_label_set_text(_cfg_ref_lbl, "Reference set to 0° / 0°");
 }
 
 static void _cfg_tilt_show() {
@@ -2297,6 +2585,7 @@ static void ev_det_cam_select(lv_event_t *e) {
 static void ev_open_detail(lv_event_t *e) {
     uint8_t idx = (uint8_t)(uintptr_t)lv_event_get_user_data(e);
     if (!_cam[idx].connected) return;
+    if (_home_closer && _home_closer == lv_indev_active()) return;     // that press closed the homing popup
     _pending_cam    = idx;
     _pending_action = NavAction::OPEN_DETAIL;
 }
@@ -2886,6 +3175,7 @@ static void build_status_screen() {
         lv_obj_remove_flag(top, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_add_flag(top, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_add_event_cb(top, ev_tile_pad_select, LV_EVENT_CLICKED, (void *)(uintptr_t)i);
+        holds_for_home(top, i);
         _tile_top[i] = top;
 
         lv_obj_t *tile = lv_obj_create(col);
@@ -2898,6 +3188,7 @@ static void build_status_screen() {
         lv_obj_remove_flag(tile, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_add_flag(tile, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_add_event_cb(tile, ev_open_detail, LV_EVENT_CLICKED, (void *)(uintptr_t)i);
+        holds_for_home(tile, i);
         _tile_obj[i] = tile;
 
         // ── CAM N label (row_show()) ─────────────────────────────
@@ -2914,7 +3205,7 @@ static void build_status_screen() {
         lv_obj_set_style_bg_opa(dot, LV_OPA_COVER, 0);
         lv_obj_set_style_border_width(dot, 0, 0);
         lv_obj_set_style_pad_all(dot, 0, 0);
-        lv_obj_remove_flag(dot, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_remove_flag(dot, (lv_obj_flag_t)(LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE));
         _tile_dot[i] = dot;
 
         // ── USB controller mark (P4): the camera a controller drives ──
@@ -3111,38 +3402,21 @@ static void build_config_screen() {
                           LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
     lv_obj_set_style_pad_row(right, 14, 0);
 
-    // ── Find Home ───────────────────────────────────────────────────────────
-    make_label(right, "Find Home", &lv_font_montserrat_12, C_ACCENT2);
-
-    // Row of two buttons: [Slider] [Zoom]
-    lv_obj_t *fl_row = lv_obj_create(right);
-    lv_obj_set_size(fl_row, LV_PCT(100), 40);
-    lv_obj_set_style_bg_opa(fl_row, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_border_width(fl_row, 0, 0);
-    lv_obj_set_style_pad_all(fl_row, 0, 0);
-    lv_obj_set_style_pad_column(fl_row, 8, 0);
-    lv_obj_set_flex_flow(fl_row, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(fl_row, LV_FLEX_ALIGN_START,
-                          LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_remove_flag(fl_row, LV_OBJ_FLAG_SCROLLABLE);
-
-    _cfg_btn_findsl = make_button(fl_row, LV_SYMBOL_HOME " Slider",
-                                  0x1565C0, ev_find_home,
-                                  (void *)(uintptr_t)AXIS_SLIDER);
-    lv_obj_set_flex_grow(_cfg_btn_findsl, 1);
-    lv_obj_set_height(_cfg_btn_findsl, 40);
-    lv_obj_set_style_text_color(lv_obj_get_child(_cfg_btn_findsl, 0),
-                                 lv_color_hex(0xFFFFFF), 0);
-
-    _cfg_btn_findzm = make_button(fl_row, LV_SYMBOL_HOME " Zoom",
-                                  0x1565C0, ev_find_home,
-                                  (void *)(uintptr_t)AXIS_ZOOM);
-    lv_obj_set_flex_grow(_cfg_btn_findzm, 1);
-    lv_obj_set_height(_cfg_btn_findzm, 40);
-    lv_obj_set_style_text_color(lv_obj_get_child(_cfg_btn_findzm, 0),
-                                 lv_color_hex(0xFFFFFF), 0);
-
-    _cfg_find_lbl = make_label(right, "", &lv_font_montserrat_12, C_DIM);
+    // ── Home Zoom, Home Slider, Ref 0/0 ─────────────────────────────────────
+    make_label(right, "Homing & Reference", &lv_font_montserrat_12, C_ACCENT2);
+    lv_obj_t *home_row = lv_obj_create(right);
+    lv_obj_remove_style_all(home_row);
+    lv_obj_set_size(home_row, LV_PCT(100), 56);
+    lv_obj_set_style_pad_column(home_row, 8, 0);
+    lv_obj_set_flex_flow(home_row, LV_FLEX_FLOW_ROW);
+    make_home_buttons(_cfg_home, home_row, &lv_font_montserrat_14, C_ACCENT, ev_cfg_home);
+    for (lv_obj_t *btn : _cfg_home.btn) {
+        lv_obj_set_flex_grow(btn, 1);
+        lv_obj_set_height(btn, LV_PCT(100));
+    }
+    _cfg_home.note = make_label(right, "", &lv_font_montserrat_12, C_TEXT);
+    lv_obj_set_width(_cfg_home.note, LV_PCT(100));
+    lv_obj_add_flag(_cfg_home.note, LV_OBJ_FLAG_HIDDEN);
 
     // ── Divider ─────────────────────────────────────────────────────────────
     lv_obj_t *div = lv_obj_create(right);
@@ -3151,27 +3425,6 @@ static void build_config_screen() {
     lv_obj_set_style_bg_opa(div, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(div, 0, 0);
     lv_obj_set_style_radius(div, 0, 0);
-
-    // ── Set Reference ────────────────────────────────────────────────────────
-    make_label(right, "Set Reference", &lv_font_montserrat_12, C_ACCENT2);
-
-    // Single button: sets pan=0, tilt=0 at current position.
-    _cfg_btn_manualref = make_button(right, "Set Ref 0/0",
-                                     C_ACCENT, ev_manual_ref, nullptr);
-    lv_obj_set_width(_cfg_btn_manualref, LV_PCT(100));
-    lv_obj_set_height(_cfg_btn_manualref, 40);
-    lv_obj_set_style_text_color(lv_obj_get_child(_cfg_btn_manualref, 0),
-                                lv_color_hex(0xFFFFFF), 0);
-
-    _cfg_ref_lbl = make_label(right, "", &lv_font_montserrat_12, C_DIM);
-
-    // ── Divider ─────────────────────────────────────────────────────────────
-    lv_obj_t *div1b = lv_obj_create(right);
-    lv_obj_set_size(div1b, LV_PCT(100), 1);
-    lv_obj_set_style_bg_color(div1b, lv_color_hex(C_BORDER), 0);
-    lv_obj_set_style_bg_opa(div1b, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(div1b, 0, 0);
-    lv_obj_set_style_radius(div1b, 0, 0);
 
     // ── Mount Options ────────────────────────────────────────────────────────
     make_label(right, "Mount Options", &lv_font_montserrat_12, C_ACCENT2);
@@ -3243,9 +3496,6 @@ static void build_config_screen() {
     lv_obj_set_style_text_color(lv_obj_get_child(send_btn, 0),
                                  lv_color_hex(0xFFFFFF), 0);
     _cfg_btn_apply = send_btn;
-
-    // Set initial button states based on cached orientation flags
-    _cfg_update_find_btns();
 
     build_mounts_page();
     cfg_show_page(false);
@@ -3383,6 +3633,7 @@ static void build_detail_screen() {
                                     ev_det_cam_select, (void *)(uintptr_t)i);
         lv_obj_set_size(btn, 84, 34);
         _det_cam_btns[i] = btn;
+        holds_for_home(btn, i);
         // (P4) After its name, the controller's mark while it drives this camera.
         lv_obj_set_style_pad_all(btn, 0, 0);
         lv_obj_set_style_pad_column(btn, 5, 0);
@@ -3393,7 +3644,7 @@ static void build_detail_screen() {
     }
 
     // E-STOP — top-right (matches build_top_bar)
-    lv_obj_t *estop_btn = make_button(hdr, LV_SYMBOL_STOP "  E-STOP", C_RED, ev_estop);
+    lv_obj_t *estop_btn = _det_estop = make_estop(hdr);
     lv_obj_set_size(estop_btn, 150, 34);
     lv_obj_align(estop_btn, LV_ALIGN_RIGHT_MID, 0, 0);
     lv_obj_set_style_text_color(lv_obj_get_child(estop_btn, 0), lv_color_hex(0xFFFFFF), 0);
@@ -3593,20 +3844,17 @@ static void init_lvgl() {
                             true, &lv_font_montserrat_12);
     lv_display_set_theme(_disp, theme);
 
-    // Two pointer indevs — one per GT911 touch point.
-    // LVGL calls them in registration order, so cb_0 always runs first and
-    // does the I2C read; cb_1 reuses the cached result.  Each indev
-    // independently tracks which widget it has captured, giving true
-    // simultaneous two-finger operation (e.g. joystick + slider at once).
-    lv_indev_t *indev0 = lv_indev_create();
-    lv_indev_set_type(indev0, LV_INDEV_TYPE_POINTER);
-    lv_indev_set_read_cb(indev0, touch_read_cb_0);
-    lv_indev_set_display(indev0, _disp);
-
-    lv_indev_t *indev1 = lv_indev_create();
-    lv_indev_set_type(indev1, LV_INDEV_TYPE_POINTER);
-    lv_indev_set_read_cb(indev1, touch_read_cb_1);
-    lv_indev_set_display(indev1, _disp);
+    // A pointer device for each finger the chip follows.  LVGL keeps what each of them
+    // holds: the stick, the zoom and the slider together, and the E-STOP besides.
+    for (int i = 0; i < TOUCH_POINTS; i++) {
+        lv_indev_t *finger = lv_indev_create();
+        lv_indev_set_type(finger, LV_INDEV_TYPE_POINTER);
+        lv_indev_set_user_data(finger, (void *)(intptr_t)i);
+        lv_indev_set_read_cb(finger, finger_cb);
+        lv_indev_set_display(finger, _disp);
+        lv_indev_set_long_press_time(finger, HOME_HOLD_MS);          // nothing else goes by it
+        lv_indev_add_event_cb(finger, ev_finger_down, LV_EVENT_PRESSED, nullptr);
+    }
 
     // 33 ms (30 fps): only the dirty bands are drawn, and DMA2D carries them.
     lv_timer_t *render_timer = lv_display_get_refr_timer(_disp);
@@ -4360,6 +4608,7 @@ static void build_pad_panel() {
 
 static void lvgl_task_fn(void *arg) {
     lv_timer_create(la_flash_timer_cb, 500, nullptr);
+    _home_timer = lv_timer_create(home_timer_cb, 500, nullptr);
     lv_timer_create(pad_timer_cb, 1000 / PAD_JOG_RATE_HZ, nullptr);   // (P4) the USB controller
     for (;;) {
         if (xSemaphoreTake(_lvgl_mux, portMAX_DELAY)) {
@@ -4371,6 +4620,7 @@ static void lvgl_task_fn(void *arg) {
             if (_pending_action != NavAction::NONE) {
                 NavAction act  = _pending_action;
                 _pending_action = NavAction::NONE;
+                home_close();
                 switch (act) {
                 case NavAction::GOTO_POSITIONS:
                     if (lv_scr_act() == _scr_config) cfg_save_changes();
@@ -4536,6 +4786,9 @@ static void lvgl_task_fn(void *arg) {
             // ── On-air marks ──────────────────────────────────────────────
             air_tick();
 
+            // ── Home Zoom, Home Slider, Ref 0/0 ───────────────────────────
+            home_tick();
+
             // ── A camera's settings that have not come: ask again ─────────
             // The question or the answer was lost, or the mount has only just come on.
             if (_scr_config && lv_scr_act() == _scr_config && !_cfg_known && !_cfg_on_mounts &&
@@ -4666,6 +4919,7 @@ void hub_display_init(hub_send_fn_t send_cb) {
 
     build_pairing_overlays();   // the conflict prompt (lv_layer_top)
     build_pad_panel();          // (P4) the USB controller's panel (lv_layer_top)
+    build_home_popup();         // over all of these
 
     Serial.printf("[DISP] free heap before task: %u bytes\n", esp_get_free_heap_size());
     Serial.flush();   // drain USB CDC so LVGL task output isn't dropped
@@ -4710,6 +4964,15 @@ static uint8_t  _loc_asks     = 0;
 // Nothing of row i's mount stays: it is offline, or the row is another camera's now.  The
 // caller holds the mutex.
 static void row_clear(int i);
+
+// Nothing is heard of a camera's mount any more, wherever it is.  When it is back it may
+// have been switched off, and have other firmware.
+static void link_gone(uint8_t cam) {
+    _link[cam - 1].on   = false;
+    _lanc_zoom[cam - 1] = LANC_NOT_SAID;
+    HomingLock lock;
+    _homing[cam - 1] = Homing();
+}
 
 // The five cameras are these from now on: another location was chosen, or its cameras
 // were changed in one of the apps.  A row that keeps its camera keeps everything.  On
@@ -4822,7 +5085,8 @@ void hub_ui_tick() {
         if (_cam[i].connected && now - _cam[i].last_seen_ms > CAM_STALE_MS)
             hub_ui_set_disconnected(_row_cam[i]);
     }
-    for (CamLink &l : _link) if (l.on && now - l.ms > CAM_STALE_MS) l.on = false;
+    for (int m = 0; m < NUM_MOUNTS; m++)
+        if (_link[m].on && now - _link[m].ms > CAM_STALE_MS) link_gone((uint8_t)(m + 1));
 }
 
 void hub_ui_update_cam(uint8_t mount_id,
@@ -4950,7 +5214,7 @@ void hub_ui_update_sat_names(const uint8_t *names, uint8_t len) {
 
 void hub_ui_set_disconnected(uint8_t mount_id) {
     if (mount_id < 1 || mount_id > NUM_MOUNTS) return;
-    _link[mount_id - 1].on = false;
+    link_gone(mount_id);
     const int i = row_of(mount_id);
     // Idempotence gate: the hub re-sends SET_DISCONNECTED for offline mounts
     // every 5 s (reconciliation sweep) — skip the LVGL re-render when the tile
@@ -4963,6 +5227,8 @@ void hub_ui_set_disconnected(uint8_t mount_id) {
 
 static void row_clear(int i) {
     _cam[i].connected = false;
+    if (i == _home_row) home_close();
+    if (i == _cfg_cam)  _ref = REF_REST;
     pos_focus_refresh(i);   // an offline mount's crosshair goes grey
     // Nothing is known of an offline mount's run: RUN reads RUN, and a tap
     // says OFFLINE.  Its next UPDATE_CAM says what it is doing.
@@ -5179,8 +5445,10 @@ void hub_ui_update_on_air(const uint8_t *marks, uint8_t len) {
 // ============================================================
 
 void hub_ui_update_config(uint8_t mount_id, const uint8_t *payload, uint8_t payload_len) {
+    if (mount_id < 1 || mount_id > NUM_MOUNTS || payload_len < 75) return;
+    _lanc_zoom[mount_id - 1] = payload[0] & 0x10 ? LANC_YES : LANC_NO;
     const int idx = row_of(mount_id);
-    if (idx < 0 || payload_len < 75) return;
+    if (idx < 0) return;
 
     // Decode orientation flags
     uint8_t ori_flags   = payload[0];
@@ -5239,7 +5507,6 @@ void hub_ui_update_config(uint8_t mount_id, const uint8_t *payload, uint8_t payl
         _cfg_pan_inv    = pan_inv;
         _cfg_slider_inv = slider_inv;
         _cfg_zoom_inv   = zoom_inv;
-        _cfg_lanc_zoom  = lanc_zoom;
         _cfg_has_slider = has_slider;
     }
 
@@ -5292,8 +5559,6 @@ void hub_ui_update_config(uint8_t mount_id, const uint8_t *payload, uint8_t payl
             _cfg_tilt_known  = false;
         }
         _cfg_tilt_show();
-        // Sync Find Home button states with updated has_slider / lanc_zoom
-        _cfg_update_find_btns();
         // The screen is this mount's own settings now, and nothing on it is changed.
         _cfg_known   = true;
         _cfg_touched = false;
@@ -5304,34 +5569,20 @@ void hub_ui_update_config(uint8_t mount_id, const uint8_t *payload, uint8_t payl
 }
 
 // ============================================================
-//  hub_ui_notify_home_complete
-//  Called when the hub forwards a CMD_HOME_COMPLETE from a mount.
-//  Updates the config screen status label and re-enables the buttons.
+//  Homing: what the mounts say of it (shared/homing.h)
 // ============================================================
+// Without the mutex, so that none of it can get lost.  home_tick() shows it.
+
+void hub_ui_update_limits(uint8_t mount_id, uint8_t axis, int32_t low, int32_t high, bool ended) {
+    if (mount_id < 1 || mount_id > NUM_MOUNTS) return;
+    HomingLock lock;
+    _homing[mount_id - 1].limits(axis, low, high, ended);
+}
 
 void hub_ui_notify_home_complete(uint8_t mount_id, uint8_t axis) {
-    const int i = row_of(mount_id);
-    if (i < 0) return;
-    if (!xSemaphoreTake(_lvgl_mux, pdMS_TO_TICKS(100))) return;
-
-    if (_scr_config && lv_scr_act() == _scr_config && i == _cfg_cam) {
-        if (_cfg_find_lbl) {
-            char buf[32];
-            const char *axis_name = (axis == AXIS_SLIDER) ? "Slider" : "Zoom";
-            // LV_SYMBOL_OK, not a literal U+2713.  The built-in Montserrat
-            // fonts are generated with "-r 0x20-0x7F,0xB0,0x2022" plus the
-            // FontAwesome symbol range, so ASCII, the degree sign and the bullet
-            // are the only non-symbol glyphs there are.  A tick is none of
-            // those, and LVGL draws a missing glyph as a filled box — which is
-            // what the last character of this message has been.
-            snprintf(buf, sizeof(buf), "%s: homed " LV_SYMBOL_OK, axis_name);
-            lv_label_set_text(_cfg_find_lbl, buf);
-            lv_obj_set_style_text_color(_cfg_find_lbl, lv_color_hex(0x4CAF50), 0);
-        }
-        _cfg_update_find_btns();  // re-enable the applicable buttons
-    }
-
-    xSemaphoreGive(_lvgl_mux);
+    if (mount_id < 1 || mount_id > NUM_MOUNTS) return;
+    { HomingLock lock; _homing[mount_id - 1].complete(axis); }
+    _home_ended[mount_id - 1] = true;
 }
 
 // ============================================================

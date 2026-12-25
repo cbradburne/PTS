@@ -562,8 +562,10 @@ assert 'gc-run' not in ctrl and 'gc-move' not in ctrl, \
 lbl = body_of(WEB, "function camBtnLabel(")
 assert "'■ STOP'" in lbl and "'▶ RUN'" in lbl
 click = WEB[WEB.index("function makeCamBtns("):WEB.index("function refreshCamBtns(")]
-assert "if (_runMode || camRunning(i)) { toggleRun(i); return; }" in click and \
-    click.index("toggleRun(i)") < click.index("selCam = i;"), \
+does = " ".join(body_of(WEB, "function camBtnDoes(").split())
+assert "_runMode || camRunning(i) ? 'run' : 'select'" in does and \
+    "if (does() === 'run') { toggleRun(i); return; }" in click and \
+    click.index("toggleRun(i)") < click.index("selectCam(i);"), \
     "a camera tap in Run mode selects the camera — the PC toggles its run instead"
 srm = body_of(WEB, "function setRunMode(")
 assert "setUiMode('move')" in srm and "_extSetMode = _extClearMode = _extLaSetMode = false" in srm

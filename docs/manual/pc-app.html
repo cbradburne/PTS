@@ -74,6 +74,10 @@ python3 main.py</code></pre>
       <li><strong>Jog</strong> with a game controller or the on-screen controls —
       smooth expo curves make both fine and fast moves controllable. The
       <strong>joystick deadzone</strong> is adjustable in Config.</li>
+      <li><strong>Home a camera</strong>: hold its button at the top for half a second, or
+      click it with the right mouse button, for <strong>Home Zoom</strong>, <strong>Home
+      Slider</strong> and <strong>Ref 0/0</strong>
+      (<a href="mounts.html#homing">Homing the axes</a>).</li>
       <li>Work the <strong>position grid</strong> — ten slots per camera with live
       borders. Store, recall and clear shots (<a href="positions.html">Storing
       &amp; recalling shots</a>).</li>
@@ -88,9 +92,11 @@ python3 main.py</code></pre>
       while you ride the slider and zoom (<a href="cv.html">CV tracking</a>).</li>
       <li>Name cameras and positions (<a href="names.html">Camera &amp; position
       names</a>).</li>
-      <li>Manage pairing in <strong>Config → Mounts</strong> — view the
-      hub's table, forget a mount, and resolve same-number conflicts
-      (<a href="pairing.html">Pairing &amp; identity</a>).</li>
+      <li>See every mount in <strong>Config → Mounts</strong> — which firmware its boards
+      run, with an <strong>Update</strong> button where there is something newer
+      (<a href="building.html#wireless">Updating without a cable</a>); forget a mount, and
+      resolve same-number conflicts (<a href="pairing.html">Pairing &amp;
+      identity</a>).</li>
     </ul>
     <p>The camera that is <strong>on air</strong> has a red frame round its row, and the
     one <strong>on preview</strong> a green one, once the hub knows the video switcher.
@@ -161,6 +167,10 @@ python3 main.py</code></pre>
       not against the end stop — see <a href="config.html#find-limits">End
       margin</a>.</td></tr>
     </table>
+    <p>An arrow moves its own axis and leaves the others alone, so you can aim with pan and
+    tilt while the slider travels to an end. To stop the slider on its way, use one of its
+    own steps or the slider's stick, or E-STOP. A move to a stored position is another
+    matter: any pan, tilt or slider arrow ends it.</p>
 
     <div class="note"><b>No slider, no track</b> On a camera with
     <em>Has slider axis</em> off, the whole track greys out and ignores presses —

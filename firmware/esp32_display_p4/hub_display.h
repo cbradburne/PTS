@@ -61,6 +61,9 @@ void hub_ui_update_preset(uint8_t mount_id, uint8_t pt_preset, uint8_t sz_preset
 void hub_ui_update_slots(uint8_t mount_id, uint16_t slot_occupied,
                          uint16_t slot_at, uint8_t target_slot, uint8_t state);
 void hub_ui_update_config(uint8_t mount_id, const uint8_t *payload, uint8_t payload_len);
+// An axis's limits, as the mount has them; `ended`: at the end of a find, or of a homing that
+// came to nothing (0 to 0).
+void hub_ui_update_limits(uint8_t mount_id, uint8_t axis, int32_t low, int32_t high, bool ended);
 void hub_ui_notify_home_complete(uint8_t mount_id, uint8_t axis);
 void hub_ui_notify_calib_prompt(uint8_t mount_id, uint8_t sub_state);
 void hub_ui_notify_look_at_status(uint8_t mount_id, uint8_t subject_id);

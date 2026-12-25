@@ -100,11 +100,13 @@ class Leg:
     """One axis carrying out one order: until it stands, or another order takes it."""
 
     def __init__(self, axis: int, what: str, aimed: bool, t: float,
-                 preset: tuple[float, float] = (0.0, 0.0), whole: bool = False) -> None:
+                 preset: tuple[float, float] = (0.0, 0.0), whole: bool = False,
+                 alone: bool = False) -> None:
         self.axis  = axis
         self.what  = what               # the order
         self.aimed = aimed              # it is for a place, so there is a far side to run past
         self.whole = whole              # taking pan, tilt or the slider ends it for every axis
+        self.alone = alone              # it is about this axis: what the others do is nothing to it
         self.t0    = t                  # when it went out
         self.speed, self.accel = preset             # what its speed dial says, 0 if not known
         self.v0    = 0.0                # how fast it was going when the order came, signed; 0
@@ -347,12 +349,16 @@ class _Mount:
         self.jog_at = (0, 0)                    # ... at which speeds, pan/tilt and slider
         self.stick  = ""                        # ... and all that as the trace has it
         self.dial   = 0                         # the pan/tilt speed a turn to a subject goes at
+        self.rail   = 0                         # and the slider's, on the way to the next aim
+        self.taught: Optional[int] = None       # a subject whose second Set is still to come
         self.asked: dict[int, list] = {}        # question's number -> [when it went out,
                                                 # times acknowledged], the oldest first
         self.answers: Optional[int] = None      # the one whose answer comes next
         self.asked_at = float("-inf")
         self.own_t    = float("-inf")           # the last order of this app's
         self.going: Optional[int] = None        # the position, or arrow, it was last sent to
+        self.slid_t: Optional[float] = None     # when it was told to slide, if the slider has had
+                                                # no other order since
         self.verdict: Optional[tuple[int, float]] = None    # (position, since): is it there?
         self.places: dict[int, tuple] = {}      # where the positions are, those it has seen
         self.storing: Optional[tuple[int, int]] = None      # (question's number, position)
@@ -381,7 +387,7 @@ class _Mount:
 
     def sliding(self, t: float) -> bool:
         """It is on a look-at slide, or has just been told to."""
-        return self.going in _ARROWS and (self.state in _SLIDING or t - self.own_t < OWN_S)
+        return self.slid_t is not None and (self.state in _SLIDING or t - self.slid_t < OWN_S)
 
     def newest(self, i: int) -> Optional[Leg]:
         """What the axis was last told to do, whether or not a reading has shown it yet."""
@@ -453,12 +459,35 @@ class MoveLog:
             self._order(m, t, f"recall of position {p[0] + 1}", axes, True, p[1], p[2])
             m.going  = p[0]
             m.recall = p[0] if axes == ALL else None
-        elif cmd in (Cmd.GOTO, Cmd.MOVE_REL) and len(p) >= 17:
-            by   = struct.unpack(">iiii", p[:16])
-            axes = ALL if cmd == Cmd.GOTO else tuple(i for i in ALL if by[i])
-            self._order(m, t, "a move to a place" if cmd == Cmd.GOTO else "a nudge", axes, True,
-                        p[16] if {0, 1} & set(axes) else 0, p[16] if 2 in axes else 0)
+        elif cmd == Cmd.GOTO and len(p) >= 17:
+            self._order(m, t, "a move to a place", ALL, True, p[16], p[16])
             m.going = None
+        elif cmd == Cmd.MOVE_REL and len(p) >= 17:
+            by   = struct.unpack(">iiii", p[:16])
+            axes = tuple(i for i in ALL if by[i])
+            if not axes:
+                return
+            if 2 in axes and m.subject is None and m.going in _ARROWS:
+                m.going = None                  # with a subject the slide only gets another end
+            if {0, 1} & set(axes):
+                m.subject = None                # aim somewhere else, as a stick on the head means
+            self._order(m, t, "a nudge", axes, True, p[16] if {0, 1} & set(axes) else 0,
+                        p[16] if 2 in axes else 0, alone=True)
+            if axes == (2,) and m.subject is not None:
+                m.slid_t = t                    # with the head on the subject all the way
+            rates = self._speeds(m, p[16], p[16])[1]
+            for i in ALL:                       # a recall it ends comes to rest, as fast as its speed has it
+                leg = m.newest(i)
+                if leg and leg.given_up:
+                    leg.accel = max(leg.accel, rates[i][1])
+        elif cmd == Cmd.ADD_SUBJECT_START and p:
+            m.subject, m.taught = None, p[0]
+            self._next_aim(m, t)
+        elif cmd == Cmd.ADD_SUBJECT_SET_B and m.taught is not None:
+            m.subject = m.taught                # with the head on what the first two have made of it
+            self._next_aim(m, t)                # and after the third it stays where it is
+            self._follow(m, t)
+            m.slid_t, m.taught = t, None
         elif cmd == Cmd.START_SLIDE and len(p) >= 2:
             m.subject = None
             self._slide(m, t, bool(p[0]), p[1])
@@ -469,13 +498,20 @@ class MoveLog:
             # Parked, the head is sent to it; on a slide it has nowhere to arrive.
             sliding = m.going in _ARROWS or m.state not in (*_AT_REST, MountState.MOVING_TO_POS)
             m.subject = p[0]
-            self._order(m, t, f"a turn to subject {p[0] + 1}", (0, 1), not sliding, 0 if sliding else m.dial)
-            rail = m.newest(2)
-            if rail and not sliding:            # which comes to rest, as fast as that dial has it
-                rail.accel = max(rail.accel, self._speeds(m, 0, m.dial)[1][2][1])
+            what = f"a turn to subject {p[0] + 1}"
+            self._order(m, t, what, (0, 1), not sliding, 0 if sliding else m.dial)
+            rates = self._speeds(m, 0, m.dial)[1]
+            for i in (2, 3):                    # parked, the others come to rest, whatever they were
+                leg = m.newest(i)               # sent to, as fast as that dial has it
+                if leg and leg.aimed and not sliding:
+                    leg.given_up = True
+                    leg.without.setdefault(f"pan+tilt ({what})", t - leg.t0)
+                    leg.accel = max(leg.accel, rates[i][1])
         elif cmd == Cmd.SET_ACTIVE_PRESET and len(p) >= 2:
             if p[0] == AxisGroup.PAN_TILT:
                 m.dial = p[1]
+            else:
+                m.rail = p[1]
             if m.on:                            # what is under way keeps the speed it was sent with
                 self._note(m, t, f"{'pan/tilt' if p[0] == AxisGroup.PAN_TILT else 'slider'} speed {p[1]}")
         elif cmd == Cmd.STOP_RUN and m.on:
@@ -483,11 +519,16 @@ class MoveLog:
         elif cmd == Cmd.STORE_POS and p:
             self._ask(m, t, p[0])
 
+    def _next_aim(self, m: _Mount, t: float) -> None:
+        """A subject is being taught, and the slider goes to where it is aimed at next."""
+        self._order(m, t, f"to the next aim at subject {m.taught + 1}", (2,), True, 0, m.rail, alone=True)
+        m.going = None
+
     def _slide(self, m: _Mount, t: float, right: bool, preset: int = 0, by: str = "") -> None:
         """◀ or ▶, with pan and tilt on m.subject if there is one."""
         on = "" if m.subject is None else f" on subject {m.subject + 1}"
         self._order(m, t, f"slide {'▶' if right else '◀'}{on}{by}", (2,), True, 0, preset, own=not by)
-        m.going = TARGET_SLOT_LA_MAX if right else TARGET_SLOT_LA_MIN
+        m.going, m.slid_t = TARGET_SLOT_LA_MAX if right else TARGET_SLOT_LA_MIN, t
         self._follow(m, t)
 
     def _follow(self, m: _Mount, t: float) -> None:
@@ -564,24 +605,32 @@ class MoveLog:
         return text, presets
 
     def _order(self, m: _Mount, t: float, what: str, axes, aimed: bool, pan_tilt: int = 0,
-               slider: int = 0, of: str = "", own: bool = True, aloud: bool = True) -> None:
+               slider: int = 0, of: str = "", own: bool = True, aloud: bool = True,
+               alone: bool = False) -> None:
         when = f"after {t - m.t0:.2f} s: " if m.on else ""
         if not m.on:
             m.begin(t)
         self._note(m, t, what)
+        if 2 in axes:
+            m.slid_t = None
         speeds, presets = self._speeds(m, pan_tilt, slider)
         if aloud:
             log.info("MOVE cam%d %s%s%s%s", m.id, when, what, of, speeds)
-        # What happens to a move when one of its axes is taken: MountMotion::_jogAxes().
-        # A slide goes on without the head, and so does a recall of the slider alone.
-        whole = aimed and tuple(axes) != (2,)
+        # What happens to a move when one of its axes is taken: "Who moves an axis" in
+        # MountMotion.cpp.  A slide goes on without the head, and so does a recall of the
+        # slider alone.  A nudge ends with its own axis, whatever the others are told; only
+        # a stick on the head has pan and tilt both.
+        whole = aimed and tuple(axes) != (2,) and not alone
+        stick = not aimed and bool({0, 1} & set(axes))
         for i in ALL:
             leg = m.newest(i)
             if i in axes:
-                m.next[i].append(Leg(i, what, aimed, t, presets[i], whole))
+                m.next[i].append(Leg(i, what, aimed, t, presets[i], whole, alone))
             elif leg and leg.aimed:
-                leg.without.setdefault(f"{_names(axes)} ({what})", t - leg.t0)
-                leg.given_up |= leg.whole and tuple(axes) != (3,)
+                over = leg.whole and tuple(axes) != (3,) or stick and i < 2
+                if over or not leg.alone:
+                    leg.without.setdefault(f"{_names(axes)} ({what})", t - leg.t0)
+                leg.given_up |= over
         m.recall = None
         m.busy = m.stuck = False
         if own:
@@ -688,7 +737,7 @@ class MoveLog:
             del m.places[slot]                  # it was not sent there, so another device may
                                                 # have stored that position anew
         was, m.state, m.at = m.state, s.state, s.slot_at_mask
-        m.dial = s.active_pt_preset
+        m.dial, m.rail = s.active_pt_preset, s.active_sl_preset
         if s.la_subject_present and t - m.own_t > OWN_S:
             m.subject = None if s.active_la_subject == 0xFF else s.active_la_subject
         if s.state != was and m.on:

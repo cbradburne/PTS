@@ -13,6 +13,7 @@
  * Landscape : camera select + E-STOP bar, dual virtual joysticks
  *               Left  joystick → SLIDER (X) / ZOOM (Y)
  *               Right joystick → PAN   (X) / TILT (Y)
+ * A camera's button, held: Home Zoom, Home Slider and Ref 0/0 for that camera
  *
  * Position slot coordinates are stored on the Teensy (volatile RAM).
  * The web app only tracks three slot states per position:
@@ -94,12 +95,38 @@ html,body{width:100%;height:100%;overflow:hidden;background:var(--bg);color:var(
 .cam-btn .cam-nm{display:inline-block;max-width:calc(100% - 12px);overflow:hidden;
   text-overflow:ellipsis;white-space:nowrap;vertical-align:middle;}
 .cam-btn .dot.on{background:var(--green-lit);}
+.cam-btn,#home-pop{-webkit-user-select:none;-webkit-touch-callout:none;}   /* they are held */
 .cam-none{flex:1;align-self:center;padding:8px;font-size:12px;line-height:1.4;
   color:var(--dim);text-align:center;}
 /* Run, in the PC app's colours: the armed Run button green; a camera whose
    run the MOUNT reports as going wears an amber border and reads "■ STOP". */
 .run-btn.run-on{background:#1A3A1A;border-color:#4CAF50;color:#A5D6A7;}
 .cam-btn.running{border:2px solid #FF9800;color:#FFF9C4;background:#3a2a00;}
+
+/* ---- home: by a camera's button that is held ----
+   The borders are those of the positions: green done, flashing yellow going on; and red, it
+   found no end stop. */
+#home-pop{position:fixed;z-index:44;display:none;flex-direction:column;gap:8px;width:210px;
+  padding:10px;border:2px solid;border-radius:12px;box-shadow:0 6px 24px rgba(0,0,0,.6);}
+#home-pop.show{display:flex;}
+#home-name{font-size:13px;font-weight:700;text-align:center;line-height:1.3;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.home-btn{min-height:clamp(40px,13vh,56px);border:5px solid var(--border);border-radius:10px;
+  background:var(--surf2);color:var(--text);font-size:16px;font-weight:600;cursor:pointer;}
+.home-btn:active{background:var(--bg);}
+.home-btn:disabled{color:#555;}
+.home-btn.done{border-color:var(--green-lit);}
+.home-btn.busy{border-color:var(--yellow);box-shadow:0 0 8px rgba(255,193,7,.5);}
+.home-btn.busy.flash-off{border-color:var(--surf2);box-shadow:none;}
+.home-btn.failed{border-color:var(--red-lit);}
+#home-ref{margin-top:8px;}                      /* apart: it is not a homing */
+/* While it is open, a press beside it closes it and does nothing else: what is under it
+   moves cameras.  But the E-STOP works, and so do the other cameras' buttons. */
+body.home-open{-webkit-user-select:none;}
+body.home-open .view *{pointer-events:none !important;}
+body.home-open .view .cam-btn:not(.held),
+body.home-open .view #btn-estop-p,body.home-open .view #btn-estop-l,
+body.home-open .view #gc-estop,body.home-open .view #btn-estop-ext{pointer-events:auto !important;}
 
 /* ---- on air (red) and on preview (green): shared/on_air.h ----
    Round everything that stands for one camera, and round the whole of a phone
@@ -170,6 +197,7 @@ html,body{width:100%;height:100%;overflow:hidden;background:var(--bg);color:var(
   grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),560px));}
 #cfg-mounts.show{display:grid;}
 #ext-config-cams.hide{display:none;}
+#cfg-hold{margin:0;text-align:center;text-wrap:balance;flex-shrink:0;}
 .loc-tabs{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px;}
 .loc-tabs button{height:40px;padding:0 16px;border-radius:8px;border:1px solid var(--border);
   background:var(--surf2);color:var(--dim);font-size:13px;font-weight:600;cursor:pointer;}
@@ -919,6 +947,14 @@ canvas.hsl-c{display:block;touch-action:none;}
   </div>
 </div>
 
+<!-- What a mount is asked for each time it has been switched on, the most used first. -->
+<div id="home-pop">
+  <div id="home-name"></div>
+  <button class="home-btn" id="home-zm">Home Zoom</button>
+  <button class="home-btn" id="home-sl">Home Slider</button>
+  <button class="home-btn" id="home-ref">Ref 0/0</button>
+</div>
+
 <!-- Where this device is: asked when there are several locations and it has not been
      told, and by a tap on the name of the one it shows. -->
 <div id="place-sheet">
@@ -1132,6 +1168,8 @@ canvas.hsl-c{display:block;touch-action:none;}
         <button class="active" data-sub="cameras">Cameras</button>
         <button data-sub="mounts">Mounts</button>
       </div>
+      <p class="mnt-note" id="cfg-hold">Home and Ref are also on the main screen: hold a
+        camera&rsquo;s button.</p>
       <div class="ext-config-cams" id="ext-config-cams"></div>
       <div id="cfg-mounts">
         <div class="mnt-wrap">
@@ -1184,6 +1222,7 @@ canvas.hsl-c{display:block;touch-action:none;}
 const CMD_JOG                = 0x01;
 const CMD_SET_SPEED_PRESET   = 0x04;  // 10B: group(1)+preset(1)+speed_u32be(4)+accel_u32be(4)
 const CMD_E_STOP             = 0x08;
+const CMD_GET_STATE          = 0x0B;  // no payload: STATE_REPORT, please
 const CMD_STORE_POS          = 0x0C;
 const CMD_CLEAR_POS          = 0x0D;
 const CMD_SET_ACTIVE_PRESET  = 0x0E;
@@ -1201,14 +1240,21 @@ const CMD_SET_REF            = 0x25;  // 1B: subject_id — set pan/tilt session
 const SET_REF_MANUAL         = 0xFF;  // CMD_SET_REF subject_id: here is 0° / 0°
 const CMD_START_LOOK_AT_MOVE = 0x27;  // 3B: subject_id, direction(0=left/1=right), speed_preset
 const CMD_SWITCH_SUBJECT     = 0x28;  // 1B: subject_id
+const CMD_GET_SUBJECTS       = 0x29;  // no payload: SUBJECT_LIST, please
 const CMD_START_RUN          = 0x2A;  // no payload: the MOUNT cycles its stored positions
 const CMD_STOP_RUN           = 0x2B;  // no payload: the mount ends its run, either kind
 const CMD_START_SLIDE        = 0x2C;  // 2B: direction(1) + speed_preset(1) — ◀/▶ with no subject
 const STATUS_RUN_BYTE        = 10;    // STATUS byte the mount's bridge appends: its runs
 const STATUS_RUN_POSITIONS   = 0x01;  // cycling stored positions
 const STATUS_RUN_LOOK_AT     = 0x02;  // ping-ponging a look-at subject
+const CMD_SUBJECT_LIST       = 0x90;  // 8 records: taught(1) + name(16) + where(12)
+const SUBJECT_RECORD_LEN     = 29;
 const CMD_LOOK_AT_STATUS     = 0x91;  // 14B: slider_mm(4f)+pan_deg(4f)+tilt_deg(4f)+subj_id(1)+flags(1)
 const CMD_STATUS             = 0x80;
+const CMD_STATE_REPORT       = 0x85;  // 22B: slots(4) + presets(2) + min and max of slider and zoom
+const STATE_REPORT_LIMITS_LEN = 22;
+const CMD_LIMITS_FOUND       = 0x81;  // axis(1) + min(4) + max(4) + more; 0 to 0: it found none
+const CMD_HOME_COMPLETE      = 0x87;  // 1B: axis; after a homing that failed as well
 const CMD_NACK               = 0x83;  // 3B: refused seq(2) + reason(1)
 const NACK_NO_REF            = 0x06;  // reason: no session reference — Set Ref 0/0 first
 const CMD_CONFIG_REPORT      = 0x86;  // 77B: ori(1)+speeds(72)+stall(2)+tilt(2)
@@ -1261,10 +1307,12 @@ const CP_SOLVED      = 0x05;  // 3D position solved and saved
 const CP_ERROR       = 0x06;  // calibration failed (bad geometry)
 const STATE_JOGGING          = 1;
 const STATE_MOVING_TO_POS    = 2;
+const STATE_FINDING_LIMITS   = 3;
 const STATE_LOOK_AT_MOVE     = 5;
 const FLAG_AT_MIN_LIMIT      = 0x01;
 const FLAG_AT_MAX_LIMIT      = 0x02;
 const FLAG_HAS_SLIDER        = 0x10;
+const FLAG_REF_SET           = 0x20;
 const FLAG_LOOK_AT_ACTIVE    = 0x40;
 const FLAG_LOOK_AT_MODE      = 0x80;
 // Speed group identifiers (CMD_SET_SPEED_PRESET payload byte 0)
@@ -1754,7 +1802,9 @@ function mkStartLookAtMove(id, subjId, direction, speedPreset, repeat) {
     return buildPkt(id, CMD_START_LOOK_AT_MOVE, p);
 }
 
-function mkGetConfig(id)  { return buildPkt(id, CMD_GET_CONFIG, null); }
+function mkGetConfig(id)   { return buildPkt(id, CMD_GET_CONFIG, null); }
+function mkGetState(id)    { return buildPkt(id, CMD_GET_STATE, null); }
+function mkGetSubjects(id) { return buildPkt(id, CMD_GET_SUBJECTS, null); }
 
 // ---- Pairing management (reads/writes the hub's mount table; nothing local) ----
 let mountTable   = [];      // per camera [6 MAC bytes]; empty until the first MOUNT_TABLE
@@ -1970,6 +2020,7 @@ function showRows(cams) {
     shownRows = cams.slice();
     savePlace();
     if (!stays) selCam = shownCams().find(i => camSt[i].connected) || shownCams()[0] || 0;
+    closeHome();
     CAM_BARS.forEach(makeCamBtns);
     buildExtPositionsTable();
     buildExtConfig();
@@ -2246,6 +2297,8 @@ function makeCamState() {
         zmThresh:         null,    // zoom   StallGuard threshold (0–255) from CONFIG_REPORT
         runFlags:         null,    // STATUS byte [10]: the mount's runs, or null
                                    // for bridge firmware from before them
+        homing:           makeHoming(),
+        subjects:         0,       // how many it has been taught, from SUBJECT_LIST
     };
 }
 
@@ -2258,6 +2311,170 @@ function camIsLookAt(cam) {
 // display.  A live, tappable slider speed for an axis that isn't fitted is a lie.
 function camHasSlider(cam) {
     return !!(camSt[cam].flags & FLAG_HAS_SLIDER);
+}
+
+// ---- Homed? ----
+// A mount says neither "homed" nor "not homed".  pc_app/comms/homing.py tells what does say
+// it, and works it out in the same way.
+const HOME_NOT = 0, HOME_RUNNING = 1, HOME_YES = 2, HOME_FAILED = 3;
+const HOME_STARTS_MS = 6000;    // asked for, and not begun by then: it got lost
+const HOME_ENDS_MS   = 1500;    // not at it any more for so long, without a word: broken off
+const HOME_AXES      = [AXIS_ZOOM, AXIS_SLIDER];
+
+function makeHoming() {
+    const one = () => ({asked: 0,          // when, while it goes on
+                        inside: null,      // are its limits inside the stops?  null: none known
+                        tells: false,      // limits of the kind that say it
+                        heard: false,      // HOME_COMPLETE
+                        failed: false});
+    return {atIt: 0, [AXIS_ZOOM]: one(), [AXIS_SLIDER]: one()};
+}
+
+function homed(cam, axis) {
+    const h = camSt[cam].homing[axis];
+    return h.asked  ? HOME_RUNNING
+         : h.failed ? HOME_FAILED
+         : h.inside || (h.heard && (h.inside === null || !h.tells)) ? HOME_YES : HOME_NOT;
+}
+
+function homingAsked(cam, axis) {
+    const h = camSt[cam].homing[axis];
+    h.failed = false;
+    if (!h.asked) h.asked = Date.now();
+    showHome(cam);
+}
+
+// What the mount says its limits are.  `ended`: at the end of a find, or of a homing that
+// came to nothing.
+function homingLimits(cam, axis, low, high, ended) {
+    const h = camSt[cam].homing[axis];
+    h.inside = null;
+    if (low || high) {
+        h.inside = low > 0 || high < 0;
+        if (h.inside) h.tells = true;
+        h.failed = false;
+    } else if (ended) {
+        h.failed = true;
+        h.heard  = false;
+    }
+    if (ended) h.asked = 0;
+}
+
+function homingComplete(cam, axis) {
+    const h = camSt[cam].homing[axis];
+    h.asked = 0;
+    if (!h.failed) { h.heard = true; h.inside = null; }   // moved: until it says where to
+}
+
+// One that an E-STOP broke off, and one that never began, end without a word.
+function homingOver(cam, now) {
+    const cs = camSt[cam], hs = cs.homing;
+    if (cs.state === STATE_FINDING_LIMITS) hs.atIt = now;
+    for (const axis of HOME_AXES) {
+        const h = hs[axis];
+        if (h.asked && (hs.atIt >= h.asked ? now - hs.atIt > HOME_ENDS_MS
+                                           : now - h.asked > HOME_STARTS_MS)) {
+            h.asked = 0;
+            wsSend(mkGetState(cam));
+        }
+    }
+}
+
+function findHome(cam, axis) {
+    if (!camSt[cam].connected) return;
+    wsSend(mkFindHome(cam, axis));
+    homingAsked(cam, axis);
+}
+
+// Another 0/0 changes where every subject of the camera is looked for: one tap beside the
+// button that was meant must not do it.  Without a reference there are none: the mount has
+// restarted since they were counted.
+function setRefHere(cam) {
+    const cs = camSt[cam], n = cs.subjects;
+    if (!cs.connected) return;
+    if (n && (cs.flags & FLAG_REF_SET)
+          && !confirm(camName(cam) + ' has ' + (n === 1 ? 'a subject' : n + ' subjects')
+                      + ' taught, aimed from the 0/0 it has now.\n\nWith another 0/0 it will miss '
+                      + 'them, unless it points exactly where it did then.\n\nMake this 0/0?')) return;
+    wsSend(mkSetRef(cam, SET_REF_MANUAL));
+}
+
+// ---- the popup ----
+const HOLD_MS = 500;
+let _homeCam = 0;               // whose it is, while it is open
+
+function openHome(btn, cam) {
+    _homeCam = cam;
+    btn.classList.add('held');
+    document.body.classList.add('home-open');
+    const pop = document.getElementById('home-pop'), name = document.getElementById('home-name');
+    pop.style.background  = camBg(cam);
+    pop.style.borderColor = name.style.color = camAccent(cam);
+    name.textContent = camName(cam);
+    pop.classList.add('show');
+    showHome(cam);
+    // Under the cameras' buttons.  Over them where there is no room, as in the Extended view,
+    // and beside them where they stand one under the other.
+    const b = btn.getBoundingClientRect(), bar = btn.parentElement.getBoundingClientRect(),
+          w = pop.offsetWidth, h = pop.offsetHeight, gap = 6,
+          right = window.innerWidth - gap, bottom = window.innerHeight - gap;
+    let x = Math.max(bar.left, Math.min(b.left + (b.width - w) / 2, bar.right - w)),
+        y = bar.bottom + gap;
+    if (bar.height > bar.width) { x = bar.left - w - gap; y = b.top; }
+    else if (y + h > bottom)    y = bar.top - h - gap;
+    pop.style.left = Math.max(gap, Math.min(x, right - w)) + 'px';
+    pop.style.top  = Math.max(gap, Math.min(y, bottom - h)) + 'px';
+    // What it has not said, or what has changed since: one may have restarted meanwhile.
+    wsSend(mkGetState(cam));
+    wsSend(mkGetSubjects(cam));
+    if (camSt[cam].oriByte === null) wsSend(mkGetConfig(cam));
+}
+
+function closeHome() {
+    if (!_homeCam) return;
+    _homeCam = 0;
+    document.body.classList.remove('home-open');
+    document.querySelectorAll('.cam-btn.held').forEach(b => b.classList.remove('held'));
+    document.getElementById('home-pop').classList.remove('show');
+}
+
+function showHome(cam) {
+    if (!cam || cam !== _homeCam) return;
+    const cs = camSt[cam], LOOK = {[HOME_RUNNING]: 'busy' + (_flashOn ? '' : ' flash-off'),
+                                   [HOME_YES]: 'done', [HOME_FAILED]: 'failed'};
+    const show = (id, there, how) => {
+        const b = document.getElementById(id);
+        b.disabled  = !there;
+        b.className = 'home-btn ' + (there && LOOK[how] || '');
+    };
+    // One that zooms over LANC, and one without a slider, home nothing.
+    show('home-zm',  !(cs.oriByte & ORI_LANC_ZOOM), homed(cam, AXIS_ZOOM));
+    show('home-sl',  camHasSlider(cam),             homed(cam, AXIS_SLIDER));
+    show('home-ref', true, cs.flags & FLAG_REF_SET ? HOME_YES : HOME_NOT);
+}
+
+// It opens where a press would have selected the camera, and then letting go is no press.
+// A click with the right button does the same, and so does what Android makes of a hold.
+function holdForHome(btn, cam, selects) {
+    let timer = 0;
+    const no = () => clearTimeout(timer);
+    const open = () => {
+        no();
+        if (!camSt[cam].connected || !selects()) return;
+        btn._held = true;
+        openHome(btn, cam);
+    };
+    btn.addEventListener('pointerdown', e => {
+        btn._held = false;
+        no();
+        if (e.button === 0) timer = setTimeout(open, HOLD_MS);
+    });
+    btn.addEventListener('pointermove', e => {          // a finger that has slid off it
+        const r = btn.getBoundingClientRect();
+        if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) no();
+    });
+    ['pointerup', 'pointercancel', 'pointerleave'].forEach(t => btn.addEventListener(t, no));
+    btn.addEventListener('contextmenu', e => { e.preventDefault(); open(); });
 }
 
 // Of every camera, shown or not.  Number 0 is no camera: never connected, and what
@@ -2432,6 +2649,7 @@ setInterval(() => {
             if (camSt[selCam].targetSlot >= 0 || la === 'left' || la === 'right') refreshPosGrid();
         }
     }
+    showHome(_homeCam);
 }, 500);
 
 // ============================================================
@@ -2641,6 +2859,36 @@ function _onOnePkt(buf, off) {
             if (mountId === selCam) refreshPosGrid();
             if (_extActive) refreshExtAll();
         }
+    }
+
+    // Homing, and where it leaves the limits.  Said for whoever stands beside the camera.
+    if (mountId >= 1 && mountId <= NUM_MOUNTS) {
+        const v = new DataView(buf.buffer, buf.byteOffset + off + 7, plen);
+        const axis = plen ? v.getUint8(0) : 0, known = HOME_AXES.indexOf(axis) >= 0;
+        const say = text => {
+            if (isShown(mountId))
+                toast(camName(mountId) + (axis === AXIS_ZOOM ? ' zoom: ' : ' slider: ') + text);
+        };
+        if (cmd === CMD_LIMITS_FOUND && plen >= 9 && known) {
+            homingLimits(mountId, axis, v.getInt32(1), v.getInt32(5), true);
+            if (homed(mountId, axis) === HOME_FAILED) say('no end stop found');
+        }
+        if (cmd === CMD_HOME_COMPLETE && known) {
+            homingComplete(mountId, axis);
+            if (homed(mountId, axis) === HOME_YES) say('homed');
+            wsSend(mkGetState(mountId));
+        }
+        if (cmd === CMD_STATE_REPORT && plen === STATE_REPORT_LIMITS_LEN) {
+            homingLimits(mountId, AXIS_SLIDER, v.getInt32(6),  v.getInt32(10), false);
+            homingLimits(mountId, AXIS_ZOOM,   v.getInt32(14), v.getInt32(18), false);
+        }
+        if (cmd === CMD_SUBJECT_LIST) {
+            let n = 0;
+            for (let i = 0; i + SUBJECT_RECORD_LEN <= plen; i += SUBJECT_RECORD_LEN)
+                if (v.getUint8(i)) n++;
+            camSt[mountId].subjects = n;
+        }
+        showHome(mountId);
     }
 
     // The mount's answer to Set Ref.  Nothing on screen moves when a reference
@@ -2870,10 +3118,13 @@ function checkPresence() {
                 camSt[i].zmPreset   = null;
                 camSt[i].slThresh   = null;
                 camSt[i].zmThresh   = null;
+                camSt[i].homing     = makeHoming();
+                if (i === _homeCam) closeHome();
             }
             changed = true;
             if (i === selCam) selChanged = true;
         }
+        homingOver(i, now);
     }
     if (changed) refreshCamBtns();
     if (selChanged) showSelPresets();   // its dials go off, or come back on
@@ -2904,9 +3155,12 @@ function makeCamBtns(containerId) {
         btn.dataset.cam = btn.dataset.air = i;
         btn.innerHTML = `<span class="cam-nm"></span><span class="dot" id="${containerId}-dot${i}"></span>`;
         btn.querySelector('.cam-nm').textContent = camBtnLabel(i);   // text, never markup
+        const does = () => camBtnDoes(containerId, i);
+        holdForHome(btn, i, () => does() === 'select');
         btn.addEventListener('click', () => {
+            if (btn._held) { btn._held = false; return; }     // it was held, and that was that
             // Positions cam bar: CLEAR armed → clear all 10 slots for this camera
-            if (containerId === 'ext-pos-cam-bar' && _extClearMode) {
+            if (does() === 'clear') {
                 const cs = camSt[i];
                 if (cs.connected) {
                     for (let s = 0; s < NUM_SLOTS; s++) {
@@ -2918,15 +3172,22 @@ function makeCamBtns(containerId) {
             }
             // EDIT armed: rename the camera, as the PC app does — for every
             // device, since the name is the hub's.
-            if (uiMode === 'edit') { renameCamera(i); return; }
+            if (does() === 'rename') { renameCamera(i); return; }
             // Run armed, or this camera running: start or stop its run, as the
             // PC app's camera buttons do — a running camera's button stops it
             // even with Run disarmed, rather than selecting it.
-            if (_runMode || camRunning(i)) { toggleRun(i); return; }
+            if (does() === 'run') { toggleRun(i); return; }
             selectCam(i);
         });
         bar.appendChild(btn);
     }
+}
+
+// What a press on a camera's button does just now.
+function camBtnDoes(containerId, i) {
+    return containerId === 'ext-pos-cam-bar' && _extClearMode ? 'clear'
+         : uiMode === 'edit'            ? 'rename'
+         : _runMode || camRunning(i)    ? 'run' : 'select';
 }
 
 function selectCam(i) {
@@ -4018,6 +4279,7 @@ function showCfgSub(sub) {
     _cfgSub = sub;
     document.querySelectorAll('#cfg-pages button').forEach(b =>
         b.classList.toggle('active', b.dataset.sub === sub));
+    document.getElementById('cfg-hold').hidden = sub !== 'cameras';
     document.getElementById('ext-config-cams').classList.toggle('hide', sub !== 'cameras');
     document.getElementById('cfg-mounts').classList.toggle('show', sub === 'mounts');
     if (sub === 'mounts') { reqMountTable(); refreshMounts(); askMoreNames(); locAsk(); }
@@ -4038,7 +4300,7 @@ function showExtPage(page) {
         // Request fresh CONFIG_REPORT from every connected mount so orientation
         // toggle chips reflect current hardware state (oriByte stays null until received).
         for (const i of shownCams())
-            if (camSt[i].connected) wsSend(mkGetConfig(i));
+            if (camSt[i].connected) { wsSend(mkGetConfig(i)); wsSend(mkGetSubjects(i)); }
         refreshExtConfig();
         showCfgSub(_cfgSub);
     }
@@ -4311,10 +4573,8 @@ function buildExtConfig() {
         const actRow = document.createElement('div');
         actRow.className = 'ext-cfg-actions';
         [
-            ['ext-cfg-home-sl-'+i, '⌂ Home Slider', 'home',
-                () => { if (camSt[i].connected) wsSend(mkFindHome(i, AXIS_SLIDER)); }],
-            ['ext-cfg-home-zm-'+i, '⌂ Home Zoom',   'home',
-                () => { if (camSt[i].connected) wsSend(mkFindHome(i, AXIS_ZOOM)); }],
+            ['ext-cfg-home-zm-'+i, '⌂ Home Zoom',   'home', () => findHome(i, AXIS_ZOOM)],
+            ['ext-cfg-home-sl-'+i, '⌂ Home Slider', 'home', () => findHome(i, AXIS_SLIDER)],
         ].forEach(([id, lbl, cls, fn]) => {
             const b = document.createElement('button');
             b.id = id; b.textContent = lbl;
@@ -4328,7 +4588,7 @@ function buildExtConfig() {
         const refBtn = document.createElement('button');
         refBtn.id = 'ext-cfg-ref-'+i; refBtn.textContent = '◎ Set Ref 0/0';
         refBtn.className = 'ext-cfg-act refbtn';
-        refBtn.addEventListener('click', () => { if (camSt[i].connected) { selCam = i; wsSend(mkSetRef(i, SET_REF_MANUAL)); } });
+        refBtn.addEventListener('click', () => setRefHere(i));
         actRow.appendChild(refBtn);
         card.appendChild(actRow);
 
@@ -4510,6 +4770,7 @@ function buildExtConfig() {
                              ' to BOTH ends of its travel on CAM ' + _i +
                              '.\n\nMake sure the mount is clear to move.')) return;
                 wsSend(mkFindLimits(_i, _axis));
+                homingAsked(_i, _axis);         // at the end of it the axis is homed too
             });
             limRow.appendChild(b);
         });
@@ -5537,13 +5798,14 @@ window.addEventListener('DOMContentLoaded', () => {
         () => setUiMode(uiMode === 'edit' ? 'move' : 'edit'));
     document.getElementById('btn-clear-p').addEventListener('click',
         () => setUiMode(uiMode === 'clear' ? 'move' : 'clear'));
-    document.getElementById('btn-estop-p').addEventListener('click',
-        () => wsSend(mkEStop(0x00)));
-    document.getElementById('btn-estop-l').addEventListener('click',
-        () => wsSend(mkEStop(0x00)));
+    // The E-STOP goes out as the finger comes down, not when it lifts: somebody in a hurry
+    // may well hold on to it.  A click with no press before it comes from a keyboard.
+    ['btn-estop-p', 'btn-estop-l', 'gc-estop', 'btn-estop-ext'].forEach(id => {
+        const b = document.getElementById(id), stop = () => wsSend(mkEStop(0x00));
+        b.addEventListener('pointerdown', stop);
+        b.addEventListener('click', e => { if (e.detail === 0) stop(); });
+    });
     // ---- Game-controller view ----
-    document.getElementById('gc-estop').addEventListener('click',
-        () => wsSend(mkEStop(0x00)));
     document.getElementById('gc-clear').addEventListener('click',
         () => setUiMode(uiMode === 'clear' ? 'move' : 'clear'));
     document.getElementById('btn-to-gc-l').addEventListener('click',
@@ -5642,8 +5904,28 @@ window.addEventListener('DOMContentLoaded', () => {
         if (_anyActive()) _startJogLoop(); else _stopJogLoop();
     });
 
+    // ---- Home Zoom, Home Slider, Ref 0/0 ----
+    document.getElementById('home-zm').addEventListener('click',  () => findHome(_homeCam, AXIS_ZOOM));
+    document.getElementById('home-sl').addEventListener('click',  () => findHome(_homeCam, AXIS_SLIDER));
+    document.getElementById('home-ref').addEventListener('click', () => setRefHere(_homeCam));
+    // A press beside it closes it, and does nothing else.  What a tap lands on, a touch screen
+    // may decide only when the finger is lifted, and by then the page is itself again: so the
+    // click of that press is dropped.
+    let beside = false;
+    document.addEventListener('pointerdown', e => {
+        beside = false;
+        if (!_homeCam || document.getElementById('home-pop').contains(e.target)) return;
+        closeHome();
+        beside = !e.target.closest('button');     // an E-STOP's, another camera's: theirs
+    }, true);
+    document.addEventListener('click', e => {
+        if (beside) { e.stopPropagation(); e.preventDefault(); }
+        beside = false;
+    }, true);
+
     checkOrientation();
     window.addEventListener('resize', () => {
+        closeHome();                     // the button it stands by has moved
         if (_moveOpen) sizeMoveControls();
         if (_extActive) {
             if (_extPage === 'positions') sizeExtPosControls();
@@ -5762,8 +6044,6 @@ window.addEventListener('DOMContentLoaded', () => {
         () => setExtView(true));
     document.getElementById('btn-to-ext-l').addEventListener('click',
         () => setExtView(true));
-    document.getElementById('btn-estop-ext').addEventListener('click',
-        () => wsSend(mkEStop(0x00)));
     document.querySelectorAll('.ext-tab').forEach(tab =>
         tab.addEventListener('click', () => showExtPage(tab.dataset.page)));
     document.getElementById('pair-replace-btn').addEventListener('click',

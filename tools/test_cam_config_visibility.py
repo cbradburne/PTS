@@ -32,7 +32,9 @@ app = QApplication.instance() or QApplication([])
 from config.mount_config import load_config
 from ui.dialogs.config_dialog import ConfigDialog
 from comms.bridge import Bridge          # never connected: no port is opened
+from comms.homing import Homed
 from comms.locations import Known
+from comms.mount_manager import MountState_
 
 
 class _Any:
@@ -43,17 +45,12 @@ class _Any:
     def emit(self, *a, **k):      return None
 
 
-class _St:
-    last_config_report = None
-    active_pt_preset = 2; active_sl_preset = 2
-    slider_min = None; slider_max = None; connected = False
-
-
 class _MM(QObject):
     limits_found           = pyqtSignal(int, int, int, int)
     config_report_received = pyqtSignal(int, object)
     mount_status_updated   = pyqtSignal(int)
-    def state(self, m):    return _St()
+    def state(self, m):    return MountState_(m)
+    def homed(self, m, axis): return Homed.NOT
     def mount_table(self): return [b"\x00" * 6] * 5
     def sat_names(self):   return {}
     def __getattr__(self, n): return _Any()

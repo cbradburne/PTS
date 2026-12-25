@@ -35,7 +35,8 @@ TEENSY = (FW / "teensy41_mount/teensy41_mount.ino").read_text()
 DISPLAY = (FW / "esp32_display_p4/hub_display.cpp").read_text()
 HUB = (FW / "esp32_hub_eth/esp32_hub_eth.ino").read_text()
 SAT = (FW / "esp32_satellite/esp32_satellite.ino").read_text()
-PC_DIALOG = (REPO / "pc_app/ui/dialogs/config_dialog.py").read_text()
+PC_MANAGER = (REPO / "pc_app/comms/mount_manager.py").read_text()
+PC_BUTTONS = (REPO / "pc_app/ui/widgets/home_panel.py").read_text()
 
 
 def strip(code):
@@ -61,16 +62,16 @@ assert t, "the Teensy's CMD_SET_REF has no manual (0/0) branch on a subject_id"
 assert t.group(1) == "SET_REF_MANUAL" or int(t.group(1), 0) == MANUAL, \
     f"the Teensy reads 0/0 as subject_id {t.group(1)}, protocol.h says 0x{MANUAL:02X}"
 print("   the Teensy's manual branch tests it                                OK")
-d = re.search(r"uint8_t subj = (0x[0-9A-Fa-f]+|\d+|SET_REF_MANUAL);",
-              body(strip(DISPLAY), "static void ev_manual_ref("))
+d = re.search(r"uint8_t here = (0x[0-9A-Fa-f]+|\d+|SET_REF_MANUAL);\s*to_cam\(i, CMD_SET_REF, &here, 1\);",
+              body(strip(DISPLAY), "static void home_press("))
 assert d and (d.group(1) == "SET_REF_MANUAL" or int(d.group(1), 0) == MANUAL), \
     "the 7\" display's Set Ref 0/0 does not send it"
 print("   the 7\" display's Set Ref 0/0 sends it                              OK")
 sys.path.insert(0, str(REPO / "pc_app"))
 from comms.protocol import encode_set_ref  # noqa: E402
-c = re.findall(r"send_set_ref\(mount_id, (0x[0-9A-Fa-f]+|\d+)\)", PC_DIALOG)
-assert c and all(int(v, 0) == MANUAL for v in c), \
-    f"the PC config dialog's Set Ref sends {c}, not 0x{MANUAL:02X}"
+c = re.search(r"def send_set_ref\(self, mount_id: int, subject_id: int = (0x[0-9A-Fa-f]+|\d+)\)", PC_MANAGER)
+assert c and int(c.group(1), 0) == MANUAL and re.findall(r"send_set_ref\((.*?)\)", PC_BUTTONS) == ["button.cam"], \
+    f"the PC app's Ref 0/0 does not send 0x{MANUAL:02X}"
 assert encode_set_ref(MANUAL) == bytes([MANUAL]), \
     f"the PC encodes it as {encode_set_ref(MANUAL)!r}: masked?"
 print("   the PC app's Set Ref sends it, unmasked                            OK")

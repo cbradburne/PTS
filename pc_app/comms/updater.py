@@ -1,5 +1,5 @@
 """
-Gives the boards their new firmware, one after the other: Settings > Firmware.
+Gives the boards their new firmware, one after the other: Config > Mounts.
 
 For each one: build it (tools/build.sh, as for a cable), send it (fw_update.py),
 have the board restart on it, and see that it comes back.  The mounts first, each its

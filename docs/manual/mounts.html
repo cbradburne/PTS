@@ -156,20 +156,34 @@
       </figure>
     </div>
 
-    <h2>Homing the axes</h2>
+    <h2 id="homing">Homing the axes</h2>
     <p>The slider and zoom need to know where their travel ends are before stored
     positions mean anything. This is <strong>homing</strong>, and it uses
     <strong>StallGuard</strong> sensorless load detection built into the TMC2209
     drivers — the mount drives the axis gently until it feels the end stop, touches
     it once more to make sure, then zeroes there. <strong>No limit switches are
     fitted or needed.</strong></p>
+    <p>The <strong>slider</strong> and the <strong>zoom</strong> are homed each time the
+    mount has been switched on, from any screen: <strong>hold the camera's button for half
+    a second</strong>. In the PC app the right mouse button does the same. Three buttons
+    open under it, and do not take the selection away from the camera you are on:</p>
     <ul>
-      <li><strong>Slider</strong> and <strong>zoom</strong> are homed from
-      <strong>Config → Homing &amp; Reference</strong> in the PC app, or from the
-      hub console.</li>
-      <li><strong>Pan</strong> and <strong>tilt</strong> are continuous and are not
-      homed.</li>
+      <li><strong>Home Zoom</strong> and <strong>Home Slider</strong>. If you press both,
+      the second waits for the first.</li>
+      <li><strong>Ref 0/0</strong> makes where the camera points now 0° pan and 0° tilt.
+      Pan and tilt are continuous and cannot be homed;
+      <a href="lookat.html">look-at tracking</a> needs this instead.</li>
     </ul>
+    <figure class="shot" data-file="hub-homing.png">
+      <img src="../assets/img/hub-homing.png" alt="The three buttons under camera 3's tile on the hub's display"
+           onerror="this.closest('figure').classList.add('missing')">
+      <figcaption>Camera 3's tile was held, on the hub's display. Its zoom is homed, its
+      slider is at it, and it has no 0/0 yet.</figcaption>
+    </figure>
+    <p>The border of each says how it stands: grey, not done since the mount was switched
+    on; flashing yellow, under way; green, done; red, no end stop was found. A press beside
+    them closes them. The same three are at the top of <strong>Config</strong> in the PC
+    app, and in the Config of the web app and the hub's display.</p>
     <p>How firmly the axis has to push before the mount decides it's hit the end is
     set by the <strong>StallGuard threshold</strong> (higher = more sensitive),
     tuned per camera in <a href="config.html#stallguard">Configuration</a>, together

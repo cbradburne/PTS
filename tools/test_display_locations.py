@@ -189,15 +189,17 @@ static void plan() {
               sent(CMD_GET_CONFIG, 6), sent(CMD_GET_CONFIG, 7));
         CHECK(_cfg_known, "E: CAM 7's settings came and were not shown");
         forget();
-        press(_cfg_btn_findzm); ev_manual_ref(nullptr); press(_cfg_btn_apply); });
+        press(_cfg_home.btn[0]); press(_cfg_home.btn[2]); press(_cfg_btn_apply); });
     then(50, [] {
         CHECK(sent(CMD_FIND_HOME, 7) == 1 && sent(CMD_SET_REF, 7) == 1 && sent(CMD_SET_SPEED_PRESET, 7) == 8 && sent(CMD_SET_ORIENTATION, 7) == 1,
               "E: Config sent CAM 7 %d homings, %d references, %d speeds", sent(CMD_FIND_HOME, 7), sent(CMD_SET_REF, 7), sent(CMD_SET_SPEED_PRESET, 7));
         CHECK(to(7) == all(), "E: on Config, %d of %d went to CAM 7", to(7), all());
-        hub_ui_notify_home_complete(2, 1); hub_ui_notify_home_complete(6, 1);
-        CHECK(lv_obj_has_state(_cfg_btn_findzm, LV_STATE_DISABLED), "E: CAM 2 or 6 is home, and CAM 7's button came back");
-        hub_ui_notify_home_complete(7, 1);
-        CHECK(!lv_obj_has_state(_cfg_btn_findzm, LV_STATE_DISABLED), "E: CAM 7 is home, and its button stays grey");
+        hub_ui_notify_home_complete(2, AXIS_ZOOM); hub_ui_notify_home_complete(6, AXIS_ZOOM); });
+    then(50, [] {
+        CHECK(reads(_cfg_home.say[0], "homing..."), "E: CAM 2 and 6 are home, and CAM 7's zoom is '%s'", text(_cfg_home.say[0]));
+        hub_ui_notify_home_complete(7, AXIS_ZOOM); });
+    then(50, [] {
+        CHECK(reads(_cfg_home.say[0], "homed"), "E: CAM 7 is home, and its zoom is '%s'", text(_cfg_home.say[0]));
         forget(); ev_estop(nullptr);
         CHECK(_sent.size() == 1 && _sent[0].cmd == CMD_E_STOP && _sent[0].mount == 0, "E: the E-STOP did not go to every mount");
 
@@ -275,8 +277,8 @@ static void plan() {
                   both({ 1, 2, 3, 4, 5 }, { 8, 7, 12 }); });
     then(50, [] { CHECK(!_pos_slot_btn[3][0], "D: CAM 13 was taken out, and Positions still has its row");
                   goto_(NavAction::GOTO_CONFIG); });
-    // ... on Find Home of CAM 8's settings
-    then(200, [] { forget(); finger_on(_cfg_btn_findzm); });
+    // ... on Home Zoom in CAM 8's settings
+    then(200, [] { forget(); finger_on(_cfg_home.btn[0]); });
     then(100, [] { both({ 1, 2, 3, 4, 5 }, { 6, 7, 12 }); });
     then(50, [] { status(6); });
     then(100, [] { _finger = false; });

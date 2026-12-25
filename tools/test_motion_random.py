@@ -26,7 +26,10 @@ every one of them:
   on the way it turns an axis round once at most, and passes the target only
   when the axis was too close and too fast to stop at twice its preset's rate;
   a last nudge moves its own axis by what was asked, from where it would have
-  come to rest, and the others ease to rest without turning back;
+  come to rest, and the others end where they do without it, which a copy of the
+  whole run finds out; but for a recall, which it ends, and a head that is kept
+  on a subject: these ease to rest without turning back;
+  a stick let go has nothing any more, whatever the mount is doing;
   a subject chosen last has the head on it in the end, from wherever the slider
   ends, and turning to it without a jolt, whoever was turning the head before.
 
@@ -53,6 +56,8 @@ if not CXX:
 MAIN = r'''
 #include "rig.h"
 #include <string>
+#include <sys/wait.h>
+#include <unistd.h>
 
 struct Dice {
     uint64_t s;
@@ -79,9 +84,8 @@ struct Mount : Rig {
     void step(double pan, double tilt, double mm, double zoom, int preset) {     // CMD_MOVE_REL
         if (mm != 0 && lookAt && m->getLaSubjectId() != 0xFF) {
             const int32_t from = rest(AXIS_SLIDER, preset), by = st(2, mm);
-            if (m->getState() == STATE_LOOK_AT_MOVE) m->moveSliderTo(from + by, preset);
-            else m->startLookAtMove(from, from + by, preset, 47);
-            return;
+            if (m->getState() == STATE_LOOK_AT_MOVE) { m->moveSliderTo(from + by, preset); return; }
+            if (m->startLookAtMove(from, from + by, preset, 47)) return;
         }
         nudge(pan, tilt, mm, zoom, preset);
         if (lookAt && (pan != 0 || tilt != 0)) m->clearLaSubject();
@@ -105,6 +109,33 @@ struct Mount : Rig {
         m->setLookAtSubject(400.0f * id, 300, 1500 + 300 * id, (uint8_t)id);
         if (m->getState() != STATE_LOOK_AT_MOVE && m->getState() != STATE_LOOK_AT_PRE_AIM) m->aimAtSubject(preset);
     }
+    // How far the head is off that subject, degrees.
+    std::array<double, 2> off(int id) const {
+        const double x = 400.0 * id - sign[2] * at(2), z = 1500 + 300 * id;
+        return {sign[0] * at(0) - std::atan2(x, z) * 180 / M_PI, sign[1] * at(1) - std::atan2(300, std::sqrt(x * x + z * z)) * 180 / M_PI};
+    }
+    // Part of a recall; and the head is kept on a subject, or on its way there before a slide.
+    // (The old code has neither to ask, and a nudge of its was about all four axes.)
+    template <class T> static auto whole(const T &m, int i, int) -> decltype((bool)m._glide[i].whole) { return m._glide[i].stage != 0 && m._glide[i].whole; }
+    template <class T> static bool whole(const T &, int, long) { return true; }
+    template <class T> static auto follows(const T &m, int) -> decltype(m._tracking()) { return m._tracking() || (m.getState() == STATE_LOOK_AT_PRE_AIM && m.getLaSubjectId() != 0xFF); }
+    template <class T> static bool follows(const T &, long) { return false; }
+    // Where everything ends if nothing more is asked of it: a copy of this whole program goes on and tells.
+    struct End { int32_t at[4] = {}; int turned[4] = {}; double took = -1; };
+    End left_alone(double s) {
+        End e; int fd[2];
+        if (pipe(fd)) exit(3);
+        const pid_t copy = fork();
+        if (copy == 0) {
+            mark(); e.took = settle(s);
+            for (int i = 0; i < 4; i++) { e.at[i] = m->getPosition((Axis)i); e.turned[i] = turned[i]; }
+            _exit(write(fd[1], &e, sizeof e) != sizeof e);
+        }
+        close(fd[1]);
+        if (read(fd[0], &e, sizeof e) != sizeof e) exit(3);
+        close(fd[0]); waitpid(copy, nullptr, 0);
+        return e;
+    }
 };
 
 struct Sender { uint8_t mask; bool on = false, says = false; int16_t v[4] = {}; int preset = 4; double until = 0, heard = -9; };
@@ -124,7 +155,7 @@ int main(int argc, char **argv) {
     const int runs = atoi(argv[2]);
     const double gap = atof(argv[3]);
     const bool plain = argc > 4;                             // only what the old code's sketch could send
-    int bad = 0, recalls = 0, moving = 0, subjects = 0;
+    int bad = 0, recalls = 0, moving = 0, subjects = 0, nudges = 0, went_on = 0;
     double worstLate = 0, worstJolt = 0, hardest[4] = {};
     for (int n = 0; n < runs; n++) {
         Dice d{seed * 1000003ull + (uint64_t)n};
@@ -145,6 +176,7 @@ int main(int argc, char **argv) {
         auto jog = [&](Sender &x, const int16_t (&v)[4], int preset) {
             for (int i = 0; i < 4; i++) if ((x.mask >> i & 1) && r.m->_jog_dir[i] != 0 && asks(r, i, v[i], preset) < 1.01) stops(1 << i);
             r.jog(x.mask, v, preset);
+            for (int i = 0; i < 4 && !plain; i++) if ((x.mask >> i & 1) && v[i] == 0 && r.m->_jog_dir[i] != 0) { snprintf(w, sizeof w, "axis %d is still under a stick that was let go, after \"%s\"; ", i, log.c_str() + (log.size() > 60 ? log.size() - 60 : 0)); why += w; }
         };
         double worst[4] = {};
         r.watch = [&] {
@@ -153,10 +185,12 @@ int main(int argc, char **argv) {
             for (int i = 0; i < 4; i++) {
                 if (g_now < stopped[i]) continue;
                 const double j = r.jolt(i);
-                if (j < HARDEST[i]) { worst[i] = std::max(worst[i], j); continue; }
-                // Close to its end an axis stops as hard as it takes.
+                if (j < 0.9 * HARDEST[i]) { worst[i] = std::max(worst[i], j); continue; }
+                // Close to its end an axis stops as hard as it takes, or twice that if it has to turn round;
+                // and at that rate until it stands.
                 const double v = std::max(std::fabs(r.speed(i)), std::fabs(r.now(i))) + j * 0.05 / UNIT[i], at = r.at(i) / UNIT[i];
-                if (i > 1 && std::min(std::fabs(at - r.m->getMinLimit((Axis)i)), std::fabs(r.m->getMaxLimit((Axis)i) - at)) < v * v / (4 * r.preset(i, 4, 4)[1]) + 400) continue;
+                if (i > 1 && std::min(std::fabs(at - r.m->getMinLimit((Axis)i)), std::fabs(r.m->getMaxLimit((Axis)i) - at)) < v * v / (2 * r.preset(i, 4, 4)[1]) + 400) { stopped[i] = g_now + v * UNIT[i] / j; continue; }
+                if (j < HARDEST[i]) { worst[i] = std::max(worst[i], j); continue; }
                 snprintf(w, sizeof w, "axis %d changes speed by %.0f/s2, to %.1f/s, after \"%s\"; ", i, j, r.speed(i) * UNIT[i], log.c_str() + (log.size() > 60 ? log.size() - 60 : 0)); why += w;
                 stopped[i] = g_now + 0.5;
             }
@@ -205,12 +239,12 @@ int main(int argc, char **argv) {
         // The commands end: the senders let go, or just go quiet.
         for (auto &x : s) if (x.on) { x.until = 0; if (x.says) SAY(" let go"); }
         send();
-        const int last = d.of(r.lookAt ? 7 : 6);
+        const int last = d.of(r.lookAt ? 8 : 7);              // 0: nothing, 1 or 2: a nudge, 7: a subject, or a recall
         if (last && d.of(2)) { double t = d.in(0, 0.6); r.run(t); SAY(" +%.3f", t); }
         double sp[4], at0[4];
         bool any = false;
         for (int i = 0; i < 4; i++) { sp[i] = r.now(i); at0[i] = r.at(i) / UNIT[i]; any = any || std::fabs(sp[i]) > 200; }
-        if (last == 6) {                                     // a subject
+        if (last == 7) {                                     // a subject
             const int id = d.of(4), p = 3 + d.of(2);
             // A slide goes on, and may still have to turn round for it; so may an axis under a stick.
             const bool slides = r.m->_jog_vel[2] || r.m->getState() == STATE_LOOK_AT_PRE_AIM || (r.m->getState() != STATE_MOVING_TO_POS && r.bound(2));
@@ -218,14 +252,13 @@ int main(int argc, char **argv) {
             for (int i = 0; i < 2; i++) { hardest[i] = std::max(hardest[i], worst[i]); worst[i] = 0; }
             seen(); r.mark(); r.choose(id, p); SAY(" subject(%d p%d)", id, p); subjects++;
             if (r.settle(100) < 0) { snprintf(w, sizeof w, "not at rest 100 s after a subject, state %d, turning %d; ", (int)r.m->getState(), r.m->movingMask()); why += w; }
-            const double x = 400.0 * id - r.sign[2] * r.at(2), z = 1500 + 300 * id;
-            const double off[2] = {r.sign[0] * r.at(0) - std::atan2(x, z) * 180 / M_PI, r.sign[1] * r.at(1) - std::atan2(300, std::sqrt(x * x + z * z)) * 180 / M_PI};
+            const auto off = r.off(id);
             if (std::max(std::fabs(off[0]), std::fabs(off[1])) > 0.06) { snprintf(w, sizeof w, "the head ends %.2f, %.2f degrees off the subject; ", off[0], off[1]); why += w; }
             const double jolt = std::max(worst[0], worst[1]);
             worstJolt = std::max(worstJolt, jolt);
             if (jolt > 40 + 300 * gap) { snprintf(w, sizeof w, "the head changes speed by %.0f degrees/s2 for a subject; ", jolt); why += w; }
             if (r.turned[2] > slides || r.turned[3] > zooms) { snprintf(w, sizeof w, "the slider turns round %d times on it, the zoom %d; ", r.turned[2], r.turned[3]); why += w; }
-        } else if (last > 1) {                               // one last recall, on whatever is still moving
+        } else if (last > 2) {                               // one last recall, on whatever is still moving
             auto t = recall(d.of(4) == 0);
             recalls++; moving += any;
             // The time it needs, each axis from a standstill, and a second to stop first.
@@ -257,16 +290,43 @@ int main(int argc, char **argv) {
             const int x = d.of(4), p = d.preset();
             const int32_t by = Rig::st(x, x == 3 ? d.in(-500, 500) : d.in(-10, 10));
             const double u = by * UNIT[x];
-            seen(); r.nudge(x == 0 ? u : 0, x == 1 ? u : 0, x == 2 ? u : 0, x == 3 ? u : 0, p);
+            // Any but the zoom's ends a recall, and one for the head takes it off a subject.  The slider's
+            // is a look-at move, if there is a subject.  All else is left alone.
+            const bool followed = Mount::follows(*r.m, 0);
+            const int subject = x == 2 && r.lookAt ? r.m->getLaSubjectId() : 0xFF;
+            bool own[4], rests[4]; double quiet[4];
+            for (int i = 0; i < 4; i++) {
+                own[i]   = i == x && (by != 0 || plain);
+                rests[i] = plain || (by != 0 && ((x != 3 && Mount::whole(*r.m, i, 0)) || (x < 2 && i < 2 && followed)));
+                quiet[i] = r.m->_jog_dir[i] ? 1.3 * std::max(std::fabs(sp[i]), asks(r, i, r.m->_jog_vel[i], r.m->_jog_preset[i])) * (0.002 + gap) : 0;     // a stick's end may come a pass later
+            }
+            const Mount::End alone = plain ? Mount::End() : r.left_alone(100);
+            nudges++;
+            seen(); r.mark();
+            if (plain) r.nudge(x == 0 ? u : 0, x == 1 ? u : 0, x == 2 ? u : 0, x == 3 ? u : 0, p);
+            else       r.step(x == 0 ? u : 0, x == 1 ? u : 0, x == 2 ? u : 0, x == 3 ? u : 0, p);
             SAY(" nudge(%d %.2f p%d)", x, u, p);
             if (r.settle(100) < 0) { snprintf(w, sizeof w, "not at rest 100 s after a nudge, state %d, turning %d; ", (int)r.m->getState(), r.m->movingMask()); why += w; }
+            if (subject != 0xFF && by != 0 && !plain) {
+                const auto off = r.off(subject);
+                if (std::max(std::fabs(off[0]), std::fabs(off[1])) > 0.06) { snprintf(w, sizeof w, "the head ends %.2f, %.2f degrees off the subject after a slider nudge; ", off[0], off[1]); why += w; }
+            }
             for (int i = 0; i < 4; i++) {
-                const double v = std::fabs(sp[i]), dir = sp[i] < 0 ? -1 : 1, on = v * v / (2 * std::max(r.preset(i, p, p)[1], v)) * 1.1 + 0.06 * v + 1.5;
+                if (subject != 0xFF && by != 0 && !plain && i < 2) continue;        // on the subject
+                // At its preset's rate; let go of by a subject, at that of the dial it was followed at.
+                const double a = followed && i < 2 && i != x ? std::min(r.preset(i, p, p)[1], r.preset(i, r.m->_la_pt_preset, p)[1]) : r.preset(i, p, p)[1];
+                const double v = std::fabs(sp[i]), dir = sp[i] < 0 ? -1 : 1, on = v * v / (2 * std::max(a, v)) * 1.1 + 0.06 * v + 1.5;
                 const int32_t lo = r.m->getMinLimit((Axis)i), hi = r.m->getMaxLimit((Axis)i);
                 double from = at0[i] + std::min(0.0, dir * on) - 1.5, to = at0[i] + std::max(0.0, dir * on) + 1.5;      // where it comes to rest
                 if (i == x) { from += r.sign[i] * by; to += r.sign[i] * by; }
                 if (i > 1) { from = std::min(std::max(from, (double)lo), (double)hi); to = std::min(std::max(to, (double)lo), (double)hi); }
                 const int32_t e = r.m->getPosition((Axis)i);
+                if (!own[i] && !rests[i]) {
+                    went_on += alone.at[i] != (int32_t)std::lround(at0[i]);
+                    if (std::abs(e - alone.at[i]) > (followed && i < 2 ? 128 : 2 + quiet[i])) { snprintf(w, sizeof w, "axis %d ends %d steps from where it does without a nudge of %d; ", i, e - alone.at[i], x); why += w; }
+                    if (r.turned[i] > alone.turned[i] && !(followed && i < 2)) { snprintf(w, sizeof w, "axis %d turns round %d times beside a nudge of %d, without it %d; ", i, (int)r.turned[i], x, alone.turned[i]); why += w; }
+                    continue;
+                }
                 if (e < from || e > to) { snprintf(w, sizeof w, "axis %d ends %.0f steps on, not %.0f to %.0f; ", i, e - at0[i], from - at0[i], to - at0[i]); why += w; }
                 if (r.turned[i] > (i == x)) { snprintf(w, sizeof w, "axis %d turns round %d times on a nudge of %d; ", i, r.turned[i], x); why += w; }
             }
@@ -292,13 +352,13 @@ int main(int argc, char **argv) {
         for (int i = 0; i < 4; i++) hardest[i] = std::max(hardest[i], worst[i]);
         if (!why.empty() && ++bad <= 4 && !plain) fprintf(stderr, "   run %d: %s\n      %s\n", n, why.c_str(), log.c_str());
     }
-    printf("{\"name\":\"random\",\"runs\":%d,\"bad\":%d,\"recalls\":%d,\"moving\":%d,\"late\":%.2f,\"subjects\":%d,\"jolt\":%.1f,\"hardest\":[%.0f,%.0f,%.0f,%.0f]}\n", runs, bad, recalls, moving, worstLate, subjects, worstJolt, hardest[0], hardest[1], hardest[2], hardest[3]);
+    printf("{\"name\":\"random\",\"runs\":%d,\"bad\":%d,\"recalls\":%d,\"moving\":%d,\"late\":%.2f,\"subjects\":%d,\"nudges\":%d,\"went_on\":%d,\"jolt\":%.1f,\"hardest\":[%.0f,%.0f,%.0f,%.0f]}\n", runs, bad, recalls, moving, worstLate, subjects, nudges, went_on, worstJolt, hardest[0], hardest[1], hardest[2], hardest[3]);
 }
 '''
 
 # How many of each kind: enough for a fault that comes up once in 500.  A long
 # run takes its own numbers, and is worth it after a change to the motion code.
-RUNS = int(sys.argv[1]) if len(sys.argv) > 1 else 500
+RUNS = int(sys.argv[1]) if len(sys.argv) > 1 else 600
 SEED = int(sys.argv[2]) if len(sys.argv) > 2 else 1
 
 TMP = pathlib.Path(tempfile.mkdtemp(prefix="random-"))
@@ -315,10 +375,13 @@ try:
     for (lib, gap), a in zip(kinds, answers):
         what = f"{LIB_NAME[lib]}, " + ("with 45 ms passes of loop()" if gap else "loop() every ms")
         assert a["bad"] == 0, f"{what}: {a['bad']} of {a['runs']} sequences go wrong; the first of them are above"
-        assert a["recalls"] > 0.6 * RUNS and a["moving"] > 0.25 * RUNS, \
+        assert a["recalls"] > 0.45 * RUNS and a["moving"] > 0.22 * RUNS, \
             f"{what}: too few of the last recalls land on a moving mount for these sequences to test it: {a}"
+        assert a["nudges"] > 0.2 * RUNS and a["went_on"] > 0.2 * a["nudges"], \
+            f"{what}: too few of the last nudges have another axis moving beside them: {a}"
         print(f"   {what:46} {a['runs']} sequences, {a['moving']} of the last\n"
-              f"   {'':46} recalls on a moving mount   OK")
+              f"   {'':46} recalls on a moving mount; {a['nudges']} last\n"
+              f"   {'':46} nudges, and {a['went_on']} axes went on   OK")
 
     print("\n2. and as it was before 2026-12-21, on the same kind of sequence:")
     if old_tree:

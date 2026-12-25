@@ -205,6 +205,20 @@ static void dispatch_msg(uint8_t type, uint8_t len, const uint8_t *d) {
             hub_ui_update_config(d[0], d + 1, len - 1);
             break;
 
+        case DISP_MSG_LIMITS_FOUND:
+            // payload: [0] mount_id, [1] axis, [2..5] min, [6..9] max.  The end of a find,
+            // or of a homing that found no end stop: 0 to 0
+            if (len < 10) break;
+            hub_ui_update_limits(d[0], d[1], be32s(d + 2), be32s(d + 6), true);
+            break;
+
+        case DISP_MSG_LIMITS:
+            // payload: [0] mount_id, [1..8] the slider's min and max, [9..16] the zoom's
+            if (len < 17) break;
+            hub_ui_update_limits(d[0], AXIS_SLIDER, be32s(d + 1), be32s(d + 5),  false);
+            hub_ui_update_limits(d[0], AXIS_ZOOM,   be32s(d + 9), be32s(d + 13), false);
+            break;
+
         case DISP_MSG_HOME_COMPLETE:
             // payload: [0] mount_id, [1] axis
             if (len < 2) break;

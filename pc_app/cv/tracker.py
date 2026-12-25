@@ -20,6 +20,9 @@ from __future__ import annotations
 import logging
 import os
 import ssl
+import subprocess
+import sys
+from contextlib import suppress
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -104,6 +107,21 @@ def head_from_keypoints(xy, conf) -> tuple[tuple[float, float] | None, str]:
 # PersonDetector — YOLOv8-nano wrapper
 # ---------------------------------------------------------------------------
 
+def _first_in_another_process() -> None:
+    """Another process loads torch before this one does.
+
+    A Mac checks a library it has not used for a while when it is loaded, and Python
+    lets no other thread run meanwhile, not from a thread of its own either: the app and
+    its E-STOP stood still for 2.6 s.  After another process has been through it, 0.1 s.
+    On Windows the others go on while a library is loaded."""
+    if sys.platform == "win32" or "ultralytics" in sys.modules:
+        return
+    with suppress(OSError, subprocess.SubprocessError):
+        subprocess.run([sys.executable, "-c", "from ultralytics import YOLO"], timeout=60,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL)
+
+
 class PersonDetector:
     """
     Detects all people in a frame using YOLOv8-nano.
@@ -154,6 +172,7 @@ class PersonDetector:
             ssl._create_default_https_context = ssl._create_unverified_context
 
             try:
+                _first_in_another_process()
                 from ultralytics import YOLO  # type: ignore
                 for name in (self.POSE_MODEL, self.MODEL_NAME):
                     try:

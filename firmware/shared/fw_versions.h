@@ -5,7 +5,7 @@
  * Every board sends its number along with its health report, every ten seconds
  * (shared/fw_info.h).  The PC app reads this file in its own copy of the
  * project, so it can say which boards run something older, and what they are
- * missing: Settings > Firmware.
+ * missing: Config > Mounts.
  *
  * One number for each firmware, counting up from 1.  A board that sends none was
  * flashed before there were numbers.
@@ -25,6 +25,9 @@
  */
 
 // ── hub ─────────────────────────────────────────────────────────────────────
+//   3  2026-12-25  Home Zoom, Home Slider and Ref 0/0 in the web app: hold a camera's
+//                  button for half a second. The web app's E-STOP goes out as it is
+//                  touched, not when the finger lifts.
 //   2  2026-12-25  A new version that has not proven itself yet waits for the end of a
 //                  move before it goes back to the one before.
 //   1  2026-12-25  Says which version it runs, and takes new ones without a cable. Red
@@ -32,15 +35,18 @@
 //                  or over OSC. Locations: each with its own cameras, switcher and
 //                  screens. Camera numbers up to 20. The person tracker's windows come
 //                  from the switcher.
-#define FW_VERSION_HUB        2
+#define FW_VERSION_HUB        3
 
 // ── sat ─────────────────────────────────────────────────────────────────────
+//   3  2026-12-25  Home Zoom, Home Slider and Ref 0/0 in the web app: hold a camera's
+//                  button for half a second. The web app's E-STOP goes out as it is
+//                  touched, not when the finger lifts.
 //   2  2026-12-25  A new version that has not proven itself yet waits for the end of a
 //                  move before it goes back to the one before.
 //   1  2026-12-25  Says which version it runs, takes new ones without a cable, and keeps
 //                  the name and channel it was flashed with. Camera numbers up to 20. A
 //                  mount that gets another number keeps its connection.
-#define FW_VERSION_SAT        2
+#define FW_VERSION_SAT        3
 
 // ── amoled ──────────────────────────────────────────────────────────────────
 //   2  2026-12-25  Passes new versions on to the Teensy behind it. One on trial waits
@@ -51,6 +57,9 @@
 #define FW_VERSION_AMOLED     2
 
 // ── teensy ──────────────────────────────────────────────────────────────────
+//   3  2026-12-25  A pan, tilt or zoom arrow in the PC app no longer stops a slider
+//                  that is on its way, while a subject is taught or on a run to an end.
+//                  An arrow moves its own axis only.
 //   2  2026-12-25  Takes new versions without a cable, through the round screen in
 //                  front of it. After a restart it says that its subjects are gone, so
 //                  no screen goes on showing them. The reason it gives for its last
@@ -59,9 +68,12 @@
 //                  now 40 at 25 mm/s for the slider and 70 at 180 degrees a second for
 //                  the zoom. A mount from before takes them over once, at its first
 //                  start.
-#define FW_VERSION_TEENSY     2
+#define FW_VERSION_TEENSY     3
 
 // ── teensyts3 ───────────────────────────────────────────────────────────────
+//   3  2026-12-25  A pan, tilt or zoom arrow in the PC app no longer stops a slider
+//                  that is on its way, while a subject is taught or on a run to an end.
+//                  An arrow moves its own axis only.
 //   2  2026-12-25  Takes new versions without a cable, through the round screen in
 //                  front of it. After a restart it says that its subjects are gone, so
 //                  no screen goes on showing them. The reason it gives for its last
@@ -70,10 +82,14 @@
 //                  now 40 at 25 mm/s for the slider and 70 at 180 degrees a second for
 //                  the zoom. A mount from before takes them over once, at its first
 //                  start.
-#define FW_VERSION_TEENSYTS3  2
+#define FW_VERSION_TEENSYTS3  3
 
 // ── p4display ───────────────────────────────────────────────────────────────
+//   2  2026-12-25  Home Zoom, Home Slider and Ref 0/0: hold a camera's tile or button
+//                  for half a second. Letting go of the stick with another finger still
+//                  on the zoom no longer swings the camera. E-STOP goes out as it is
+//                  touched.
 //   1  2026-12-25  Says which version it runs. Red and green borders. The cameras of the
 //                  location it is at, with numbers up to 20. The mounts are in Config,
 //                  and the bar at the top has more room.
-#define FW_VERSION_P4DISPLAY  1
+#define FW_VERSION_P4DISPLAY  2

@@ -141,7 +141,9 @@ app = QApplication.instance() or QApplication([])
 
 import ui.dialogs.config_dialog as cd
 from comms.bridge import Bridge          # never connected: no port is opened
+from comms.homing import Homed
 from comms.locations import Known
+from comms.mount_manager import MountState_
 import ui.dialogs.find_limits_dialog as fl
 from config.mount_config import AppConfig, _mount_from_dict
 
@@ -154,20 +156,14 @@ class _Any:
     def disconnect(self, *a, **k): return None
 
 
-class _St:
-    last_config_report = None
-    active_pt_preset = 2; active_sl_preset = 2
-    slider_min = None; slider_max = None
-    def __init__(self, connected): self.connected = connected
-
-
 class _MM(QObject):
     limits_found           = pyqtSignal(int, int, int, int)
     config_report_received = pyqtSignal(int, object)
     mount_status_updated   = pyqtSignal(int)
     def __init__(self):
         super().__init__(); self.mount_route = [0] * 5; self.asked = []; self.locations = Known()
-    def state(self, m):    return _St(m <= 2)
+    def state(self, m):    return MountState_(m, connected=m <= 2)
+    def homed(self, m, axis): return Homed.NOT
     def mount_table(self): return [b"\x00" * 6] * 5
     def sat_names(self):   return {}
     def send_find_home(self, *a):            self.asked.append(("home", *a))
@@ -204,7 +200,7 @@ for cam in range(1, 6):
     assert asks == (40, 70), f"cam{cam}: a camera nobody has set up yet starts with the thresholds {asks}"
 old = _mount_from_dict({"mount_id": 1})
 assert (old.stall_threshold_slider, old.stall_threshold_zoom) == (40, 70), f"from a file that has none: {old}"
-d._do_home_slider(1); d._do_home_zoom(1); d._open_find_limits(1, Axis.ZOOM)
+d._home(1, Axis.SLIDER); d._home(1, Axis.ZOOM); d._open_find_limits(1, Axis.ZOOM)
 assert [a[-1] for a in mm.asked] == [None] * 3, f"a speed is sent to a mount that has reported none: {mm.asked}"
 print("   greyed until the mount says it has one                     OK")
 
@@ -213,7 +209,7 @@ mm.config_report_received.emit(2, P.decode_config_report(bytes(report[:79])))   
 assert [(b.value(), b.isEnabled()) for b in boxes(d, 1)] == [(30, True), (360, True)], "the boxes do not show what the mount holds"
 assert not any(b.isEnabled() for b in boxes(d, 2)), "a mount with older firmware is offered the setting"
 mm.asked.clear()
-d._do_home_slider(1); d._do_home_zoom(1)
+d._home(1, Axis.SLIDER); d._home(1, Axis.ZOOM)
 assert mm.asked == [("home", 1, Axis.SLIDER, 40, 30), ("home", 1, Axis.ZOOM, 60, 360)], mm.asked
 print("   then what the mount holds                                  OK")
 
@@ -221,7 +217,7 @@ print("   then what the mount holds                                  OK")
 # Find Limits, again and again.
 mm.asked.clear()
 boxes(d, 1)[0].setValue(35); boxes(d, 1)[1].setValue(540); d._m1_sg_zoom.setValue(75)
-d._do_home_slider(1); d._do_home_zoom(1); d._open_find_limits(1, Axis.SLIDER); d._open_find_limits(1, Axis.ZOOM)
+d._home(1, Axis.SLIDER); d._home(1, Axis.ZOOM); d._open_find_limits(1, Axis.SLIDER); d._open_find_limits(1, Axis.ZOOM)
 assert mm.asked == [("home", 1, Axis.SLIDER, 40, 35), ("home", 1, Axis.ZOOM, 75, 540),
                     ("find", 1, Axis.SLIDER, 40, 35), ("find", 1, Axis.ZOOM, 75, 540)], mm.asked
 mm.asked.clear()
@@ -232,11 +228,8 @@ assert mm.asked == [("set", 1, Axis.SLIDER, 40, 35), ("set", 1, Axis.ZOOM, 75, 5
 print("   what is typed is what Home, Find Limits and Apply use      OK")
 
 # Opened again: from the report the app already has, before the mount answers anew.
-class _Known(_St):
-    last_config_report = P.decode_config_report(bytes(report))
-
-
-mm2 = _MM(); mm2.state = lambda m: _Known(True) if m == 1 else _St(False)
+KNOWN = MountState_(1, connected=True, last_config_report=P.decode_config_report(bytes(report)))
+mm2 = _MM(); mm2.state = lambda m: KNOWN if m == 1 else MountState_(m)
 d2 = cd.ConfigDialog(AppConfig(), mm2, Bridge()); app.processEvents()
 assert [(b.value(), b.isEnabled()) for b in boxes(d2, 1)] == [(30, True), (360, True)], "opened again, the boxes do not show what the mount last said"
 print("   and it is there when the window is opened again            OK")

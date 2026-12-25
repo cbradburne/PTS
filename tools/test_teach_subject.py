@@ -18,6 +18,10 @@ off, really.
               taught it points as it was set
   the ride    to the third place the camera stays with the subject; a Set on the way
               is not taken for an aim
+  the arrows  that aim the camera while the slider is still on its way leave the slider
+              alone ("if I press any of the pan tilt move controls, the slider stops
+              moving", 2026-12-25).  Its own arrow has it.  And on a new subject the
+              head does not swing over to the one chosen before
   no third    skipped, or left for something else, the subject is what the two made
               it, and every client hears that it is done
   a wrong one a third aim at something else is left out; one from where the second
@@ -144,7 +148,7 @@ class Prompt:
         return f"{self.what.name}{(self.aim, self.at_end) if self.aim else len(self.payload)}"
 
 
-SAID = {Cmd.CALIB_PROMPT: Prompt, Cmd.SUBJECT_LIST: P.decode_subject_list, Cmd.NACK: P.decode_nack}
+SAID = {Cmd.CALIB_PROMPT: Prompt, Cmd.SUBJECT_LIST: P.decode_subject_list, Cmd.NACK: P.decode_nack, Cmd.LOOK_AT_STATUS: P.decode_look_at_status}
 BUSY = f"until {int(Cmd.CALIB_PROMPT)} 120"                 # until the next prompt
 START = lambda slot=4: P.pkt_add_subject_start(CAM, slot, f"Subj {slot + 1}")
 SET, SKIP = P.pkt_add_subject_set_b(CAM), P.pkt_add_subject_abort(CAM)
@@ -296,6 +300,41 @@ def check_ride(exe, who):
     return f"on the way the camera is at most {on_the_way:.1f} degrees off, and Set does nothing; a stick keeps the head"
 
 
+def check_arrows(exe, who):
+    m = Mount(exe, "arrows")
+    arrow = lambda pan=0, tilt=0, slider=0: P.pkt_move_rel(CAM, pan, tilt, slider, 0, 4)
+    stick = tuple(x for _ in range(8) for x in (P.pkt_jog(CAM, 400, 0, 0, 0), "run 0.05")) + (P.pkt_jog(CAM, 0, 0, 0, 0),)
+    deg = 360 / 768000                                      # of a step of the head
+    # Two arrows on the way to the far end, the second before the first is there; and one,
+    # with the stick after it, on the way to the third place.
+    arrives = "stands", "run 0.1", "say"
+    said = m.do(*teach(SUBJ4)[:4], "say", "run 2", arrow(pan=20000), "run 0.3", arrow(tilt=-10000), "run 0.2", "say", *arrives, "aim 0 0", SET, "run 1",
+                arrow(pan=-4000), "run 0.3", *stick, "run 0.5", "say", *arrives, "aim 0 0", SET, "run 0.1", *FLIGHT)
+    first, aimed, far, on, third, *flight = nows(said)
+    assert abs(far.mm - RAIL) < 0.2, f"{who}: two arrows on the way to the far end, and the slider stands at {far.mm:.1f} mm"
+    assert aimed.turning & 7 == 7 and [p.what for p in prompts(said)] == [MOVING, WAIT, MOVING, WAIT, SOLVED], f"{who}: aimed with the arrows, the steps are {prompts(said)}"
+    turned = (far.pan - first.pan) / deg, (far.tilt - first.tilt) / deg
+    assert abs(turned[0] - 20000) < 2 and abs(turned[1] + 10000) < 2, f"{who}: two arrows, of 20000 and -10000 steps, turn the head by {turned}"
+    assert abs(third.mm - 637.5) < 1 and on.turning & 4 and on.subject == 255, f"{who}: an arrow and a stick on the way to the third place, and the slider stands at {third.mm:.1f} mm"
+    got = subjects(said)[4]
+    assert P.decode_subject_solved(prompts(said)[-1].payload).flags == THREE and math.dist((got.x_mm, got.y_mm, got.z_mm), SUBJ4) < 4, f"{who}: aimed with the arrows on the way, the subject is stored as {got}"
+    assert max(n.worst for n in flight) < 0.1, f"{who}: aimed with the arrows on the way, it is {max(n.worst for n in flight):.2f} degrees off"
+    # The slider's own arrow takes it, and the aim is asked for where it stands then.
+    said = m.do(*teach(SUBJ4)[:4], "run 4", "say", arrow(slider=16000), *arrives)
+    was, there = nows(said)
+    assert [p.what for p in prompts(said)] == [MOVING, WAIT] and was.mm + 100 < there.mm < was.mm + 250 and not there.turning, f"{who}: its own arrow, of 100 mm, takes the slider from {was.mm:.0f} to {there.mm:.0f} mm: {prompts(said)}"
+    # Another subject is still chosen when a new one is begun; and the zoom held for a second on the way.
+    zoom = tuple(x for _ in range(20) for x in (P.pkt_jog(CAM, 0, 0, 0, 300), "run 0.05")) + (P.pkt_jog(CAM, 0, 0, 0, 0),)
+    said = m.do(*teach(SUBJ5, slot=1), BUSY, "aim 0 0", SET, "run 0.2", "say", START(4), "run 1", "say", *zoom, "say", *arrives)
+    chosen, begun, zoomed, there = nows(said)
+    assert chosen.subject == 1 and begun.subject == 255, f"{who}: a new subject begun, and subject {begun.subject + 1} is still chosen"
+    assert zoomed.turning & 4 and min(there.mm, RAIL - there.mm) < 0.2, f"{who}: the zoom held on the way, and the slider stands at {there.mm:.1f} mm"
+    assert (there.pan, there.tilt) == (chosen.pan, chosen.tilt), f"{who}: with the zoom held on the way the head swings from {chosen.pan:.2f}, {chosen.tilt:.2f} to {there.pan:.2f}, {there.tilt:.2f}"
+    states = [x for x in said if isinstance(x, P.LookAtStatusPayload)]
+    assert states and states[-1].subject_id == 255, f"{who}: a new subject begun, and the clients still hear of subject {states and states[-1].subject_id}"
+    return "aimed with the arrows on the way, the slider goes on to its place, and three aims are three aims"
+
+
 def check_no_third(exe, who):
     m = Mount(exe, "no-third")
     other = ("true 700 100 900", "slider 1200", "aim 0 0", START(2), BUSY, BUSY, "aim 0 0", SET, BUSY, SKIP, "stands")
@@ -425,7 +464,7 @@ def check_gone(exe, who):
     return "deleted meanwhile from any client, or look-at switched off: gone, and the clients stop asking"
 
 
-CHECKS = [("three aims", check_three), ("as set", check_as_set), ("the ride", check_ride), ("no third", check_no_third),
+CHECKS = [("three aims", check_three), ("as set", check_as_set), ("the ride", check_ride), ("the arrows", check_arrows), ("no third", check_no_third),
           ("a wrong one", check_wrong), ("held up", check_held_up), ("gone", check_gone), ("the others", check_others)]
 if __name__ == "__main__":
     only = [n for n, _ in CHECKS if not sys.argv[1:] or n in sys.argv[1:]]

@@ -138,11 +138,11 @@ void board_backlight(uint8_t percent) {
 // Not TAMC_GT911: that library drives the chip's reset and interrupt lines,
 // and here neither is on a GPIO.  What it does over I2C is all this needs:
 // status at 0x814E (bit 7 = new data, low bits = points), points from 0x814F,
-// 8 bytes each, then a zero written back to the status.
+// 8 bytes each and the finger's number first, then a zero written back to the status.
 
 static uint8_t _gt_addr = 0;
-static int     _gt_n = 0;
-static int16_t _gt_x[5], _gt_y[5];
+static int        _gt_n = 0;
+static TouchPoint _gt[TOUCH_POINTS];
 
 static bool gt_read(uint16_t reg, uint8_t *buf, int n) {
     Wire.beginTransmission(_gt_addr);
@@ -180,28 +180,28 @@ bool board_touch_init() {
     return true;
 }
 
-int board_touch_read(int16_t *xs, int16_t *ys, int max) {
+int board_touch_read(TouchPoint pts[TOUCH_POINTS]) {
     if (_gt_addr) {
         uint8_t st = 0;
         if (gt_read(0x814E, &st, 1) && (st & 0x80)) {
             int n = st & 0x0F;
-            if (n > 5) n = 5;
-            uint8_t pts[40];
-            if (n == 0 || gt_read(0x814F, pts, n * 8)) {
+            if (n > TOUCH_POINTS) n = TOUCH_POINTS;
+            uint8_t raw[TOUCH_POINTS * 8];
+            if (n == 0 || gt_read(0x814F, raw, n * 8)) {
                 _gt_n = n;
                 for (int i = 0; i < n; i++) {
-                    int x = pts[i * 8 + 1] | (pts[i * 8 + 2] << 8);
-                    int y = pts[i * 8 + 3] | (pts[i * 8 + 4] << 8);
+                    int x = raw[i * 8 + 1] | (raw[i * 8 + 2] << 8);
+                    int y = raw[i * 8 + 3] | (raw[i * 8 + 4] << 8);
                     // The panel flip and the touch's own mirroring cancel out.
                     if (TOUCH_MIRROR_XY ^ DISPLAY_FLIP) { x = BOARD_LCD_W - 1 - x; y = BOARD_LCD_H - 1 - y; }
-                    _gt_x[i] = (int16_t)constrain(x, 0, BOARD_LCD_W - 1);
-                    _gt_y[i] = (int16_t)constrain(y, 0, BOARD_LCD_H - 1);
+                    _gt[i].id = (int8_t)(raw[i * 8] & 0x0F);
+                    _gt[i].x  = (int16_t)constrain(x, 0, BOARD_LCD_W - 1);
+                    _gt[i].y  = (int16_t)constrain(y, 0, BOARD_LCD_H - 1);
                 }
             }
             gt_write8(0x814E, 0);
         }
     }
-    int n = _gt_n < max ? _gt_n : max;
-    for (int i = 0; i < n; i++) { xs[i] = _gt_x[i]; ys[i] = _gt_y[i]; }
-    return n;
+    for (int i = 0; i < _gt_n; i++) pts[i] = _gt[i];
+    return _gt_n;
 }

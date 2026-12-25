@@ -171,8 +171,7 @@ class Install:
             return
         if not gone:
             self._tried, self.library = True, ""
-            code = "import cv2" + ("; import ultralytics" if PEOPLE in self._had else "")
-            self._start([sys.executable, "-c", code])
+            self._start([sys.executable, "-c", "import cv2"])
             return
         self.library = gone[0]
         if self.library in self._had:

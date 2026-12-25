@@ -2144,6 +2144,13 @@ static void dispatch(const ParsedPacket &pkt) {
                               (long)dist_min, (long)dist_max,
                               (long)dest_phys, (long)dest_log, (int)_cfg.slider_invert);
 
+                // The camera is on a new subject now, whichever is still chosen.  With
+                // that one kept, the zoom held for a moment on the way made this a
+                // slide by hand to the tracker, and the head swung over to it.
+                if (mount.getLaSubjectId() != 0xFF) {
+                    mount.clearLaSubject();
+                    send_look_at_status();
+                }
                 mount.moveSliderTo(dest_log, _active_sl_preset);
                 _calib_state = CalibState::MOVING_TO_B;
                 send_calib_prompt(CALIB_MOVING_TO_B);

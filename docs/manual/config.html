@@ -21,10 +21,9 @@
     one is stored.</p>
 
     <p>Open <strong>Config</strong> in the PC app. It has a <strong>General</strong>
-    tab for app-wide and connection settings, <strong>Mounts</strong> for pairing and
-    the locations, <strong>Firmware</strong> for what every board runs, and a tab for
-    each camera shown on this PC (<strong>Camera 1</strong> and so on) for that mount's
-    hardware and speeds.</p>
+    tab for homing and for app-wide and connection settings, <strong>Mounts</strong> for
+    pairing, firmware and the locations, and a tab for each camera shown on this PC
+    (<strong>Camera 1</strong> and so on) for that mount's hardware and speeds.</p>
 
     <div class="note"><b>Where settings live</b> Per-camera settings (orientation,
     speeds, stall thresholds, limits) are written to the <strong>mount's own
@@ -33,6 +32,25 @@
     the PC. See <a href="concepts.html">How it fits together</a>.</div>
 
     <h2>General tab</h2>
+
+    <h3 id="homing">Homing &amp; Reference</h3>
+    <p>What every mount needs after it has been switched on: three rows of buttons, one
+    column per camera. The same three open under a camera's own button when you hold it
+    (<a href="mounts.html#homing">Homing the axes</a>).</p>
+    <table>
+      <tr><th style="width:24%">Button</th><th>Action</th></tr>
+      <tr><td><strong>Home Zoom</strong></td><td>Drives the zoom to its end stop, touches
+      it again to make sure, zeroes it, then comes back to just inside its usable
+      travel.</td></tr>
+      <tr><td><strong>Home Slider</strong></td><td>The same for the slider. Pressed while
+      the zoom is still homing, it waits its turn.</td></tr>
+      <tr><td><strong>Ref 0/0</strong></td><td>Makes where the camera points now 0° pan
+      and 0° tilt: the once-per-session <strong>Set Ref</strong> for
+      <a href="lookat.html">look-at tracking</a>. Nothing moves. The app asks first when
+      the camera has subjects, for they were aimed from the 0/0 it had.</td></tr>
+    </table>
+    <p>The border says how it stands: grey, not done since the mount was switched on;
+    flashing yellow, under way; green, done; red, no end stop was found.</p>
 
     <h3>Hub Connection</h3>
     <table>
@@ -84,29 +102,46 @@
       names</a>.</td></tr>
     </table>
 
-    <h3>Homing &amp; Reference</h3>
-    <p>A grid of buttons, one column per camera:</p>
-    <table>
-      <tr><th style="width:24%">Button</th><th>Action</th></tr>
-      <tr><td><strong>Slider Home</strong></td><td>Drives the slider to its end
-      stop, touches it again to make sure, zeroes it, then comes back to just inside
-      its usable travel.</td></tr>
-      <tr><td><strong>Zoom Home</strong></td><td>Same for the zoom axis. Pressed while
-      the slider is still homing, it waits its turn.</td></tr>
-      <tr><td><strong>Ref</strong></td><td>Zeroes the look-at angular reference at
-      the camera's current position — the once-per-session <strong>Set Ref</strong>
-      for <a href="lookat.html">look-at tracking</a>. No motion is commanded.</td></tr>
-    </table>
-
     <h2 id="mounts">Mounts tab</h2>
 
-    <h3>Paired Mounts</h3>
-    <p>The hub's live pairing table (nothing is stored on the PC). One row per
-    camera showing the bound mount's address or <em>unpaired</em>, with a
-    <strong>Forget</strong> button to unbind a retired mount. The cameras shown on this
-    PC come first, then the paired ones of other locations. A same-number
-    conflict pops a Replace / Ignore prompt here (and on every other surface). See
-    <a href="pairing.html">Pairing &amp; identity</a>.</p>
+    <h3 id="firmware">Mounts, hub and satellites</h3>
+    <figure class="shot" data-file="pc-mounts.png">
+      <img src="../assets/img/pc-mounts.png" alt="The Mounts page of the PC app's Config"
+           onerror="this.closest('figure').classList.add('missing')">
+      <figcaption>Camera 1's Teensy is getting its new version, camera 2 can have it, 3 and
+      4 have it, and 5 is switched off.</figcaption>
+    </figure>
+    <p>One entry per mount, with the firmware its two boards run, its <strong>round
+    screen</strong> and its <strong>Teensy</strong>, and when that was built. The cameras
+    shown on this PC come first, then the paired ones of other locations. The hub, its
+    display and the satellites are listed below them in the same way.</p>
+    <p>The button at the right of each says what can be done:</p>
+    <table>
+      <tr><th style="width:24%">Button</th><th>Meaning</th></tr>
+      <tr><td><strong>Update</strong></td><td>There is something newer, for one of the
+      mount's boards or both. The app builds it and puts it on them without a cable, one
+      after the other. It asks first where a restart matters: a Teensy's is like switching
+      the mount on. See <a href="building.html#wireless">Updating without a
+      cable</a>.</td></tr>
+      <tr><td><strong>Current</strong></td><td>Greyed out: both boards run the
+      newest.</td></tr>
+      <tr><td><strong>By cable</strong></td><td>Greyed out: this board cannot take an
+      update over the air yet. The line below it gives the command that flashes
+      it.</td></tr>
+      <tr><td><strong>Offline</strong></td><td>Greyed out: it has not been heard for some
+      time.</td></tr>
+      <tr><td><strong>Cancel</strong></td><td>While an update is under way: the board
+      stays on the version it runs.</td></tr>
+      <tr><td><strong>Restart</strong></td><td>The new firmware is on it, but the mount
+      was moving all the time it wanted to restart. Press it when it may.</td></tr>
+    </table>
+    <p><strong>Update all</strong> appears at the top when there is more than one to do.
+    What a newer version brings is said below the list. Closing Config does not stop an
+    update.</p>
+    <p><strong>Forget</strong> unbinds a retired mount from the hub. A camera number that
+    no mount has reads <em>unpaired</em>. The table is the hub's; nothing of it is stored
+    on the PC. A same-number conflict pops a Replace / Ignore prompt here (and on every
+    other surface). See <a href="pairing.html">Pairing &amp; identity</a>.</p>
 
     <h3 id="location">Location</h3>
     <p>Which cameras are shown together, and which video switcher they are on. The hub
@@ -131,26 +166,6 @@
       its red one, on every screen.</td></tr>
     </table>
     <p>The line beside Test says whether the switcher answers.</p>
-
-    <h2 id="firmware">Firmware tab</h2>
-    <p>One row per board: the hub, its display, each satellite, and each mount's round
-    screen and Teensy, with the version it runs and when that was built. The line below
-    says <em>The newest</em>, or what a later version brings.</p>
-    <table>
-      <tr><th style="width:24%">Button</th><th>Action</th></tr>
-      <tr><td><strong>Update</strong></td><td>Builds the newest firmware and puts it on
-      the board without a cable. For the hub and for a Teensy the app asks first, and says
-      what their restart means. See <a href="building.html#wireless">Updating without a
-      cable</a>.</td></tr>
-      <tr><td><strong>Send again</strong></td><td>The same for a board that has the
-      newest already.</td></tr>
-      <tr><td><strong>Restart</strong></td><td>Appears when the mount was moving all the
-      time the board wanted to restart. The new firmware is on it and waits for
-      this.</td></tr>
-      <tr><td><strong>Cancel</strong></td><td>The board stays on the version it
-      runs.</td></tr>
-    </table>
-    <p>Closing Config does not stop an update.</p>
 
     <h2>Per-camera tabs</h2>
 

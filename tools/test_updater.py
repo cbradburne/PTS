@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Settings > Firmware, Update: every board gets the right firmware, in the right order,
+Config > Mounts, Update: every board gets the right firmware, in the right order,
 and whatever goes wrong is said in words and leaves the others alone.
 
 pc_app/comms/updater.py in its own thread, in real time, with small files, against

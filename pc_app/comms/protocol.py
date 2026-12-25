@@ -618,10 +618,12 @@ def encode_set_limits(axis: Axis, min_steps: int, max_steps: int) -> bytes:
     return struct.pack(">Bii", int(axis), min_steps, max_steps)
 
 
-def encode_find_settings(axis: Axis, stall_threshold: int,
+def encode_find_settings(axis: Axis, stall_threshold: Optional[int],
                          find_speed: Optional[int] = None) -> bytes:
     """What FIND_LIMITS, FIND_HOME and SET_STALL_THRESHOLD all carry.  Without a
-    find speed the mount keeps the one it has."""
+    find speed the mount keeps the one it has, and without a threshold both."""
+    if stall_threshold is None:
+        return bytes([int(axis)])
     p = struct.pack(">BB", int(axis), max(1, min(255, stall_threshold)))
     if find_speed is not None:
         p += struct.pack(">H", max(0, min(0xFFFF, int(find_speed))))
@@ -1268,7 +1270,7 @@ def pkt_find_limits(mount_id: int, axis: Axis, stall_threshold: int,
     return build_packet(mount_id, Cmd.FIND_LIMITS,
                         encode_find_settings(axis, stall_threshold, find_speed))
 
-def pkt_find_home(mount_id: int, axis: Axis, stall_threshold: int,
+def pkt_find_home(mount_id: int, axis: Axis, stall_threshold: Optional[int] = None,
                   find_speed: Optional[int] = None) -> bytes:
     return build_packet(mount_id, Cmd.FIND_HOME,
                         encode_find_settings(axis, stall_threshold, find_speed))

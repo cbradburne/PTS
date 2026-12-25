@@ -19,6 +19,8 @@ somewhere else:
      itself when its open returns — nothing left running behind a closed
      window.
   7. The spinner really is drawn: pixels of its colour on the video area.
+  8. Loading torch holds every thread of a process on a Mac, so another
+     process is the first to do it.
 
 Run directly, or via tools/run_tests.sh with the rest.
 """
@@ -219,5 +221,65 @@ assert blue > 50, f"only {blue} spinner-coloured pixels in the middle of the vid
 w._video.set_busy(None)
 w.close()
 print(f"7. drawn: {blue} spinner-blue pixels in the middle of the video area")
+
+# ---- 8. another process is the first to load torch ---------------------------------
+import ctypes, logging, subprocess, tempfile
+from cv import tracker
+home = pathlib.Path(tempfile.mkdtemp(prefix="cvfeed-"))
+lib = home / "lib/ultralytics"
+lib.mkdir(parents=True)
+# A stand-in that holds its whole process for a second and a half, unless one has just
+# been through it: PyDLL keeps Python's lock, as dlopen() does there.
+(lib / "__init__.py").write_text("""import ctypes, os
+who = os.path.join(os.path.dirname(__file__), "who.txt")
+if not os.path.exists(who):
+    ctypes.PyDLL(None).usleep(1500000)
+with open(who, "a") as f: print(os.getpid(), file=f)
+class YOLO:
+    def __init__(self, name): pass
+    def __call__(self, *a, **k): return []
+""")
+os.environ |= {"HOME": str(home), "PYTHONPATH": str(home / "lib")}
+sys.path.insert(0, str(home / "lib"))
+for name in [m for m in sys.modules if m.split(".")[0] == "ultralytics"]:
+    del sys.modules[name]
+
+
+def loading(work):
+    """The longest that this thread stands still while `work` goes on in another."""
+    t = threading.Thread(target=work)
+    longest, last = 0.0, time.monotonic()
+    t.start()
+    while t.is_alive():
+        time.sleep(0.005)
+        now = time.monotonic()
+        longest, last = max(longest, now - last), now
+    return longest
+
+
+if os.name != "nt":
+    made = []
+    held = loading(lambda: made.append(tracker.PersonDetector()))
+    assert made[0].available, "the stand-in for the detector did not load"
+    who = (lib / "who.txt").read_text().split()
+    assert len(who) == 2 and who[1] == str(os.getpid()) != who[0], f"who loaded it, in this order: {who}"
+    assert held < 0.8, f"the app stood still for {held:.1f} s while the person detection loaded"
+    # Once it is in here there is nothing left to do elsewhere, nor if nothing can be started.
+    run, started = subprocess.run, []
+    subprocess.run = lambda *a, **k: started.append(a)
+    assert tracker.PersonDetector().available and not started, "loads it elsewhere although it is in here"
+    del sys.modules["ultralytics"]
+
+    def no(*a, **k):
+        raise OSError("no more processes")
+    subprocess.run = no
+    assert tracker.PersonDetector().available, "no other process could be started, and so nobody is found"
+    subprocess.run = run
+    # The stand-in does hold everything: without that this would prove nothing.
+    (lib / "who.txt").unlink()
+    del sys.modules["ultralytics"]
+    held = loading(lambda: __import__("ultralytics"))
+    assert held > 1.2, f"the stand-in held this program for {held:.1f} s only"
+    print("8. another process loads torch first; this one goes on meanwhile")
 
 print("\nALL CHECKS PASSED")

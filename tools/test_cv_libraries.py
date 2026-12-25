@@ -55,11 +55,9 @@ if "--in-there" in sys.argv:
             if i.library and i.library != steps[-1]:
                 steps.append(i.library)
             time.sleep(0.02)
-        def tried(package):                                 # by another process, and not by this one
-            who = pathlib.Path(importlib.util.find_spec(package).origin).parent / "who.txt"
-            return who.exists() and str(os.getpid()) not in who.read_text().split()
+        who = pathlib.Path(importlib.util.find_spec("cv2").origin).parent / "who.txt"
         said |= {"state": i.state, "why": i.why, "steps": steps, "now": lib.missing(), "then": lib.opencv(),
-                 "command": i.command, "tried": [p for p in ("ultralytics", "cv2") if tried(p)],
+                 "command": i.command, "tried": who.exists() and str(os.getpid()) not in who.read_text().split(),
                  "left": [p.name for p in pathlib.Path(tempfile.gettempdir()).glob("pts-pip-*")]}
         if i.state == lib.DONE:
             import cv2
@@ -84,12 +82,10 @@ def wheel(name, version, files, needs=()):
 
 
 WHEELS = TMP / "wheels"
-WHO = """import os, sys
-with open(os.path.join(os.path.dirname(__file__), "who.txt"), "a") as f: print(os.getpid(), file=f)
-"""
-INIT = WHO + """
+INIT = """import os, sys
 if hasattr(sys, "OpenCV_LOADER"): raise ImportError("recursion is detected")       # as the real one
 from . import legacy
+with open(os.path.join(os.path.dirname(__file__), "who.txt"), "a") as f: print(os.getpid(), file=f)
 """
 for v in ("4.13.0.92", "4.14.0.94", "5.1.0.95"):
     said = 'opencv_version = "{}"\ncontrib = {}\nheadless = False\n'
@@ -99,7 +95,7 @@ for v in ("4.13.0.92", "4.14.0.94", "5.1.0.95"):
                                        "cv2/legacy/__init__.py": f"def TrackerMOSSE_create(): return 'the tracker of {v}'\n",
                                        "cv2/version.py": said.format(v, True)},
           ["numpy>=99"])                                    # it needs none of the kind: OpenCV was there before
-wheel("ultralytics", "8.4.1", {"ultralytics/__init__.py": WHO}, ["opencv-python>=4.7.0"])
+wheel("ultralytics", "8.4.1", {"ultralytics/__init__.py": ""}, ["opencv-python>=4.7.0"])
 ENV = {k: v for k, v in os.environ.items() if not k.startswith("PIP_") and k != "PYTHONPATH"}
 ENV |= {"PIP_REQUIRE_VIRTUALENV": "1",                    # never this computer's own Python
         "PIP_NO_INDEX": "1", "PIP_FIND_LINKS": str(WHEELS), "PIP_CONFIG_FILE": os.devnull}
@@ -191,12 +187,10 @@ a = r["imac"]
 assert a["missing"] == [C] and a["opencv"] == ["4.13.0.92", False], a
 assert a["state"] == "done" and a["now"] == [] and a["steps"] == [C], a
 assert a["tracker"] == "the tracker of 4.13.0.92", f"OpenCV itself is another one now: {a['tracker']}"
-tried = {n: r[n]["tried"] for n in ("imac", "broken", "no people", "nothing")}
-assert tried == {"imac": ["cv2"], "broken": ["cv2"], "no people": [U, "cv2"], "nothing": [U, "cv2"]}, \
-    f"the app is the first to load it, and stands still meanwhile: {tried}"
+assert all(r[n]["tried"] for n in ("imac", "broken", "no people", "nothing")), "the app is the first to load it, and stands still"
 print("   the plain one on top: the trackers are back, OpenCV is as it was      OK")
 a = r["only try"]
-assert a["state"] == "done" and a["steps"] == [""] and a["then"] == ["4.13.0.92", False] and a["tried"] == ["cv2"], a
+assert a["state"] == "done" and a["steps"] == [""] and a["then"] == ["4.13.0.92", False] and a["tried"], a
 print("   Not now: only tried, by another process; nothing is installed          OK")
 a = r["no people"]
 assert a["missing"] == [U] and a["steps"] == [U, C] and a["state"] == "done" and a["now"] == [], a

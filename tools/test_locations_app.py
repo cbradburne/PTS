@@ -290,7 +290,7 @@ table(1, 2, 7, 12)
 config()
 cam_tabs = lambda: [n for n in names() if n.startswith("Camera ")]
 assert cam_tabs() == ["Camera 1", "Camera 2", "Camera 3"], names()
-pairs = lambda: [label for _, label in dlg._pair_rows]
+pairs = lambda: [row.title.text() for key, row in dlg._mounts._rows.items() if key.startswith("cam ")]
 assert pairs() == ["Left", "Right", "Cam 3", "Cam 7  (Foyer)", "Cam 12  (at no location)"], pairs()
 ops = lambda: len([b for b in dlg._ops_grid.findChildren(QPushButton) if b.text() == "Home"])
 assert ops() == 6, f"{ops()} Home buttons for three cameras"

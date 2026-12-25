@@ -2,12 +2,14 @@
 Config dialog — per-mount settings.
 
 Tabs:
-  - General: COM port, CV mount assignment, joystick deadzone
-  - Mounts: the hub's pairing table
-  - Firmware: what every board runs, and updates (firmware_page.py)
+  - General: homing and the reference, COM port, CV mount assignment, joystick deadzone
+  - Mounts: every mount and the firmware on it, the hub and the satellites, with updates
+    (mounts_box.py); the locations (location_box.py)
   - Mount 1-5: orientation, speed presets, stall thresholds
 """
 from __future__ import annotations
+
+import functools
 
 from PyQt6.QtWidgets import (
     QTabWidget, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
@@ -16,13 +18,14 @@ from PyQt6.QtWidgets import (
     QRadioButton, QButtonGroup, QStackedWidget, QSizePolicy
 )
 from PyQt6.QtCore import Qt, pyqtSignal
-from PyQt6.QtGui import QFontDatabase
 
 from config.here import Here
 from config.mount_config import AppConfig, SpeedPreset, save_config
 from comms.bridge import Bridge
-from ui.dialogs.firmware_page import FirmwarePage
 from ui.dialogs.location_box import LocationBox
+from ui.dialogs.mounts_box import MountsBox
+from ui.widgets.home_panel import WHAT, HomeButtons
+from ui.widgets.position_grid import ROW_COLORS
 from comms.limit_find import find_speed_unit
 from comms.mount_manager import MountManager
 from comms.protocol import AxisGroup, Axis, NUM_MOUNTS as _NUM_MOUNTS
@@ -37,7 +40,7 @@ def _scrollable(inner: QWidget) -> QScrollArea:
     """Wrap a tab's content so it scrolls instead of being squashed.
 
     Qt will happily shrink widgets below their natural height to fit a short
-    dialog, which made the Homing/Paired-Mounts button rows overlap their own
+    dialog, which made the Homing and Paired Mounts button rows overlap their own
     labels.  Inside a scroll area the content keeps its real size and the user
     scrolls instead — so the layout no longer depends on the window size.
     """
@@ -111,17 +114,8 @@ class ConfigDialog(QWidget):
         self._mm.config_report_received.connect(self._on_config_report)
         # Request config from all online mounts immediately
         self._request_all_configs()
-        # Pairing table (hub-owned): live-refresh + request an initial push
-        self._mm.mount_table_updated.connect(self._refresh_mount_table)
-        self._mm.mount_route_updated.connect(self._refresh_mount_route)
-        # Names arrive on their own message and can land either side of the
-        # route, so redraw on both rather than assuming an order.
-        self._mm.sat_names_updated.connect(self._refresh_sat_names)
-        self._refresh_mount_table()
-        self._refresh_mount_route(self._mm.mount_route)
         self._mm.request_mount_table()   # hub answers with the table AND the routes
         self._here.changed.connect(self._on_place_changed)
-        self._mm.location_heard.connect(self._refresh_mount_table)
 
     # ── QDialog-compatible surface (this is a QWidget — see class note) ──
     def accept(self) -> None:
@@ -241,7 +235,6 @@ class ConfigDialog(QWidget):
 
         self._tabs.addTab(self._build_general_tab(), "General")
         self._tabs.addTab(self._build_mounts_tab(),  "Mounts")
-        self._tabs.addTab(_scrollable(FirmwarePage(self._bridge, self._config)), "Firmware")
         self._first_cam_tab = self._tabs.count()
         self._cam_tabs: dict[int, QWidget] = {}       # by camera number
         self._show_cam_tabs()
@@ -266,7 +259,7 @@ class ConfigDialog(QWidget):
     def _on_place_changed(self) -> None:
         """This PC shows other cameras: a change made here, on Mounts, or anywhere."""
         self._fill_ops()
-        self._refresh_mount_table()
+        self._mounts.refresh()
         self._show_cam_tabs()
 
     def _show_cam_tabs(self) -> None:
@@ -458,6 +451,21 @@ class ConfigDialog(QWidget):
         form.setSpacing(10)
         form.setContentsMargins(0, 0, 0, 0)
 
+        # ---- Homing and the reference: first, for they are wanted every day ----
+        # "&&" — a lone '&' is a Qt mnemonic marker and renders as an underscore.
+        ops_box = QGroupBox("Homing && Reference")
+        self._ops_vl, self._ops_grid = QVBoxLayout(ops_box), None
+        self._home_buttons = HomeButtons(self._mm, self._home, self)
+        self._fill_ops()
+        ops_note = QLabel(
+            "Home drives the axis to its end stop and counts from there.  Ref 0/0 makes where "
+            "the camera points now 0° pan and 0° tilt, for look-at.\n"
+            "Also on the main screen: hold a camera's button at the top.")
+        ops_note.setWordWrap(True)
+        ops_note.setStyleSheet("color:#8a97a8; font-size:11px;")
+        self._ops_vl.addWidget(ops_note)
+        form.addRow(ops_box)
+
         # ---- Connection mode ----
         mode_box = QGroupBox("Hub Connection")
         mode_layout = QVBoxLayout(mode_box)
@@ -594,66 +602,52 @@ class ConfigDialog(QWidget):
             # window is destroyed, where a lambda would outlive it.
             self._names.mode_changed.connect(self._on_names_mode)
 
-        # ---- Slider / Zoom / Ref grid ----
-        # "&&" — a lone '&' is a Qt mnemonic marker and renders as an underscore.
-        ops_box = QGroupBox("Homing && Reference")
-        ops_vl  = QVBoxLayout(ops_box)
-        self._ops_vl, self._ops_grid = ops_vl, None
-        ops_note = QLabel(
-            "Home: drives the axis to its end stop, zeroes position, then backs off.\n"
-            "Ref: zeroes the look-at angular reference at the camera's current position."
-        )
-        ops_note.setWordWrap(True)
-        ops_vl.addWidget(ops_note)
-
-        self._fill_ops()
-        form.addRow(ops_box)
-
         outer.addWidget(inner)
-        outer.addStretch()      # spare space collects here, below Homing & Reference
+        outer.addStretch()      # spare space collects here, below the names
 
         # Scroll rather than squash: without this the tab's groups get crushed
-        # below their natural height when the dialog is short (the Home/Ref
-        # buttons overlap their own labels).
+        # below their natural height when the dialog is short.
         return _scrollable(w)
 
     def _fill_ops(self) -> None:
-        """Slider Home, Zoom Home and Ref, a column for each camera shown."""
+        """Home Zoom, Home Slider and Ref 0/0, a column for each camera shown."""
         host = QWidget()
         grid = QGridLayout(host)
         grid.setContentsMargins(0, 0, 0, 0)
         grid.setSpacing(6)
-
-        # Header — camera labels
+        self._home_buttons.clear()
+        looks = {mid: functools.partial(self._ops_look, ROW_COLORS[row])
+                 for row, mid in enumerate(self._config.rows) if mid}
         for col, mid in enumerate(self._config.cams, start=1):
             lbl = QLabel(self._config.mount_label(mid))
             lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
             lbl.setStyleSheet("font-weight: bold;")
             grid.addWidget(lbl, 0, col)
-
-        # Row labels
-        for row, text in enumerate(("Slider Home", "Zoom Home", "Ref"), start=1):
+            grid.setColumnStretch(col, 1)
+        for row, (axis, text) in enumerate(WHAT, start=1):
             lbl = QLabel(text)
             lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             grid.addWidget(lbl, row, 0)
-
-        # Buttons
-        for col, mid in enumerate(self._config.cams, start=1):
-            sl_btn = QPushButton("Home")
-            zm_btn = QPushButton("Home")
-            ref_btn = QPushButton("Ref")
-            for btn in (sl_btn, zm_btn, ref_btn):
-                btn.setFixedHeight(32)
-            sl_btn.clicked.connect(lambda checked, m=mid: self._do_home_slider(m))
-            zm_btn.clicked.connect(lambda checked, m=mid: self._do_home_zoom(m))
-            ref_btn.clicked.connect(lambda checked, m=mid: self._do_manual_ref(m))
-            grid.addWidget(sl_btn,  1, col)
-            grid.addWidget(zm_btn,  2, col)
-            grid.addWidget(ref_btn, 3, col)
+            for col, mid in enumerate(self._config.cams, start=1):
+                btn = self._home_buttons.make(mid, axis, text.split()[0], looks[mid])
+                btn.setFixedHeight(40)
+                grid.addWidget(btn, row, col)
         self._ops_grid = self._put(self._ops_vl, self._ops_grid, host)
+        self._home_buttons.ask()
+
+    @staticmethod
+    def _ops_look(colours: dict, border: str) -> str:
+        return f"""
+            QPushButton {{
+                background: {colours["btn_bg"]}; color: {colours["btn_text"]};
+                border: 3px solid {border}; border-radius: 8px; font-weight: bold;
+            }}
+            QPushButton:pressed {{ background: #111111; }}
+            QPushButton:disabled {{ color: #555555; }}
+        """
 
     # ------------------------------------------------------------------
-    # Mounts tab — the hub's pairing table (view / forget)
+    # Mounts tab — the mounts and their firmware, the hub and the satellites, the locations
     # ------------------------------------------------------------------
 
     def _build_mounts_tab(self) -> QWidget:
@@ -662,113 +656,12 @@ class ConfigDialog(QWidget):
         vl.setContentsMargins(16, 16, 16, 16)
         vl.setSpacing(10)
 
-        pair_box = QGroupBox("Paired Mounts")
-        pair_vl  = QVBoxLayout(pair_box)
-        pair_note = QLabel(
-            "The hub owns the pairing table; this shows its live state (nothing "
-            "is stored here).  Forget frees a slot — a live mount re-pairs itself "
-            "within ~5 s, so use it for a retired unit.  A same-number conflict "
-            "pops a Replace / Ignore prompt.")
-        pair_note.setWordWrap(True)
-        pair_vl.addWidget(pair_note)
-        self._pair_vl, self._pair_grid = pair_vl, None
-        self._pair_rows: list[tuple[int, str]] = []
-        self._fill_pairs(self._pairs_now())
-
-        vl.addWidget(pair_box)
+        self._mounts = MountsBox(self._mm, self._bridge, self._config)
+        vl.addWidget(self._mounts)
         self._location_box = LocationBox(self._mm, self._bridge, self._here)
         vl.addWidget(self._location_box)
         vl.addStretch()
         return _scrollable(w)
-
-    def _pairs_now(self) -> list[tuple[int, str]]:
-        """Every row of Paired Mounts and what it is called: the cameras shown here, paired
-        or not, then any other that is paired, with the location it is at.  One that is at
-        none is seen nowhere else."""
-        cams, places = self._config.cams, self._mm.locations.all.values()
-        rows = [(cam, self._config.mount_label(cam)) for cam in cams]
-        for cam, mac in enumerate(self._mm.mount_table(), 1):
-            if any(mac) and cam not in cams:
-                at = ", ".join(p.label for p in places if cam in p.cams)
-                rows.append((cam, f"Cam {cam}  ({at or 'at no location'})" if places
-                             else f"Cam {cam}"))
-        return rows
-
-    def _fill_pairs(self, rows: list[tuple[int, str]]) -> None:
-        self._pair_rows = rows
-        host = QWidget()
-        pair_grid = QGridLayout(host)
-        pair_grid.setContentsMargins(0, 0, 0, 0)
-        pair_grid.setSpacing(8)
-        # Ask Qt for the platform's real fixed-width face.  A CSS
-        # "font-family: monospace" is not a family that exists on macOS, and
-        # sends Qt off building font-family aliases (the startup warning).
-        mono = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
-        self._pair_mac_lbls:    dict[int, QLabel]      = {}
-        self._pair_via_lbls: dict = {}
-        self._pair_forget_btns: dict[int, QPushButton] = {}
-        for row, (mid, label) in enumerate(rows):
-            cam_lbl = QLabel(label)
-            cam_lbl.setStyleSheet("font-weight: bold;")
-            cam_lbl.setMinimumHeight(30)
-            mac_lbl = QLabel("—")
-            mac_lbl.setFont(mono)
-            mac_lbl.setStyleSheet("color: #8a97a8;")
-            mac_lbl.setMinimumHeight(30)
-            # How the hub reaches this mount.  Blank when it is on the hub's
-            # own radio, which is the ordinary case and needs no decoration.
-            via_lbl = QLabel("")
-            via_lbl.setStyleSheet("color: #8a97a8; font-size: 11px;")
-            via_lbl.setMinimumHeight(30)
-            forget_btn = QPushButton("Forget")
-            forget_btn.setFixedHeight(30)
-            forget_btn.clicked.connect(lambda checked, m=mid: self._mm.send_pair_forget(m))
-            pair_grid.addWidget(cam_lbl,    row, 0)
-            pair_grid.addWidget(mac_lbl,    row, 1)
-            pair_grid.addWidget(via_lbl,    row, 2)
-            pair_grid.addWidget(forget_btn, row, 3)
-            self._pair_mac_lbls[mid]    = mac_lbl
-            self._pair_via_lbls[mid]    = via_lbl
-            self._pair_forget_btns[mid] = forget_btn
-        pair_grid.setColumnStretch(1, 1)
-        self._pair_grid = self._put(self._pair_vl, self._pair_grid, host)
-
-    @staticmethod
-    def _fmt_mac(mac: bytes) -> str:
-        return ":".join(f"{b:02x}" for b in mac)
-
-    def _refresh_mount_route(self, route: list) -> None:
-        """Show which satellite relays each mount, if any.
-
-        Without this the RSSI in the log is unreadable: it is measured wherever
-        the frame arrived, so a mount reads -40 with a satellite beside it and
-        -85 when that satellite drops and it falls back to the hub — the same
-        mount, unmoved, with nothing else on screen to explain the change."""
-        self._route = list(route)
-        for mid, lbl in self._pair_via_lbls.items():
-            via = route[mid - 1] if len(route) >= mid else 0
-            # "via Foyer" beats "via SAT 2": the slot number is TCP accept
-            # order and tells nobody which box in the building to go and
-            # look at.  mount_manager falls back to the number for a
-            # satellite that has not given a name.
-            lbl.setText(f"via {self._mm.sat_label(via)}" if via else "")
-
-    def _refresh_sat_names(self, _names: dict) -> None:
-        """A satellite named itself — relabel the rows already on screen."""
-        self._refresh_mount_route(getattr(self, "_route", []))
-
-    def _refresh_mount_table(self, _news=None) -> None:
-        """Update the Paired Mounts rows from the hub's table."""
-        rows = self._pairs_now()
-        if rows != self._pair_rows:
-            self._fill_pairs(rows)
-            self._refresh_mount_route(getattr(self, "_route", []))
-        table = self._mm.mount_table()
-        for mid, _label in rows:
-            mac   = table[mid - 1]
-            bound = any(mac)
-            self._pair_mac_lbls[mid].setText(self._fmt_mac(mac) if bound else "— unpaired —")
-            self._pair_forget_btns[mid].setVisible(bound)
 
     @staticmethod
     def _show_find_speed(spin: QSpinBox, speed: int) -> None:
@@ -790,14 +683,8 @@ class ConfigDialog(QWidget):
         return (sg.value() if sg is not None else getattr(mc, f"stall_threshold_{name}"),
                 speed.value() if known and speed is not None else None)
 
-    def _do_home_slider(self, mount_id: int) -> None:
-        self._mm.send_find_home(mount_id, Axis.SLIDER, *self._find_settings(mount_id, Axis.SLIDER))
-
-    def _do_home_zoom(self, mount_id: int) -> None:
-        self._mm.send_find_home(mount_id, Axis.ZOOM, *self._find_settings(mount_id, Axis.ZOOM))
-
-    def _do_manual_ref(self, mount_id: int) -> None:
-        self._mm.send_set_ref(mount_id, 0xFF)
+    def _home(self, mount_id: int, axis: Axis) -> None:
+        self._mm.send_find_home(mount_id, axis, *self._find_settings(mount_id, axis))
 
     def _open_find_limits(self, mount_id: int, axis: Axis) -> None:
         from ui.dialogs.find_limits_dialog import FindLimitsDialog

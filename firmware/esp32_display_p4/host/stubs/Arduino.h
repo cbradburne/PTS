@@ -69,6 +69,14 @@ static inline int xSemaphoreTake(SemaphoreHandle_t m, TickType_t ticks) {
 }
 static inline int xSemaphoreGive(SemaphoreHandle_t m) { m->held = false; return 1; }
 void vTaskDelay(TickType_t ms);   // the harness's: it moves the fake clock on
+// A spinlock: the board resets when it is taken twice, or held while the task has to wait.
+struct portMUX_TYPE { bool held; };
+#define portMUX_INITIALIZER_UNLOCKED { false }
+static inline void taskENTER_CRITICAL(portMUX_TYPE *m) {
+    if (m->held) { printf("FAIL a spinlock taken twice\n"); exit(1); }
+    m->held = true;
+}
+static inline void taskEXIT_CRITICAL(portMUX_TYPE *m) { m->held = false; }
 static inline TaskHandle_t xTaskCreateStaticPinnedToCore(void (*)(void *), const char *, uint32_t,
                                                          void *, int, StackType_t *, StaticTask_t *, int) {
     return (void *)1;   // never started: the harness drives LVGL itself

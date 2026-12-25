@@ -17,6 +17,8 @@ Layout (matches reference screenshots):
   └─────────────────────────────────────────────────────────────────────┘
 
 The cameras are those of this PC's location (config/here.py), up to five.
+A camera's button at the top selects it.  Held, it opens Home Zoom, Home Slider and
+Ref 0/0 for that camera (widgets/home_panel.py).
 
 MODE — MOVE:  position buttons recall saved positions
 MODE — EDIT:  position buttons store current camera position to that slot
@@ -37,6 +39,7 @@ from .widgets.position_grid import (
     PositionGrid, MODE_MOVE, MODE_LABEL_EDIT, MODE_SET, MODE_CLEAR, ALL_CAMS, CAM_COLORS
 )
 from .widgets.estop_button import EStopButton, EStopGuard
+from .widgets.home_panel import CamButton, HomePanel
 from .widgets.nudge_overlay import NudgeOverlay
 from .widgets.slider_travel_anim import SliderTravelAnim
 from .dialogs.config_dialog import ConfigDialog
@@ -44,6 +47,7 @@ from . import virtual_keyboard
 from . import ui_scale
 from .ask import message_box, tell
 from comms import limit_find
+from comms.homing import Homed
 from comms.bridge import Bridge
 from comms.mount_manager import MountManager
 from comms.protocol import (TARGET_SLOT_LA_MIN, TARGET_SLOT_LA_MAX,
@@ -362,6 +366,9 @@ class MainWindow(QMainWindow):
         self._nudge_overlay.closed.connect(self._on_nudge_closed)
         self._nudge_overlay.set_focus_button(self._config.focus_buttons)
 
+        # ---- Home Zoom, Home Slider, Ref 0/0: under the camera button that is held ----
+        self._home_panel = HomePanel(self._mm, parent=central)
+
         sep2 = QFrame()
         sep2.setFrameShape(QFrame.Shape.HLine)
         sep2.setStyleSheet("color:#222;")
@@ -463,10 +470,11 @@ class MainWindow(QMainWindow):
         self._cam_btns.clear()
         self._cam_containers.clear()
         for mid in self._config.cams:
-            btn = QPushButton()
+            btn = CamButton(can_hold=lambda mid=mid: self._shows_camera(mid))
             btn.setFixedHeight(_px(60))
             btn.setMinimumWidth(_px(150))
             btn.clicked.connect(self._make_cam_select(mid))
+            btn.held.connect(lambda btn=btn, mid=mid: self._home_panel.open_under(btn, mid))
             self._cam_btns[mid] = btn
             container = _CamBtnContainer(btn)
             self._cam_containers[mid] = container
@@ -580,6 +588,8 @@ class MainWindow(QMainWindow):
         super().resizeEvent(event)
         if hasattr(self, "_nudge_overlay") and self._nudge_overlay.isVisible():
             self._nudge_overlay._centre_on_parent()
+        if hasattr(self, "_home_panel"):
+            self._home_panel.hide()                   # the button it hangs from has moved
 
     def _connect_signals(self) -> None:
         self._estop_btn.pressed.connect(self._on_estop)
@@ -595,6 +605,8 @@ class MainWindow(QMainWindow):
         # yet.
         QTimer.singleShot(0, self._mm.resync_presence)
         self._mm.limits_found.connect(self._on_limits_found)
+        self._mm.home_complete.connect(self._on_home_complete)
+        self._mm.ref_confirmed.connect(self._on_ref_confirmed)
         self._mm.state_report_received.connect(self._on_state_report)
         self._mm.pair_conflict.connect(self._on_pair_conflict)
         self._mm.not_sent.connect(self._on_not_sent)
@@ -865,6 +877,12 @@ class MainWindow(QMainWindow):
                 self._select_mount(mount_id)
         return handler
 
+    def _shows_camera(self, mount_id: int) -> bool:
+        """Does this camera's button just stand for the camera?  In these modes a press on it
+        runs, clears or renames something, or stops it."""
+        return not (self._clear_mode or self._run_mode or self._edit_active
+                    or self._run_states[mount_id]['active'])
+
     def _rename_cam(self, mount_id: int) -> None:
         current = self._config.mount_label(mount_id)
         # Touchscreen-only PC: get_text() shows the on-screen keyboard while the
@@ -930,6 +948,7 @@ class MainWindow(QMainWindow):
             window = getattr(self, name, None)
             if window:
                 window.close()
+        self._home_panel.hide()
         new = [mid for mid in cams if mid not in self._cam_btns]
         self._show_rows()
         self._fill_cam_selector(self._cam_btns_widget.layout())
@@ -1384,6 +1403,15 @@ class MainWindow(QMainWindow):
             detail = f"{min_steps} → {max_steps} steps"
         save_config(self._config)
         self._say_limits(mount_id, f"Limits found — Cam {mount_id} {name}: {detail}")
+
+    def _on_home_complete(self, mount_id: int, axis: int) -> None:
+        # After one that failed too, and _on_limits_found has just said that.
+        if self._mm.homed(mount_id, axis) == Homed.YES:
+            name = 'Slider' if axis == int(Axis.SLIDER) else 'Zoom'
+            self._say_limits(mount_id, f"Cam {mount_id} {name}: homed")
+
+    def _on_ref_confirmed(self, mount_id: int, _pan_deg: float, _tilt_deg: float) -> None:
+        self._say_limits(mount_id, f"Cam {mount_id}: reference set")
 
     def _say_limits(self, mount_id: int, text: str) -> None:
         if mount_id in self._cam_btns:       # another location's is no news here

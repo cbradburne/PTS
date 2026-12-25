@@ -268,6 +268,7 @@ with tempfile.TemporaryDirectory() as td:
     QWidget.__init__(dlg)
     dlg._config, dlg._store, dlg._mm, dlg._bridge = cfg, PositionStore(), _Any(), _Any()
     dlg._location_box, dlg._cam_tabs = _Any(), {}
+    dlg._fill_ops = lambda: None      # the homing buttons want a manager that answers
     tab = dlg._build_general_tab()    # held: its checkbox dies with it
     assert not dlg._focus_check.isChecked(), "the checkbox does not show the setting"
     dlg._focus_check.setChecked(True)

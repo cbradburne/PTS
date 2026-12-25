@@ -108,14 +108,15 @@ copy firmware\shared\ap_secret.h.example firmware\shared\ap_secret.h</code></pre
 
     <h2 id="wireless">Updating without a cable</h2>
     <p>Every board says which version of its firmware it runs. The PC app lists them
-    under <strong>Config → Firmware</strong>, says what is new in a later one, and
+    under <strong>Config → Mounts</strong>, says what is new in a later one, and
     puts it on the hub, the satellites and both boards of every mount over the link
     they already have.</p>
     <ol class="steps">
       <li>Bring the project up to date on the computer that runs the PC app
       (<code>git pull</code>), and restart the app.</li>
-      <li>Open <strong>Config → Firmware</strong> and press <strong>Update</strong>
-      beside a board, or <strong>Update all</strong>. The app builds the firmware
+      <li>Open <strong>Config → Mounts</strong> and press <strong>Update</strong>
+      beside a mount, or <strong>Update all</strong>. A mount that has the newest reads
+      <strong>Current</strong>. The app builds the firmware
       first, so this computer needs <code>arduino-cli</code> and the board packages,
       as for a flash by cable (<a href="#command-line">Command-line build</a>).</li>
       <li>The board goes on working meanwhile. At the end it restarts, never in the
@@ -129,15 +130,15 @@ copy firmware\shared\ap_secret.h.example firmware\shared\ap_secret.h</code></pre
     <p><strong>The hub is updated last</strong>, and the app asks first: for about ten
     seconds no camera can be controlled from anywhere.</p>
     <p><strong>A mount's Teensy</strong> gets its new version through the round screen in
-    front of it, which therefore has to be up to date itself: <strong>Update all</strong>
-    does them in that order. The Teensy's restart is like switching the mount on. Its
+    front of it, which therefore has to be up to date itself: <strong>Update</strong>
+    does the two in that order. The Teensy's restart is like switching the mount on. Its
     settings and limits stay, but its stored positions and subjects are gone, and the
     slider and zoom have to be homed again, so the app asks first. The firmware it was
     given by cable is never written over: the wireless ones have places of their own
     beside it.</p>
     <p>Two things still need a cable: the <strong>first</strong> firmware that can do
-    this, on each board, and the 7″ <strong>hub display</strong>. The Firmware page shows
-    their versions too, with the command that flashes them.</p>
+    this, on each board, and the 7″ <strong>hub display</strong>. The page shows their
+    versions too, with the command that flashes them.</p>
     <div class="note"><b>"It was flashed on a computer with another Wi-Fi password"</b>
     The one in this computer's <code>ap_secret.h</code> is not the one the board was
     flashed with. Copy the file from the computer that flashed it, or flash the board

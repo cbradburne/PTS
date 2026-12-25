@@ -74,13 +74,14 @@ feed([0, 0, 0, 0, 0])
 chk("cam 4 back to direct", mm.mount_route, route())
 
 print("\n4. Config dialog labels")
+via = lambda cam: dlg._mounts._rows[f"cam {cam}"].link.text()
 feed([0, 3, 0, 2, 0])
-chk("cam 1 direct -> blank",   dlg._pair_via_lbls[1].text(), "")
-chk("cam 2 -> via SAT 3",      dlg._pair_via_lbls[2].text(), "via SAT 3")
-chk("cam 4 -> via SAT 2",      dlg._pair_via_lbls[4].text(), "via SAT 2")
+chk("cam 1 direct -> blank",   via(1), "")
+chk("cam 2 -> via SAT 3",      via(2), "via SAT 3")
+chk("cam 4 -> via SAT 2",      via(4), "via SAT 2")
 feed([0, 0, 0, 0, 0])
-chk("cam 2 cleared on return", dlg._pair_via_lbls[2].text(), "")
-chk("cam 4 cleared on return", dlg._pair_via_lbls[4].text(), "")
+chk("cam 2 cleared on return", via(2), "")
+chk("cam 4 cleared on return", via(4), "")
 
 print("\n5. Satellite names replace the slot number")
 # The slot is TCP accept order and means nothing to anyone in the building.
@@ -103,17 +104,17 @@ chk("slot 3 named",   mm.sat_label(3), "Balcony")
 chk("unnamed slot falls back", mm.sat_label(5), "SAT 5")
 
 feed([0, 3, 0, 2, 0])
-chk("cam 2 -> via Balcony", dlg._pair_via_lbls[2].text(), "via Balcony")
-chk("cam 4 -> via Foyer",   dlg._pair_via_lbls[4].text(), "via Foyer")
+chk("cam 2 -> via Balcony", via(2), "via Balcony")
+chk("cam 4 -> via Foyer",   via(4), "via Foyer")
 
 # Names can arrive AFTER the route, so a late CMD_SAT_NAMES must relabel rows
 # already on screen rather than wait for the next roam.
 feed_names({2: "Foyer", 3: "Circle"})
-chk("late rename redraws", dlg._pair_via_lbls[2].text(), "via Circle")
+chk("late rename redraws", via(2), "via Circle")
 # ...and a satellite that drops clears its name, so the row must not keep
 # showing a room that is no longer relaying anything.
 feed_names({})
-chk("name cleared -> number", dlg._pair_via_lbls[2].text(), "via SAT 3")
+chk("name cleared -> number", via(2), "via SAT 3")
 
 print("\n6. Payload lengths agree with the firmware constants")
 chk("MOUNT_ROUTE_PAYLOAD_LEN", MOUNT_ROUTE_PAYLOAD_LEN, NUM_MOUNTS)

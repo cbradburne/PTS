@@ -39,12 +39,18 @@ void board_display_draw(int x1, int y1, int x2, int y2, void *pixels) {
 }
 void board_backlight(uint8_t) {}
 bool board_touch_init() { return true; }
-// A finger on the glass, in the panel's pixels.
+// A finger on the glass, in the panel's pixels; and four more.
 static bool    _finger = false;
 static int16_t _finger_x = 0, _finger_y = 0;
-int  board_touch_read(int16_t *x, int16_t *y, int) {
-    if (_finger) { x[0] = _finger_x; y[0] = _finger_y; }
-    return _finger;
+static struct { bool down; int16_t x, y; } _more[TOUCH_POINTS - 1];
+static bool    _backwards = false;             // the chip promises no order
+int  board_touch_read(TouchPoint p[TOUCH_POINTS]) {
+    int n = 0;                                 // no gaps, as the GT911 gives them
+    if (_finger) p[n++] = { 0, _finger_x, _finger_y };
+    for (int i = 0; i < TOUCH_POINTS - 1; i++)
+        if (_more[i].down) p[n++] = { (int8_t)(i + 1), _more[i].x, _more[i].y };
+    for (int i = 0; _backwards && i < n / 2; i++) { const TouchPoint q = p[i]; p[i] = p[n - 1 - i]; p[n - 1 - i] = q; }
+    return n;
 }
 
 // ---- the controller -------------------------------------------------------------
@@ -207,8 +213,28 @@ static void two_locations() {
     location(1, 3, { 6, 7, 12 }, "Foyer");
 }
 
+static void an_evening() {
+    // A plausible evening: four mounts up, one off; CAM 3 has a slider in
+    // look-at mode; a controller plugged in, driving CAM 2.
+    hub_ui_update_clients(1, 2);
+    const uint8_t  states[5] = { 0, 1, 5, 0, 0 };
+    const uint8_t  flags[5]  = { 0, 0, FLAG_HAS_SLIDER | FLAG_LOOK_AT_MODE, FLAG_HAS_SLIDER, 0 };
+    const int8_t   rssi[5]   = { -54, -61, -67, -72, 0 };
+    const bool     linked[5] = { true, true, false, true, false };   // a Blackmagic camera paired
+    for (int i = 0; i < 4; i++) {
+        hub_ui_update_cam(i + 1, states[i], flags[i], rssi[i], linked[i] ? DISP_CAM_BLE_LINKED : 0, 0,
+                          0);   // a hub and mounts that report runs: none going
+        hub_ui_update_preset(i + 1, 1 + i % 4, flags[i] & FLAG_HAS_SLIDER ? 2 : 0);
+    }
+    hub_ui_update_slots(1, 0x001F, 0x0004, 0xFF, 0);
+    hub_ui_update_slots(2, 0x0063, 0x0002, 0xFF, 0);
+    hub_ui_update_slots(3, 0x0007, 0x0000, 0xFF, 0);
+    hub_ui_update_slots(4, 0x0101, 0x0001, 0xFF, 0);
+}
+
 // A finger down in the middle of o.  Up again: _finger = false.
 static void finger_on(lv_obj_t *o) {
+    if (!o) { printf("FAIL t=%u nothing there to put a finger on\n", (unsigned)_now_ms); return; }
     lv_area_t a;
     lv_obj_get_coords(o, &a);
     _finger_x = (int16_t)((a.x1 + a.x2) / 2);
@@ -301,8 +327,24 @@ static void script() {
     case 47: shot("9h_home_no_cameras");
              location(0, 1, { 1, 2, 3, 4, 5 }, "Concert Hall"); break;     // and then removed
     case 48: shot("9i_home_location_gone"); _pending_action = NavAction::GOTO_CONFIG; break;
-    case 49: shot("9j_mounts_location_gone"); break;
-    default: if (s > 49) longjmp(_done, 1);                        // the rest: RUN's hold running
+    case 49: shot("9j_mounts_location_gone");
+             lv_obj_send_event(_mp_place[0], LV_EVENT_CLICKED, nullptr); break;
+    // CAM 3's tile held: its zoom is homed, its slider on the way.
+    case 50: an_evening(); _pending_action = NavAction::GOTO_STATUS_FROM_CONFIG; break;
+    case 51: hub_ui_update_limits(3, AXIS_ZOOM, 120, 9000, false);
+             home_open(2); home_press(2, AXIS_SLIDER); break;
+    case 52: shot("10_home_popup"); _pending_cam = 2; _pending_action = NavAction::OPEN_DETAIL; break;
+    // On its own screen: another 0/0, with three subjects taught.
+    case 53: hub_ui_update_cam(3, 0, FLAG_HAS_SLIDER | FLAG_REF_SET, -52, DISP_CAM_BLE_LINKED, 0, 0);
+             hub_ui_update_subject_mask(3, 0x07);
+             hub_ui_update_limits(3, AXIS_SLIDER, 0, 0, true);      // and no end stop found
+             home_open(2); break;
+    case 54: shot("10b_detail_popup"); home_press(2, HOME_REF); break;
+    case 55: shot("10c_detail_popup_asks"); _pending_action = NavAction::GOTO_CONFIG; break;
+    case 56: lv_obj_send_event(_cfg_cam_btns[2], LV_EVENT_CLICKED, nullptr); break;
+    case 57: shot("10d_config_homing"); home_press(2, HOME_REF); break;
+    case 58: shot("10e_config_homing_asks"); break;
+    default: if (s > 58) longjmp(_done, 1);                        // the rest: RUN's hold running
     }
 }
 #endif
@@ -324,22 +366,7 @@ int main(int argc, char **argv) {
     if (argc > 1) _outdir = argv[1];
     hub_display_init(fake_send);
 
-    // A plausible evening: four mounts up, one off; CAM 3 has a slider in
-    // look-at mode; a controller plugged in, driving CAM 2.
-    hub_ui_update_clients(1, 2);
-    const uint8_t  states[5] = { 0, 1, 5, 0, 0 };
-    const uint8_t  flags[5]  = { 0, 0, FLAG_HAS_SLIDER | FLAG_LOOK_AT_MODE, FLAG_HAS_SLIDER, 0 };
-    const int8_t   rssi[5]   = { -54, -61, -67, -72, 0 };
-    const bool     linked[5] = { true, true, false, true, false };   // a Blackmagic camera paired
-    for (int i = 0; i < 4; i++) {
-        hub_ui_update_cam(i + 1, states[i], flags[i], rssi[i], linked[i] ? DISP_CAM_BLE_LINKED : 0, 0,
-                          0);   // a hub and mounts that report runs: none going
-        hub_ui_update_preset(i + 1, 1 + i % 4, flags[i] & FLAG_HAS_SLIDER ? 2 : 0);
-    }
-    hub_ui_update_slots(1, 0x001F, 0x0004, 0xFF, 0);
-    hub_ui_update_slots(2, 0x0063, 0x0002, 0xFF, 0);
-    hub_ui_update_slots(3, 0x0007, 0x0000, 0xFF, 0);
-    hub_ui_update_slots(4, 0x0101, 0x0001, 0xFF, 0);
+    an_evening();
     uint8_t macs[NUM_MOUNTS * 6] = {};
     for (int i : { 0, 1, 2, 3 HOST_MORE_MOUNTS }) {
         uint8_t m[6] = { 0x24, 0x58, 0x7C, 0x10, (uint8_t)(0x20 + i), (uint8_t)(0x90 + 7 * i) };

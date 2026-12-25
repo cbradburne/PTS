@@ -2934,6 +2934,17 @@ static void disp_limits_found(uint8_t mount_id, const uint8_t *payload9) {
     disp_unlock();
 }
 
+// The limits in a mount's CMD_STATE_REPORT to the display: where they are says whether
+// the mount has been homed since it was switched on (shared/homing.h).
+static void disp_limits(uint8_t mount_id, const uint8_t *limits16) {
+    uint8_t buf[17];
+    buf[0] = mount_id;
+    memcpy(buf + 1, limits16, 16);
+    disp_lock();
+    disp_uart_send(Serial1, DISP_MSG_LIMITS, buf, sizeof(buf));
+    disp_unlock();
+}
+
 // Forward CMD_HOME_COMPLETE from a mount to the display board via DISP_UART.
 // payload: 1-byte axis.
 static void disp_home_complete(uint8_t mount_id, uint8_t axis) {
@@ -5634,6 +5645,11 @@ void loop() {
                         disp_limits_found(msg.src_idx + 1, pkt.payload);
                         ws_force = true;   // one-shot — must reach WS
                     }
+                    // The limits as they are, to the display: the slider's, then the zoom's
+                    if (pkt.cmd == CMD_STATE_REPORT
+                            && pkt.payload_len == STATE_REPORT_LIMITS_LEN
+                            && msg.src_idx < NUM_MOUNTS)
+                        disp_limits(msg.src_idx + 1, pkt.payload + STATE_REPORT_LITE_LEN);
                     // Forward home-complete notification to display
                     if (pkt.cmd == CMD_HOME_COMPLETE
                             && pkt.payload_len >= 1

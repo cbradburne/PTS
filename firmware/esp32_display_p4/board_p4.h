@@ -49,6 +49,12 @@ void board_backlight(uint8_t percent);
 
 bool board_touch_init();
 
-// Up to `max` touch points, in screen coordinates.  Returns how many.  Each
-// call is one I2C read; between the GT911's own updates it repeats the last.
-int board_touch_read(int16_t *xs, int16_t *ys, int max);
+// The fingers on the glass, in screen coordinates.  `id` is the chip's number for a finger
+// and stays with it until it lifts; its place in the list does not, for the chip closes the
+// gap that a lifted finger leaves.
+struct TouchPoint { int8_t id; int16_t x, y; };
+#define TOUCH_POINTS 5              // as many as the chip follows
+
+// Returns how many there are.  Each call is one I2C read; between the GT911's own
+// updates it repeats the last.
+int board_touch_read(TouchPoint pts[TOUCH_POINTS]);

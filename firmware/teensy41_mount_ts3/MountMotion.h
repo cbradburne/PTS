@@ -357,8 +357,10 @@ public:
     // Zero on all axes = stop jogging.
     // pt_preset (1-4): speed preset for PAN/TILT axes.
     // sz_preset (1-4): speed preset for SLIDER/ZOOM axes.
-    // A move to a position under way is abandoned by pan, tilt or the slider,
-    // and comes to rest; the zoom alone is taken out of it and the rest finishes.
+    // A recall under way is abandoned by pan, tilt or the slider, and comes to
+    // rest; the zoom alone is taken out of it and the rest finishes.  A slider
+    // on its way by itself (an arrow, a slide, moveSliderTo) goes on under a
+    // stick on the head.
     void jog(int16_t pan, int16_t tilt, int16_t slider, int16_t zoom,
              uint8_t pt_preset = 2, uint8_t sz_preset = 2);
 
@@ -383,7 +385,9 @@ public:
                 uint8_t pt_preset, uint8_t sl_preset = 0, bool sync = true);
 
     // Relative move — deltas are in logical step space (same frame as moveTo),
-    // from where each axis stands, or would come to rest if it is moving.
+    // from where each axis stands, or would come to rest if it is moving.  Only
+    // the axes with a delta: the others keep doing what they do, but a recall
+    // under way is given up.
     void moveRel(int32_t d_pan, int32_t d_tilt, int32_t d_slider, int32_t d_zoom,
                  uint8_t pt_preset, uint8_t sl_preset = 0);
 
@@ -718,6 +722,7 @@ private:
             GOING,        // the library has all it needs
         };
         Stage       stage   = NONE;
+        bool        whole   = false;  // of a move of every axis, given up as one
         uint8_t     starts  = 0;      // times it was set off again from a standstill
         int32_t     target  = 0;      // physical steps
         float       v       = 0.0f;   // no faster than this, steps/s
@@ -873,8 +878,9 @@ private:
     void     _guardEnds();
 
     // Moves to a position.
+    static constexpr uint8_t HEAD = (1u << AXIS_PAN) | (1u << AXIS_TILT);
     void     _send(uint8_t mask, const int32_t target[4], uint8_t pt_preset,
-                   uint8_t sl_preset, bool together);
+                   uint8_t sl_preset, bool together, bool whole = false);
     void     _sendSlider(int32_t target, uint8_t sl_preset);
     AxisMove _whereItIs(int i, int32_t target, float v_full, float a_full) const;
     void     _setOff(int i, const AxisMove &m);
@@ -883,7 +889,7 @@ private:
     float    _roomAhead(int i, float speed) const;
     int32_t  _restPos(int i, uint8_t pt_preset, uint8_t sl_preset) const;
     int32_t  _easeToRest(int i);
-    void     _dropMove();
+    void     _dropMove(uint8_t also);
 
     // The look-at tracker.
     bool     _tracking() const;

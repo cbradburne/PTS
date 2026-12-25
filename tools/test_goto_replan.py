@@ -104,7 +104,8 @@ int main(int, char **argv) {
     { Mount r; r.stick(0, 0, 1000, 0, 5); const double from = r.at(2); r.rail(from + 50, 4); r.run(8); num("rail from a stick from", from); r.show("rail from a stick"); }
     { Mount r(5, 795, 300); r.rail(795, 4); r.run(11); const double from = r.at(2); r.rail(5, 4); r.run(25); num("rail reversed from", from); r.show("rail reversed"); }
 
-    // Nudges.  What they are not about comes to rest, and stays.
+    // Nudges.  A recall is given up: what they are not about comes to rest, and stays.  A
+    // slide goes on (test_arrows_own_axis.py).
     { Mount r; const double from = sliding(r, 8); r.nudge(5, 0, 0, 0, 4); const double t = r.settle(60); num("pan nudge on a slide from", from); r.show("pan nudge on a slide", t); }
     { Mount r; r.recall(90, 0, 100, 1000, 4); r.run(3); const double from = r.at(0); r.nudge(0, 2, 0, 0, 4); const double t = r.settle(60); num("tilt nudge on a recall from", from); r.show("tilt nudge on a recall", t); }
     { Mount r; const double from = sliding(r, 8); r.nudge(0, 0, 5, 0, 4); const double t = r.settle(60); num("slider nudge on a slide from", from); r.show("slider nudge on a slide", t); }
@@ -208,7 +209,7 @@ def check(got, start):
     d = got["pan nudge on a slide"]
     rest_of(d, "a pan nudge on a slide")
     near(d["at"][0], 5, 0.0005, "a pan nudge on a slide, the pan")
-    near(d["at"][2] - got["pan nudge on a slide from"]["a"], 20, 1.5, "a pan nudge on a slide, how far the slider runs on")
+    near(d["at"][2], 790, 0.0063, "a pan nudge on a slide, the slider")
     assert d["turned"] == [0, 0, 0, 0], f"a pan nudge on a slide: an axis turns round: {d}"
     d = got["tilt nudge on a recall"]
     rest_of(d, "a tilt nudge on a recall")
@@ -243,7 +244,7 @@ try:
         print("   from rest: the preset's ramp, together, in a straight line     OK\n"
               "   on a moving axis: blends in, brakes, or turns once              OK\n"
               "   next to its target, at another preset, the slider alone         OK\n"
-              "   nudges: the other axes ease to rest and stay                    OK")
+              "   nudges: a recall is given up and eases to rest, a slide goes on OK")
 
     print("\nthe code of before 2026-12-21:")
     if old_tree:

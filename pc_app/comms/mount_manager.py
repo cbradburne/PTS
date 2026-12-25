@@ -83,6 +83,7 @@ from . import locations, on_air
 from .bridge import Bridge, _kb, _PKT_OFF_MOUNT, _PKT_OFF_CMD
 from .cam_power import CamPower
 from .limit_find import axis_word, find_speed_unit, describe_limit_find, describe_find_run
+from .homing import Homed, Homing
 from .position_log import MoveLog, ASK_S
 from .reboot_check import NodeReport, rebooted, held_up
 
@@ -681,6 +682,7 @@ class MountManager(QObject):
     limits_found          = pyqtSignal(int, int, int, int)  # mount_id, axis, min, max
     find_run_received     = pyqtSignal(int, object)         # mount_id, LimitRunReport
     home_complete         = pyqtSignal(int, int)            # mount_id, axis
+    homing_changed        = pyqtSignal(int)                 # mount_id: homed() may have something new
     nack_received         = pyqtSignal(int, int, int)       # mount_id, seq, error
     state_report_received = pyqtSignal(int)        # mount_id — state fully synced
     config_report_received = pyqtSignal(int, object)  # mount_id, ConfigReportPayload
@@ -726,6 +728,7 @@ class MountManager(QObject):
         self._route_logged = False
         self._asked_for_table = False
         self._on_air = on_air.Heard()
+        self._homing = Homing()
         self.locations = locations.Known()             # as the hub last described them
         # The cameras this PC shows (config/here.py), the only ones it goes on asking.
         self.cams: list[int] = [1, 2, 3, 4, 5]
@@ -762,6 +765,10 @@ class MountManager(QObject):
 
     def state(self, mount_id: int) -> MountState_:
         return self._states[mount_id]
+
+    def homed(self, mount_id: int, axis: Axis) -> Homed:
+        """Is this axis homed, is it being homed, did that fail?  See comms/homing.py."""
+        return self._homing.of(mount_id, axis)
 
     def all_states(self) -> list[MountState_]:
         return list(self._states.values())
@@ -818,20 +825,32 @@ class MountManager(QObject):
     def send_find_limits(self, mount_id: int, axis: Axis, stall_threshold: int,
                          find_speed: int | None = None) -> bool:
         self._log_find_asked("find limits", mount_id, axis, stall_threshold, find_speed)
-        return self._send(pkt_find_limits(mount_id, axis, stall_threshold, find_speed))
+        return self._find_asked(mount_id, axis,
+                                pkt_find_limits(mount_id, axis, stall_threshold, find_speed))
 
-    def send_find_home(self, mount_id: int, axis: Axis, stall_threshold: int,
-                       find_speed: int | None = None) -> None:
+    def send_find_home(self, mount_id: int, axis: Axis, stall_threshold: int | None = None,
+                       find_speed: int | None = None) -> bool:
+        """Without a threshold the mount goes by its own, and by its own speed."""
         self._log_find_asked("home", mount_id, axis, stall_threshold, find_speed)
-        self._send(pkt_find_home(mount_id, axis, stall_threshold, find_speed))
+        return self._find_asked(mount_id, axis,
+                                pkt_find_home(mount_id, axis, stall_threshold, find_speed))
+
+    def _find_asked(self, mount_id: int, axis: Axis, pkt: bytes) -> bool:
+        if self._send(pkt) is False:
+            return False
+        self._homing.asked(mount_id, axis)
+        self.homing_changed.emit(mount_id)
+        return True
 
     @staticmethod
-    def _log_find_asked(what: str, mount_id: int, axis: Axis, threshold: int,
+    def _log_find_asked(what: str, mount_id: int, axis: Axis, threshold: int | None,
                         find_speed: int | None) -> None:
         """The command's own TX line has no room for the axis, and two homings one
         after the other then look like the same one sent twice."""
-        speed = "" if find_speed is None else f", {find_speed} {find_speed_unit(axis)}"
-        log.info(f"ASKED cam{mount_id} to {what}: {axis_word(axis)}, threshold {threshold}{speed}")
+        how = "with its own threshold and speed" if threshold is None else f"threshold {threshold}"
+        if find_speed is not None:
+            how += f", {find_speed} {find_speed_unit(axis)}"
+        log.info(f"ASKED cam{mount_id} to {what}: {axis_word(axis)}, {how}")
 
     # ---- CV Track's claim on a camera (CMD_MC_PC_TRACK; cv/cv_claim.py) ----
     def send_mc_pc_track(self, cam: int, on: bool) -> None:
@@ -1079,6 +1098,8 @@ class MountManager(QObject):
             return False
         before = st.connected and not st.unresponsive
         if connected is not None:
+            if st.connected and not connected:         # when it is back it may have been off
+                self._homing.forget(mount_id)
             st.connected = connected
         if unresponsive is not None:
             st.unresponsive = unresponsive
@@ -1951,6 +1972,8 @@ class MountManager(QObject):
                 st.last_limit_find = lf.report
                 if lf.report is not None:
                     log.info(describe_limit_find(mid, lf))
+                self._homing.limits(mid, lf.axis, lf.min_steps, lf.max_steps, ended=True)
+                self.homing_changed.emit(mid)
                 self.limits_found.emit(mid, int(lf.axis), lf.min_steps, lf.max_steps)
             except Exception as e:
                 log.warning(f"Bad LIMITS_FOUND from mount {mid}: {e}")
@@ -1959,6 +1982,8 @@ class MountManager(QObject):
             try:
                 run = decode_find_run(pkt.payload)
                 log.info(describe_find_run(mid, run))
+                self._homing.asked(mid, run.axis)      # by whom does not matter
+                self.homing_changed.emit(mid)
                 self.find_run_received.emit(mid, run)
             except Exception as e:
                 log.warning(f"Bad FIND_RUN from mount {mid}: {e}")
@@ -1972,7 +1997,10 @@ class MountManager(QObject):
                           else (st.zoom_min, st.zoom_max))
                 log.info(f"HOME COMPLETE cam{mid} {axis_word(axis)}: "
                          + (f"limits {lo} to {hi}" if lo or hi else "it has no limits"))
+                self._homing.complete(mid, axis)
+                self.homing_changed.emit(mid)
                 self.home_complete.emit(mid, int(axis))
+                self._send(pkt_get_state(mid))         # where its limits are now
             except Exception as e:
                 log.warning(f"Bad HOME_COMPLETE from mount {mid}: {e}")
 
@@ -1993,6 +2021,9 @@ class MountManager(QObject):
                 if sr.zoom_min_steps != 0 or sr.zoom_max_steps != 0:
                     st.zoom_min = sr.zoom_min_steps
                     st.zoom_max = sr.zoom_max_steps
+                self._homing.limits(mid, Axis.SLIDER, sr.slider_min_steps, sr.slider_max_steps)
+                self._homing.limits(mid, Axis.ZOOM,   sr.zoom_min_steps,   sr.zoom_max_steps)
+                self.homing_changed.emit(mid)
                 self.state_report_received.emit(mid)
             except Exception as e:
                 log.warning(f"Bad STATE_REPORT from mount {mid}: {e}")
@@ -2165,6 +2196,14 @@ class MountManager(QObject):
             # unresponsive" and cannot come back online until an ACK, which
             # is exactly how a live mount used to stay greyed.
             self._set_mount_online(mid, connected=False, unresponsive=False, why=whys[mid])
+
+        # A homing that an E-STOP broke off, and one that never began, say nothing.
+        for mid, st in self._states.items():
+            if st.connected and st.state == MountState.FINDING_LIMITS:
+                self._homing.at_it(mid)
+        for mid in self._homing.over():
+            self.homing_changed.emit(mid)
+            self._send(pkt_get_state(mid))
 
         # Each start-up that is over, in one line; then, since a start-up's
         # grey-outs are not logged, one still going when it ends is said now:

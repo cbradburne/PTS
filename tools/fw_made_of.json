@@ -1,13 +1,13 @@
 {
  "hub": {
-  "version": 2,
+  "version": 3,
   "made_of": {
-   "firmware/esp32_hub_eth/esp32_hub_eth.ino": "37fc9f6805223280",
+   "firmware/esp32_hub_eth/esp32_hub_eth.ino": "269c09bd8c6ee0f8",
    "firmware/shared/atem_tally.h": "fe8cb5e1192218f2",
    "firmware/shared/board_eth.h": "8b34ce0350b0ec45",
    "firmware/shared/clock_age.h": "a8a97dd0cb2dbaa1",
    "firmware/shared/crash_report.h": "a0e4bcdf3d5c6a08",
-   "firmware/shared/disp_uart.h": "3f5b4da4350aa7dc",
+   "firmware/shared/disp_uart.h": "1d8845325d6ad5cd",
    "firmware/shared/fw_esp.h": "4c054e514be98561",
    "firmware/shared/fw_esp_update.h": "03934c7ae6583b86",
    "firmware/shared/fw_info.h": "6b05b32b28c4adb7",
@@ -27,14 +27,14 @@
    "firmware/shared/sha256.h": "f60e80bd527fa9a9",
    "firmware/shared/tx_queue.h": "9c2544985593b5cf",
    "firmware/shared/usb_tx_guard.h": "cf7710a656a30796",
-   "firmware/shared/web_app.h": "5ed5a1e4dc25a8ad",
+   "firmware/shared/web_app.h": "25f87bfa58051b2c",
    "firmware/shared/ws_status_gate.h": "6e7ef842ac475be4",
    "libraries/Async_TCP/": "8d45d8a2f8d5ae46",
    "libraries/ESP_Async_WebServer/": "e5f1f58a1f3e93ba"
   }
  },
  "sat": {
-  "version": 2,
+  "version": 3,
   "made_of": {
    "firmware/esp32_satellite/esp32_satellite.ino": "49f4e05c63be9d69",
    "firmware/shared/board_eth.h": "8b34ce0350b0ec45",
@@ -49,7 +49,7 @@
    "firmware/shared/protocol.h": "9d290fc900996e76",
    "firmware/shared/sat_link.h": "e81bd2c4dc19a2cc",
    "firmware/shared/sha256.h": "f60e80bd527fa9a9",
-   "firmware/shared/web_app.h": "5ed5a1e4dc25a8ad",
+   "firmware/shared/web_app.h": "25f87bfa58051b2c",
    "firmware/shared/ws_status_gate.h": "6e7ef842ac475be4",
    "libraries/Async_TCP/": "8d45d8a2f8d5ae46",
    "libraries/ESP_Async_WebServer/": "e5f1f58a1f3e93ba"
@@ -86,7 +86,7 @@
   }
  },
  "teensy": {
-  "version": 2,
+  "version": 3,
   "made_of": {
    "firmware/shared/clock_age.h": "a8a97dd0cb2dbaa1",
    "firmware/shared/clock_window.h": "cb300e40649ff58e",
@@ -102,16 +102,16 @@
    "firmware/shared/sha256.h": "f60e80bd527fa9a9",
    "firmware/shared/subject_aim.h": "14b263b55a56ac4b",
    "firmware/shared/teensy41_place.ld": "a425f771d7b78d92",
-   "firmware/teensy41_mount/MountMotion.cpp": "9d4b1ef409546bb2",
-   "firmware/teensy41_mount/MountMotion.h": "c11fcad255d0399b",
+   "firmware/teensy41_mount/MountMotion.cpp": "60e736d344947079",
+   "firmware/teensy41_mount/MountMotion.h": "365aa2229be12e19",
    "firmware/teensy41_mount/protocol.h": "63ac7ec0d6761d99",
-   "firmware/teensy41_mount/teensy41_mount.ino": "48e999ff36d9c886",
+   "firmware/teensy41_mount/teensy41_mount.ino": "e589c2434dbdbfaa",
    "libraries/TMCStepper/": "7378c33a68cb69ee",
    "libraries/TeensyStep4/": "ce7f7c71714c3eda"
   }
  },
  "teensyts3": {
-  "version": 2,
+  "version": 3,
   "made_of": {
    "firmware/shared/clock_age.h": "a8a97dd0cb2dbaa1",
    "firmware/shared/clock_window.h": "cb300e40649ff58e",
@@ -127,26 +127,26 @@
    "firmware/shared/sha256.h": "f60e80bd527fa9a9",
    "firmware/shared/subject_aim.h": "14b263b55a56ac4b",
    "firmware/shared/teensy41_place.ld": "a425f771d7b78d92",
-   "firmware/teensy41_mount_ts3/MountMotion.cpp": "9d4b1ef409546bb2",
-   "firmware/teensy41_mount_ts3/MountMotion.h": "a4fe7b9a256472d0",
+   "firmware/teensy41_mount_ts3/MountMotion.cpp": "60e736d344947079",
+   "firmware/teensy41_mount_ts3/MountMotion.h": "58fbb5d6461a7eb5",
    "firmware/teensy41_mount_ts3/protocol.h": "63ac7ec0d6761d99",
-   "firmware/teensy41_mount_ts3/teensy41_mount_ts3.ino": "801d0b5690f96614",
+   "firmware/teensy41_mount_ts3/teensy41_mount_ts3.ino": "ccd87882542fc5c9",
    "firmware/teensy41_mount_ts3/ts4_on_ts3.h": "75f68e021f932b50",
    "libraries/TMCStepper/": "7378c33a68cb69ee",
    "libraries/TeensyStep/": "3973c7eabe47228b"
   }
  },
  "p4display": {
-  "version": 1,
+  "version": 2,
   "made_of": {
-   "firmware/esp32_display_p4/board_p4.cpp": "5852180677919983",
-   "firmware/esp32_display_p4/board_p4.h": "2efb080973fff5f5",
-   "firmware/esp32_display_p4/esp32_display_p4.ino": "0a0bde89164e645b",
+   "firmware/esp32_display_p4/board_p4.cpp": "cdaae66eb9134227",
+   "firmware/esp32_display_p4/board_p4.h": "788cf6ea062b873b",
+   "firmware/esp32_display_p4/esp32_display_p4.ino": "60d741a09c4d9fd1",
    "firmware/esp32_display_p4/esp_lcd_ek79007.c": "8f32643e15bee3cb",
    "firmware/esp32_display_p4/esp_lcd_ek79007.h": "aa0ac6eb39348c1f",
    "firmware/esp32_display_p4/esp_lcd_panel_interface.h": "149514c34965a685",
-   "firmware/esp32_display_p4/hub_display.cpp": "960145e0138cea93",
-   "firmware/esp32_display_p4/hub_display.h": "94f2cf3c1b19b8fb",
+   "firmware/esp32_display_p4/hub_display.cpp": "4a3585fec8af96cb",
+   "firmware/esp32_display_p4/hub_display.h": "b6e8f7e5f8e59712",
    "firmware/esp32_display_p4/pad_icon.h": "3aed9f97b388c91c",
    "firmware/esp32_display_p4/pad_map.h": "78e13676708bfe9b",
    "firmware/esp32_display_p4/pad_reports.h": "30d9544231f18c0c",
@@ -155,9 +155,10 @@
    "firmware/shared/atem_tally.h": "fe8cb5e1192218f2",
    "firmware/shared/clock_age.h": "a8a97dd0cb2dbaa1",
    "firmware/shared/disp_run.h": "9966eb3b477600f0",
-   "firmware/shared/disp_uart.h": "3f5b4da4350aa7dc",
+   "firmware/shared/disp_uart.h": "1d8845325d6ad5cd",
    "firmware/shared/fw_esp.h": "4c054e514be98561",
    "firmware/shared/fw_info.h": "6b05b32b28c4adb7",
+   "firmware/shared/homing.h": "83265e517e21738c",
    "firmware/shared/locations.h": "c4475e399534071b",
    "firmware/shared/on_air.h": "b0e314e3cd427d60",
    "firmware/shared/pos_run.h": "c2ce2d7a782268ec",
