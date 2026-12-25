@@ -40,6 +40,9 @@ KINDS: dict[int, tuple[str, str, str]] = {
 FLAG_WIRELESS  = 0x01     # it can be given a new version without a cable
 FLAG_ON_TRIAL  = 0x02     # just given this one that way, and not yet proven
 FLAG_WENT_BACK = 0x04     # the last one did not work out: back on the one before
+FLAG_PLACE_1   = 0x08     # a Teensy: the place in its memory that the next one has to be
+FLAG_PLACE_2   = 0x10     # built for (fw_places.h)
+FLAG_PASSES_ON = 0x20     # a round screen: it passes firmware on to the Teensy behind it
 
 _EPOCH = datetime(2020, 1, 1)
 
@@ -66,6 +69,15 @@ class FwRecord:
     @property
     def wireless(self) -> bool:
         return bool(self.flags & FLAG_WIRELESS)
+
+    @property
+    def place(self) -> int:
+        """A Teensy's: where its next version goes, and has to be built for.  Else 0."""
+        return 1 if self.flags & FLAG_PLACE_1 else 2 if self.flags & FLAG_PLACE_2 else 0
+
+    @property
+    def passes_on(self) -> bool:
+        return bool(self.flags & FLAG_PASSES_ON)
 
     @property
     def on_trial(self) -> bool:

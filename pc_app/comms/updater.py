@@ -2,8 +2,9 @@
 Gives the boards their new firmware, one after the other: Settings > Firmware.
 
 For each one: build it (tools/build.sh, as for a cable), send it (fw_update.py),
-have the board restart on it, and see that it comes back.  The round screens first,
-then the satellites, the hub last: everything else is reached through it.
+have the board restart on it, and see that it comes back.  The mounts first, each its
+round screen and then the Teensy that is reached through it; then the satellites; the
+hub last: everything else is reached through that.
 
 One thread, one board at a time: they share the hub's radio, and an operator must not
 notice.  Nothing here touches Qt; the Firmware page looks at the jobs once a second.
@@ -13,6 +14,7 @@ from __future__ import annotations
 import logging
 import os
 import queue
+import re
 import shutil
 import subprocess
 import threading
@@ -22,7 +24,7 @@ from pathlib import Path
 from typing import Callable, Iterable, Optional
 
 from . import fw_update as fu
-from .fw_versions import HERE_FOR_S, Board, FirmwareWatch
+from .fw_versions import HERE_FOR_S, Board, FirmwareWatch, FwRecord
 from .protocol import Cmd, Packet, build_packet
 
 log = logging.getLogger(__name__)
@@ -86,11 +88,15 @@ def build_firmware(target: str, stop: threading.Event, root: Path = ROOT) -> fu.
             raise BuildError(fu.WHY_TEXT[fu.WHY_CANCELLED])
     reader.join(5)
     if p.returncode:
-        wrong = [ln.strip() for ln in said if "error" in ln.lower()] or [ln.strip() for ln in said[-3:]]
         log.warning("UPDATE: building %s failed:\n%s", target, "".join(said[-40:]))
+        missing = re.search(r"Platform '([\w.-]+:[\w.-]+)' not found", "".join(said))
+        if missing:         # a computer that has flashed hubs by cable, but never a Teensy
+            raise BuildError("this computer cannot build it: the board package "
+                             f"{missing[1]} is not installed")
+        wrong = [ln.strip() for ln in said if "error" in ln.lower()] or [ln.strip() for ln in said[-3:]]
         raise BuildError("the build failed: " + (wrong[0][:160] if wrong else "it said nothing"))
     out = root / ".build" / target
-    built = sorted(out.glob("*.ino.bin"))
+    built = sorted(out.glob("*.ino.bin")) or sorted(out.glob("*.ino.hex"))
     if len(built) != 1:
         raise BuildError(f"the build left {len(built)} files in {out}")
     return fu.FwImage.read(built[0], target)
@@ -106,6 +112,10 @@ def _end(p: subprocess.Popen) -> None:
         p.wait(5)
     except (OSError, subprocess.TimeoutExpired):
         p.kill()
+
+
+def _target(board: Board) -> int:
+    return fu.FOR_TEENSY if board.node == 2 else fu.FOR_ITSELF
 
 
 class Updater:
@@ -213,7 +223,8 @@ class Updater:
             got = self._in.get(timeout=wait_s)
             while True:
                 board = self._board(name)
-                if board is not None and got[0] == board.addr:
+                # A round screen and its Teensy have one address between them.
+                if board is not None and got[0] == board.addr and got[1][:1] == bytes([_target(board)]):
                     out.append(got[1])
                 got = self._in.get_nowait()
         except queue.Empty:
@@ -226,17 +237,27 @@ class Updater:
                 return self._fail(job, "it is not there")
             if board.record is None or not board.record.wireless:
                 return self._fail(job, "its firmware cannot take an update without a cable yet")
-            target = board.target
-            if target not in self._built:
+            build = board.target
+            if _target(board) == fu.FOR_TEENSY:
+                before = self._through(board)
+                if before is None or not before.passes_on:
+                    return self._fail(job, fu.WHY_TEXT[fu.WHY_NO_TARGET])
+                build += f"-{board.record.place}"
+            if build not in self._built:
                 job.state = BUILDING
-                self._built[target] = self._build(target, job.stop)
-            job.image   = self._built[target]
+                self._built[build] = self._build(build, job.stop)
+            job.image   = self._built[build]
             job.version = job.image.version
             key = fu.key_of(fu.rig_password(self._root / "firmware" / "shared"))
-            job.send    = fu.FwSend(job.image, key)
+            job.send    = fu.FwSend(job.image, key, target=_target(board))
             log.info("UPDATE %s: sending version %d, %d KB", job.name, job.version,
                      len(job.image.data) // 1024)
         self._send(job)
+
+    def _through(self, teensy: Board) -> Optional[FwRecord]:
+        """What the round screen in front of it runs."""
+        return next((b.record for b in self._watch.boards()
+                     if b.node == 1 and b.addr == teensy.addr), None)
 
     def _send(self, job: Job) -> None:
         send, began, going = job.send, time.monotonic(), None
@@ -291,7 +312,7 @@ class Updater:
                 continue
             back = b.heard - left
             for _ in range(20):
-                self._out(job.name, [fu.FwSend.confirm()])
+                self._out(job.name, [fu.FwSend.confirm(_target(b))])
                 said = [p for p in self._answers(job.name, 1.0) if len(p) >= fu.STATE_LEN]
                 if said and said[-1][3] != fu.ST_ON_TRIAL:
                     break

@@ -35,8 +35,10 @@
 #include "MountMotion.h"       // also pulls in protocol.h
 #if __has_include("../shared/fw_info.h")
   #include "../shared/fw_info.h"   // which firmware this is, for the health report
+  #include "../shared/fw_teensy.h" // ...and a new one without a cable
 #else
   #include "shared/fw_info.h"
+  #include "shared/fw_teensy.h"
 #endif
 
 // ---------------------------------------------------------------------------
@@ -2479,10 +2481,41 @@ static void dispatch(const ParsedPacket &pkt) {
 }
 
 // ---------------------------------------------------------------------------
+// New firmware for this board, over the wire from the round screen
+// (shared/fw_update.h, fw_teensy.h)
+// ---------------------------------------------------------------------------
+
+// A restart loses the stored positions and where the axes are, as every restart does.
+// That is for the operator to say yes to; what the board sees to is that it does not
+// happen in the middle of a move.
+static uint8_t fw_why_not_go() {
+    const MountState st = mount.getState();
+    const bool still = (st == STATE_IDLE || st == STATE_ERROR) &&
+                       !mount.isMoving() && _lanc_speed == 0;
+    return still ? FW_WHY_OK : FW_WHY_MOVING;
+}
+
+static FwTeensy _fw_teensy(fw_why_not_go, [](const uint8_t *p, uint8_t n) {
+    uint8_t buf[PKT_BUF_SIZE + 4];
+    ESP_SERIAL.write(buf, build_packet(buf, MOUNT_WIRE, ++_tx_seq, CMD_FW_STATE, p, n));
+});
+// No password: the round screen has looked who sent it.
+static FwUpdate _fw_update(_fw_teensy, FW_KIND_TEENSYTS3, nullptr, "PTSFW1|teensyts3|");   // (TS3)
+
+// ---------------------------------------------------------------------------
 // Setup
 // ---------------------------------------------------------------------------
 
+static uint8_t _reset_reason = 0;    // why the board started: the low byte of SRC_SRSR
+static uint8_t _esp_rx[1024];        // room for what comes while a turn of loop() takes long
+static bool     _hub_pinged  = false;
+static uint32_t _hub_ping_ms = 0;
+
 void setup() {
+    // Its bits stay until they are cleared, and add up over the restarts since the power
+    // came on.
+    _reset_reason = (uint8_t)(SRC_SRSR & 0xFF);
+    SRC_SRSR = SRC_SRSR;
     Serial.begin(115200);
     // Wait up to 2 s for the USB Serial Monitor to connect so boot output isn't lost.
     // The loop exits early once a host attaches; on bench power-only it times out cleanly.
@@ -2494,6 +2527,7 @@ void setup() {
     Serial.println("    TeensyStep 3 test build (firmware/teensy41_mount_ts3)");   // (TS3)
     Serial.printf("Mount ID: %d\n", THIS_MOUNT_ID);
 
+    ESP_SERIAL.addMemoryForRead(_esp_rx, sizeof(_esp_rx));
     ESP_SERIAL.begin(ESP_SERIAL_BAUD);
     pkt_parser_init(&_parser);
 
@@ -2516,6 +2550,8 @@ void setup() {
     Serial.printf("  zoom_invert: %s\n", _cfg.zoom_invert ? "yes"    : "no");
     Serial.println("  cmds: 'l'=toggle LANC  's'=status  other=motor diagnostics");
     Serial.println("-------------------");
+
+    _fw_update.start(_fw_teensy.first_run(), millis());
 }
 
 // ---------------------------------------------------------------------------
@@ -2531,6 +2567,23 @@ void loop() {
         uint8_t byte = ESP_SERIAL.read();
         ParsedPacket pkt;
         if (pkt_feed(&_parser, byte, &pkt)) {
+            // New firmware for this board: from the round screen itself, which has
+            // checked it, and from nowhere else.  Not ACKed: its STATE says more.
+            if (pkt.cmd == CMD_FW_CTRL || pkt.cmd == CMD_FW_DATA) {
+                if (pkt.mount_id != MOUNT_WIRE) continue;
+                if (pkt.cmd == CMD_FW_CTRL) _fw_update.on_ctrl(pkt.payload, pkt.payload_len, millis());
+                else                        _fw_update.on_data(pkt.payload, pkt.payload_len, millis());
+                continue;
+            }
+            // The hub's, every two seconds, through the round screen: whoever would
+            // send the next update can reach this board.
+            if (pkt.cmd == CMD_PING) {
+                // The first since this board started, which it may have done alone.  The
+                // subjects it had are gone, and nothing else tells those who show them.
+                if (!_hub_pinged && _cfg.look_at_mode) send_subject_list();
+                _hub_ping_ms = millis();
+                _hub_pinged  = true;
+            }
             // Accept every packet: the UART is point-to-point and the ESP32
             // bridge only forwards packets addressed to this mount (or
             // broadcast), so anything arriving here is by definition ours.
@@ -2539,6 +2592,8 @@ void loop() {
             dispatch(pkt);
         }
     }
+    _fw_teensy.feed(millis());
+    _fw_update.poll(millis(), _hub_pinged && !clock_silent(millis(), _hub_ping_ms, 15000UL));
 
     // AT_POSITION detection — update every loop (cheap bitmask compare)
     update_slot_at_mask();
@@ -2686,7 +2741,7 @@ void loop() {
         if ((anomaly && nowh - _health_anom_ms >= HEALTH_ANOMALY_GAP_MS) || periodic) {
             PayloadHealth h = {};
             h.node_type     = HEALTH_NODE_TEENSY;
-            h.reset_reason  = (uint8_t)(SRC_SRSR & 0xFF);   // imxrt reset status
+            h.reset_reason  = _reset_reason;
             h.uptime_s      = nowh / 1000UL;
             h.free_heap     = free_heap;
             h.min_free_heap = _min_free_heap;
@@ -2699,6 +2754,7 @@ void loop() {
             fw.kind    = FW_KIND_TEENSYTS3;      // (TS3)
             fw.version = FW_VERSION_TEENSYTS3;   // (TS3)
             fw.built   = fw_built_minutes(__DATE__, __TIME__);
+            _fw_teensy.info(fw);
             uint8_t p[24 + HEALTH_FW_LEN];
             encode_health_payload(p, &h);
             encode_fw_info(p + 24, &fw);

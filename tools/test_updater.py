@@ -17,9 +17,12 @@ and report their version as a board does.
      the hub away for a moment in the middle
   7. the build itself: what it runs, what it says when it fails, and that it stops
   8. the log calls the restart an update, not a fault
+  9. a mount's Teensy, through the round screen in front of it: that one first, built for
+     the place the Teensy named, and neither end mixes the two up
 
 Run directly, or via tools/run_tests.sh with the rest.
 """
+import hashlib
 import logging
 import os
 import re
@@ -48,7 +51,7 @@ class Keep(logging.Handler):
 logging.getLogger().addHandler(Keep())
 logging.getLogger().setLevel(logging.INFO)
 
-NODE = {"hub": 0, "sat": 4, "amoled": 1}
+NODE = {"hub": 0, "sat": 4, "amoled": 1, "teensyts3": 2}
 KIND = {t: k for k, (t, _, _) in fwv.KINDS.items()}
 
 
@@ -58,12 +61,25 @@ class Mock:
         self.target, self.who, self.addr, self.version = target, who, addr, version
         self.wireless, self.comes_back, self.back_addr = wireless, comes_back, back_addr
         self.image, self.flags, self.away_until, self.kept, self.records = b"old!", 0, 0.0, 0, True
+        self.teensy, self.wire, self.front = None, None, None
+        self.chatty, self.lose_confirms = False, 0
         self.rx = self._new(False)
 
     def _new(self, trial):
-        b = sim.Board(kind=KIND[self.target], mark=f"PTSFW1|{self.target}|", trial=trial)
+        b = sim.Board(kind=KIND[self.target], mark=f"PTSFW1|{self.target}|", trial=trial,
+                      password=None if self.target == "teensyts3" else sim.PASSWORD)
         b.WRITE_MS = 1
         return b
+
+    def before(self, teensy, passes_on=True):
+        """This round screen, with its Teensy behind it."""
+        self.teensy, teensy.front = teensy, self
+        if passes_on: self.pass_on()
+        return self
+
+    def pass_on(self):
+        self.wire = sim.RoundScreen(self.teensy.rx, own=self.rx)
+        self.flags |= fwv.FLAG_PASSES_ON
 
     def health(self):
         head = struct.pack(">BBIIIHHbBI", NODE[self.target], 3, 60, 8 << 20, 7 << 20, 10, 0, -50, 0, 0)
@@ -76,14 +92,19 @@ class Mock:
         d = self.rx.flash()
         self.away_until = now + (0.4 if self.comes_back != "never" else 10**9)
         if self.comes_back == "new":
-            self.image   = d[0xB0:0xB4]
+            self.image   = d[0xB0:0xB4] if not self.front else hashlib.sha256(d).digest()[:4]
             self.version = int(re.search(rb"PTSFW1\|\w+\|(\d+)\|", d)[1])
             self.flags   = fwv.FLAG_ON_TRIAL
             self.rx      = self._new(True)
             self.addr    = self.back_addr or self.addr
+            if self.front:                       # it runs where that one was for
+                self.ran_in = int.from_bytes(d[0x1014:0x1018], "little") >> 20 & 3
+                self.flags |= fwv.FLAG_PLACE_2 if self.ran_in == 1 else fwv.FLAG_PLACE_1
         else:
             self.flags = fwv.FLAG_WENT_BACK
             self.rx    = self._new(False)
+        if self.front:  self.front.wire.teensy = self.rx
+        if self.teensy: self.pass_on()           # the new one can
 
 
 class Rig:
@@ -105,8 +126,11 @@ class Rig:
         with self.lock:
             self.sent.append((pkt.mount_id, pkt.cmd))
             for b in self.boards:
-                if b.addr == pkt.mount_id and time.monotonic() >= b.away_until:
-                    b.rx.arrive(pkt.cmd, pkt.payload)
+                if b.addr == pkt.mount_id and time.monotonic() >= b.away_until and not b.front:
+                    if b.lose_confirms and pkt.cmd == Cmd.FW_CTRL and pkt.payload[0] == fu.OP_CONFIRM:
+                        b.lose_confirms -= 1
+                        continue
+                    (b.wire or b.rx).arrive(pkt.cmd, pkt.payload)
 
     def _run(self):
         t0 = time.monotonic(); beat = {}
@@ -115,11 +139,14 @@ class Rig:
             if not self.connected: time.sleep(0.001); continue
             with self.lock:
                 for b in self.boards:
-                    if now < b.away_until: continue
-                    b.rx.step(int((now - t0) * 1000))
-                    out += [(b.addr, s) for s in b.rx.said]; b.rx.said.clear()
+                    if now < b.away_until or b.front and now < b.front.away_until: continue
+                    if not b.front:                      # a Teensy is stepped by what is before it
+                        rx = b.wire or b.rx
+                        rx.step(int((now - t0) * 1000))
+                        out += [(b.addr, s) for s in rx.said]; rx.said.clear()
+                        if b.chatty: out.append((b.addr, bytes(fu.STATE_LEN)))      # of itself: idle
                     if b.rx.get(sim.KEPT) and b.flags & fwv.FLAG_ON_TRIAL:
-                        b.flags, b.kept = 0, b.kept + 1
+                        b.flags, b.kept = b.flags & ~fwv.FLAG_ON_TRIAL, b.kept + 1
                     if b.rx.get(sim.RESTARTS):
                         self.order.append(b.who); b.restarted(now); continue
                     if now - beat.get(b, 0) > 0.15:
@@ -133,7 +160,8 @@ class Rig:
 BUILDS = []
 def build(target, stop):
     BUILDS.append(target)
-    return fu.FwImage.of(sim.made(40_000, target=target, version=2, seed=len(BUILDS)), target)
+    size = 9_000 if "-" in target else 40_000           # a Teensy's wire is slow, and so is this clock
+    return fu.FwImage.of(sim.made(size, target=target, version=2, seed=len(BUILDS)), target)
 
 
 def wait(until, what, limit=30.0):
@@ -269,9 +297,18 @@ with tempfile.TemporaryDirectory() as td:
     img = up.build_firmware("sat", threading.Event(), root)
     assert img.version == 7 and (root / "said.txt").read_text() == "target sat, name []\n", \
         "a satellite's update was built with a name: every satellite would get it"
+    out = root / ".build/teensyts3-2"; out.mkdir()
+    (out / "teensy41_mount_ts3.ino.hex").write_bytes(sim.made(40_000, "teensyts3-2", version=3))
+    script.write_text("true\n")
+    img = up.build_firmware("teensyts3-2", threading.Event(), root)
+    assert (img.version, img.place) == (3, 2)
     script.write_text("echo compiling\necho 'x.ino:7:3: error: no such thing'\necho more\nexit 1\n")
     try: up.build_firmware("sat", threading.Event(), root); raise SystemExit("a failed build passed")
     except up.BuildError as e: assert str(e) == "the build failed: x.ino:7:3: error: no such thing", e
+    script.write_text("""echo "Error during build: Platform 'teensy:avr' not found: platform not installed"\nexit 1\n""")
+    try: up.build_firmware("teensyts3-1", threading.Event(), root); raise SystemExit("built without its board package")
+    except up.BuildError as e:
+        assert str(e) == "this computer cannot build it: the board package teensy:avr is not installed", e
     script.write_text("sleep 8 & echo $! > child\nwait\n")
     stop = threading.Event(); threading.Timer(0.5, stop.set).start(); t = time.monotonic()
     try: up.build_firmware("sat", stop, root); raise SystemExit("a cancelled build passed")
@@ -287,7 +324,7 @@ with tempfile.TemporaryDirectory() as td:
     up.shutil.which = real; os.environ["PATH"] = path
     del os.environ["SAT_NAME"], os.environ["SAT_CH"]
 bat = (REPO / "tools/build.bat").read_text(encoding="utf-8", errors="replace")
-assert ".build" in bat and all(f'"{t}"' in bat for t in ("amoled", "sat", "hub", "hubeth")), \
+assert ".build" in bat and all(f'"{t}"' in bat for t in ("amoled", "sat", "hub", "hubeth", "teensy", "teensyts3")), \
     "build.bat does not build what a Windows PC would ask it for"
 print("   every satellite the same file; a failure in the compiler's words; stopped with all it began   OK")
 
@@ -298,12 +335,13 @@ from comms.bridge import Bridge                                       # noqa: E4
 assert {int(Cmd.FW_CTRL), int(Cmd.FW_DATA)} <= bridge_mod._TX_QUIET_CMDS, \
     "a line for every piece, and a warning for each that is never ACKed"
 br = Bridge(); br._node_state_save = lambda *a, **k: None; br._node_state_prev = {}
-def report(node, addr, uptime, flags, version, image):
+def report(node, addr, uptime, flags, version, image, reset=None):
     tail = bytes(protocol.HEALTH_BRIDGE_TAIL_LEN) if node == 1 else b""
-    p = struct.pack(">BBIIIHHbBI", node, 3, uptime, 8 << 20, 7 << 20, 10, 0, -50, 0, 0) + tail + \
-        struct.pack(">BHBI4s", {0: 1, 1: 4}[node], version, flags, 5000, image)
+    reset = reset if reset is not None else 2 if node == 2 else 3        # by its own software
+    p = struct.pack(">BBIIIHHbBI", node, reset, uptime, 8 << 20, 7 << 20, 10, 0, -50, 0, 0) + tail + \
+        struct.pack(">BHBI4s", {0: 1, 1: 4, 2: 6}[node], version, flags, 5000, image)
     br._note_node_health(Packet(addr, 1, Cmd.HEALTH, p))
-for node, addr in ((1, 2), (0, 0xFE)):
+for node, addr in ((1, 2), (0, 0xFE), (2, 3)):
     report(node, addr, 90_000, 1, 1, b"old!")
     LINES.clear()
     report(node, addr, 4, 1 | fwv.FLAG_ON_TRIAL, 2, b"new!")
@@ -313,6 +351,52 @@ for node, addr in ((1, 2), (0, 0xFE)):
     LINES.clear()
     report(node, addr, 3, 1, 2, b"new!")                 # and a restart that was not one
     assert [ln for ln in LINES if "NODE REBOOTED" in ln], LINES
-print("   an update is not a fault, and the next restart is   OK")
+LINES.clear()                                            # a Teensy's reasons are its own
+for reset, words in ((2, "SW(restart or crash)"), (0x80, "WDT(hung)"), (3, "POWERON + SW(restart or crash)")):
+    report(2, 4, 90_000, 1, 2, b"new!", 1); LINES.clear()
+    report(2, 4, 300, 1, 2, b"new!", reset)
+    line, = [ln for ln in LINES if "NODE REBOOTED" in ln]
+    assert f"reset reason: {words} |" in line, line
+print("   an update is not a fault, and the next restart is; a Teensy's reason in its own words   OK")
+
+
+print("\n9. a mount's Teensy:")
+BUILDS.clear(); LINES.clear()
+def teensy(n, next_place, **kw):
+    t = Mock("teensyts3", f"cam{n}", n, **kw)
+    t.flags = fwv.FLAG_PLACE_1 if next_place == 1 else fwv.FLAG_PLACE_2
+    return t
+t1, t2, t3 = teensy(1, 1), teensy(2, 2), teensy(3, 1)
+r1, r2, r3 = (Mock("amoled", f"cam{n}", n).before(t, passes_on=n != 1) for n, t in ((1, t1), (2, t2), (3, t3)))
+rig = Rig(Mock("hub", "hub", 0xFE), r1, t1, r2, t2, r3, t3)
+r3.wire.not_go(fu.WHY_MOVING)
+r2.chatty, r2.lose_confirms = True, 2      # it speaks of itself, while its Teensy has not heard yet
+u = up.Updater(rig, REPO, build); u.GO_FOR_S = 1.5
+# cam1's round screen is one from before it could pass anything on, and is asked for too.
+names = ["cam1 round screen", "cam1 Teensy", "cam2 Teensy", "cam3 Teensy"]
+update(rig, *names, updater=u)
+wait(lambda: all(u.job(n).over or u.job(n).state == up.READY for n in names), show(u))
+assert [u.job(n).state for n in names] == [up.DONE] * 3 + [up.READY], show(u)()
+assert BUILDS == ["amoled", "teensyts3-1", "teensyts3-2"], f"built {BUILDS}"
+assert rig.order == ["cam1", "cam1", "cam2"] and (t1.ran_in, t2.ran_in) == (1, 2)
+assert (r1.version, t1.version, t2.version, t3.version, r2.version) == (2, 2, 2, 1, 1), "the wrong board of a mount"
+assert (r1.kept, t1.kept, t2.kept, r2.kept) == (1, 1, 1, 0)
+assert next(b.record.place for b in rig.firmware.boards() if b.name == "cam1 Teensy") == 2
+assert u.job("cam3 Teensy").note == "it is moving" and t3.rx.get(sim.ARMED) == 0
+r3.wire.not_go(0); u.restart("cam3 Teensy"); wait(lambda: u.job("cam3 Teensy").over, show(u))
+assert u.job("cam3 Teensy").state == up.DONE and t3.version == 2, show(u)()
+assert not [ln for ln in LINES if ln.startswith("WARN")], LINES
+u = update(rig, "cam1 Teensy"); wait(lambda: u.job("cam1 Teensy").over, show(u))          # and again: by turns
+assert u.job("cam1 Teensy").state == up.DONE and t1.ran_in == 2 and BUILDS[-1] == "teensyts3-2", show(u)()
+rig.on = False
+t4 = teensy(4, 1); rig = Rig(Mock("amoled", "cam4", 4).before(t4, passes_on=False), t4)
+u = update(rig, "cam4 Teensy"); wait(lambda: u.job("cam4 Teensy").over, show(u))
+assert u.job("cam4 Teensy").note == "the round screen in front of it has to have its new version first" and not rig.sent
+rig.on = False
+t5 = teensy(5, 1, comes_back="old"); rig = Rig(Mock("amoled", "cam5", 5).before(t5), t5)
+u = update(rig, "cam5 Teensy"); wait(lambda: u.job("cam5 Teensy").over, show(u))
+assert u.job("cam5 Teensy").note == "the new version did not work out: it is back on version 1", show(u)()
+rig.on = False
+print("   its round screen first, then through it, each for its place; not while it moves   OK")
 
 print("\nALL CHECKS PASSED")

@@ -111,6 +111,7 @@ with tempfile.TemporaryDirectory() as td:
     (root / "libraries/Lib/src/deep.cpp").write_text("int deep;\n")
     (root / "firmware/shared/fw_versions.h").write_text(src(tool.VERSIONS))
     (root / "firmware/shared/one.h").write_text("int one;\n")
+    (root / tool.PLACE_LD).write_text("FLASH 1\n")
     (root / "firmware/shared/ap_secret.h").write_text('#define AP_PASSWORD "x"\n')
     for sketch in tool.SKETCHES.values():
         (root / sketch).mkdir(parents=True)
@@ -135,6 +136,9 @@ with tempfile.TemporaryDirectory() as td:
         assert len(found) == 1 and found[0].startswith("hub has changed"), (what, found)
         tool.same("hub", root)
         assert not tool.problems(root), (what, tool.problems(root))
+    (root / tool.PLACE_LD).write_text("FLASH 2\n")      # how a wireless one is linked
+    assert [p.split()[0] for p in tool.problems(root)] == ["teensy", "teensyts3"], tool.problems(root)
+    tool.same("teensy", root); tool.same("teensyts3", root)
     (root / "firmware/shared/ap_secret.h").write_text('#define AP_PASSWORD "y"\n')
     assert not tool.problems(root), "another password on this computer counts as new firmware"
 
@@ -192,7 +196,8 @@ assert kinds == {target: k for k, (target, _, _) in fwv.KINDS.items()}, \
     "fw_info.h and fw_versions.py name the kinds differently"
 flags = {k: int(v, 16) for k, v in re.findall(r"^#define FW_FLAG_(\w+)\s+(0x\w+)", info_h, re.M)}
 assert flags == {"WIRELESS": fwv.FLAG_WIRELESS, "ON_TRIAL": fwv.FLAG_ON_TRIAL,
-                 "WENT_BACK": fwv.FLAG_WENT_BACK}, flags
+                 "WENT_BACK": fwv.FLAG_WENT_BACK, "PLACE_1": fwv.FLAG_PLACE_1,
+                 "PLACE_2": fwv.FLAG_PLACE_2, "PASSES_ON": fwv.FLAG_PASSES_ON}, flags
 build = src("tools/build.sh")
 for kind, (target, number_of, _) in fwv.KINDS.items():
     assert number_of in tool.SKETCHES, target

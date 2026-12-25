@@ -35,6 +35,9 @@
 #define PKT_START_2         0x55
 #define MOUNT_BROADCAST     0x00
 #define HUB_SENTINEL        0xFE   // mount_id of a packet to or from the hub itself
+#define MOUNT_WIRE          0xFF   // ...of one that never leaves a mount: on the wire between
+                                   // its round screen and its Teensy.  The round screen takes
+                                   // nothing in with it, so what has it came from there
 #define NUM_MOUNTS          20     // camera numbers run from 1 to this.  A screen shows up
                                    // to five of them: its location's (locations.h)
 #define NUM_POSITIONS       10
@@ -923,6 +926,8 @@ typedef enum : uint8_t {
     // layouts).  To one board: a mount's round screen by its mount_id, the hub
     // 0xFE, a satellite SAT_ADDR_BASE + slot.  Only to a board whose health says
     // FW_FLAG_WIRELESS: an older round screen would pass these to its Teensy.
+    // A mount's Teensy takes them from its round screen only, as MOUNT_WIRE; from
+    // outside it is reached by the mount_id, with target 1 (shared/fw_relay.h).
     // None is ACKed; CMD_FW_STATE is the answer.
     CMD_FW_CTRL           = 0xB5,  // client → board: ask, begin, poll, go, confirm, cancel
     CMD_FW_DATA           = 0xB6,  // client → board: one piece of the new firmware

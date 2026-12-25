@@ -39,14 +39,17 @@
                                 // yet shown that it works
 #define FW_FLAG_WENT_BACK  0x04 // the last version it was given that way did not
                                 // work out, so it is back on the one before
+#define FW_FLAG_PLACE_1    0x08 // a Teensy: which place of its flash the next version
+#define FW_FLAG_PLACE_2    0x10 // has to be linked for (shared/fw_places.h)
+#define FW_FLAG_PASSES_ON  0x20 // a round screen: it passes firmware on to its Teensy
 
 typedef struct {
     uint8_t  kind;              // FW_KIND_*
     uint16_t version;           // FW_VERSION_*
     uint8_t  flags;             // FW_FLAG_*
     uint32_t built;             // when it was compiled: fw_built_minutes()
-    uint8_t  image[4];          // the start of the image's own SHA-256; 0 where a
-                                // board has none (the Teensy)
+    uint8_t  image[4];          // the start of a SHA-256 that only this image has; 0
+                                // where nothing knows it (a Teensy's from the cable)
 } FwInfo;
 
 //   [0]      kind

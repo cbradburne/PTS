@@ -10,7 +10,8 @@ made-up boards and an updater that only writes down what it was told.
      back, newer than this copy; and how to flash it by cable where it has to be
   2. the button for each, and what it does
   3. an update under way, from its turn to its end
-  4. all at once; the hub only after a question, and a No leaves the others
+  4. all at once; the hub, and a Teensy, whose mount forgets where it is, only after a
+     question, and a No leaves the others
   5. boards that turn up while it is open; it rests while it is closed
 
 Run directly, or via tools/run_tests.sh with the rest.
@@ -150,6 +151,25 @@ assert DID[1:] == [("start", ["satellite Foyer", name]), ("start", [])] and len(
 U._jobs["x"] = up.Job("x", up.SENDING); page.refresh()
 assert not page._all.isEnabled()
 print("   the hub only after a Yes   OK")
+
+U._jobs.clear(); answer[0] = True; asked.clear(); DID.clear()
+teensy = fwv.FLAG_WIRELESS | fwv.FLAG_PLACE_1
+put("cam1 Teensy", 1, 2, rec(6, 1, teensy))
+assert row("cam1 Teensy")[2:4] == ("The newest", "Send again")
+page._rows["cam1 Teensy"].button.click()
+assert DID == [("start", ["cam1 Teensy"])] and len(asked) == 1, DID
+assert "its stored positions and subjects are gone" in asked[0] and "homed again" in asked[0] and \
+    asked[0].endswith("Update it now, on Cam 1?"), asked[0]
+for n in (2, 3): put(f"cam{n} Teensy", n, 2, rec(6, 1, teensy))
+br.firmware.versions.of["teensyts3"].insert(0, R(2, "2027-01-05", "Two."))
+put("hub", 0xFE, 0, rec(1, 2)); page.refresh(); asked.clear(); DID.clear()
+page._all.click()
+assert len(asked) == 1 and asked[0].endswith("Update them now, on Cam 1, Balcony and Cam 3?"), asked
+assert DID == [("start", ["satellite Foyer", name, "cam1 Teensy", "cam2 Teensy", "cam3 Teensy"])], DID
+answer[0] = False; page._all.click(); page._rows["cam1 Teensy"].button.click()
+assert DID[1:] == [("start", ["satellite Foyer", name]), ("start", [])], DID
+for n in (1, 2, 3): del br.firmware._boards[2, n]
+print("   nor a Teensy, and it says of which mounts   OK")
 
 
 print("\n5. while it is open, and closed:")

@@ -109,6 +109,7 @@ BEFORE = r'''
 #include "../shared/clock_age.h"
 #include "../shared/on_air.h"
 #include "../shared/pos_run.h"
+#include "../shared/fw_update.h"
 #include "ui_types.h"
 #include "status_ring.h"
 
@@ -173,6 +174,8 @@ static void espnow_tx(const uint8_t *p, uint8_t n) { _aired.push_back({ p, p + n
 static struct { void write(const uint8_t *p, size_t n) { _to_teensy.push_back({ p, p + n }); } } Serial1;
 static struct { void on_ctrl(const uint8_t *, uint8_t, uint32_t) {}
                 void on_data(const uint8_t *, uint8_t, uint32_t) {} } _fw_update;
+static struct { void on_ctrl(const uint8_t *, uint8_t, uint32_t) {}
+                void on_data(const uint8_t *, uint8_t) {} } _fw_relay;
 static uint32_t _last_hub_rx_ms, _last_jog_fwd_ms, _last_getpos_ms;
 static uint16_t _tx_seq;
 static bool     _run_active, _run_leg_active;

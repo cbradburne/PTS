@@ -43,7 +43,7 @@
     <code>libraries/README.md</code>. For the Arduino IDE, copy the
     <code>libraries/</code> folders into your Arduino libraries directory.</p>
 
-    <h2>Command-line build</h2>
+    <h2 id="command-line">Command-line build</h2>
     <p>With <code>arduino-cli</code> installed
     (<code>brew install arduino-cli</code>), one script compiles every target
     against the pinned libraries — board FQBNs are baked in, so there's no
@@ -56,9 +56,13 @@ tools/build.sh flash hub [port]     # the same hub firmware, for the XIAO</code>
     out Ethernet and the satellite link, and everything else — recovery, OSC,
     the web app, the optional 7″ display — is the same code, so a fix to one is
     a fix to both.</p>
-    <p>It needs the esp32 (3.x) and Teensy cores, which <code>arduino-cli</code>
-    shares with an existing Arduino IDE 2.x install — so an existing setup needs
-    nothing extra. Build output goes to <code>.build/</code> (gitignored).</p>
+    <p>It needs the esp32 (3.x) and Teensy board packages, which
+    <code>arduino-cli</code> shares with an existing Arduino IDE 2.x install — so an
+    existing setup needs nothing extra. On a computer without them, install each
+    once:</p>
+    <pre><code>arduino-cli core install esp32:esp32 --additional-urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+arduino-cli core install teensy:avr --additional-urls https://www.pjrc.com/teensy/package_teensy_index.json</code></pre>
+    <p>Build output goes to <code>.build/</code> (gitignored).</p>
 
     <h2>First bring-up</h2>
     <ol class="steps">
@@ -105,14 +109,15 @@ copy firmware\shared\ap_secret.h.example firmware\shared\ap_secret.h</code></pre
     <h2 id="wireless">Updating without a cable</h2>
     <p>Every board says which version of its firmware it runs. The PC app lists them
     under <strong>Config → Firmware</strong>, says what is new in a later one, and
-    puts it on the hub, the satellites and the mounts' round screens over the link
+    puts it on the hub, the satellites and both boards of every mount over the link
     they already have.</p>
     <ol class="steps">
       <li>Bring the project up to date on the computer that runs the PC app
       (<code>git pull</code>), and restart the app.</li>
       <li>Open <strong>Config → Firmware</strong> and press <strong>Update</strong>
       beside a board, or <strong>Update all</strong>. The app builds the firmware
-      first, so this computer needs <code>arduino-cli</code>.</li>
+      first, so this computer needs <code>arduino-cli</code> and the board packages,
+      as for a flash by cable (<a href="#command-line">Command-line build</a>).</li>
       <li>The board goes on working meanwhile. At the end it restarts, never in the
       middle of a move, and is out of reach for some seconds.</li>
     </ol>
@@ -123,10 +128,16 @@ copy firmware\shared\ap_secret.h.example firmware\shared\ap_secret.h</code></pre
     minutes.</p>
     <p><strong>The hub is updated last</strong>, and the app asks first: for about ten
     seconds no camera can be controlled from anywhere.</p>
-    <p>Three things still need a cable: the <strong>first</strong> firmware that can
-    do this, on each board; the <strong>Teensy</strong>; and the 7″
-    <strong>hub display</strong>. The Firmware page shows their versions too, with the
-    command that flashes them.</p>
+    <p><strong>A mount's Teensy</strong> gets its new version through the round screen in
+    front of it, which therefore has to be up to date itself: <strong>Update all</strong>
+    does them in that order. The Teensy's restart is like switching the mount on. Its
+    settings and limits stay, but its stored positions and subjects are gone, and the
+    slider and zoom have to be homed again, so the app asks first. The firmware it was
+    given by cable is never written over: the wireless ones have places of their own
+    beside it.</p>
+    <p>Two things still need a cable: the <strong>first</strong> firmware that can do
+    this, on each board, and the 7″ <strong>hub display</strong>. The Firmware page shows
+    their versions too, with the command that flashes them.</p>
     <div class="note"><b>"It was flashed on a computer with another Wi-Fi password"</b>
     The one in this computer's <code>ap_secret.h</code> is not the one the board was
     flashed with. Copy the file from the computer that flashed it, or flash the board

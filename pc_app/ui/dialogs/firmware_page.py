@@ -26,6 +26,12 @@ INTRO = (
     "At the end it restarts, never in the middle of a move, and is out of reach for some "
     "seconds.  If the new one does not work, it goes back to the one before by itself.")
 
+MOUNT_QUESTION = (
+    "A Teensy drives a mount's motors.  When it restarts at the end, the mount is as after "
+    "switching it on: its stored positions and subjects are gone, and the slider and the "
+    "zoom have to be homed again.\n\n"
+    "It waits until the mount stands still. {}")
+
 HUB_QUESTION = (
     "At the end the hub restarts, and for about ten seconds no camera can be controlled: "
     "not from here, a phone or the display.\n\nIt waits until no mount is moving. "
@@ -251,6 +257,12 @@ class FirmwarePage(QWidget):
         self.refresh()
 
     def _start(self, boards: list[Board]) -> None:
+        mounts = [self._config.mount_label(b.addr) for b in boards if b.node == 2]
+        if mounts:
+            which = ("Update them now, on " if len(mounts) > 1 else "Update it now, on ") + \
+                " and ".join(filter(None, [", ".join(mounts[:-1]), mounts[-1]])) + "?"
+            if not ask.yes_or_no(self, "Update the Teensy", MOUNT_QUESTION.format(which)):
+                boards = [b for b in boards if b.node != 2]
         if any(b.node == 0 for b in boards) and \
                 not ask.yes_or_no(self, "Update the hub", HUB_QUESTION):
             boards = [b for b in boards if b.node != 0]

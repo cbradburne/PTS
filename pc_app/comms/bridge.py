@@ -1507,6 +1507,16 @@ class Bridge:
         8: "DEEPSLEEP", 9: "BROWNOUT(power)", 10: "SDIO", 11: "USB",
         12: "JTAG", 13: "EFUSE", 14: "PWR_GLITCH", 15: "CPU_LOCKUP",
     }
+    # A Teensy's are bits (SRC_SRSR).  In its firmware up to version 1 they add up until
+    # the power goes.
+    _TEENSY_RESET_BITS = ("POWERON", "SW(restart or crash)", "CSU", "RESET pin", "WDT",
+                          "JTAG", "JTAG(SW)", "WDT(hung)")
+
+    def _reset_name(self, node_name: str, reason: int) -> str:
+        if node_name == "teensy":
+            on = [n for i, n in enumerate(self._TEENSY_RESET_BITS) if reason >> i & 1]
+            return " + ".join(on) or f"code {reason}"
+        return self._RESET_REASON_NAMES.get(reason, f"code {reason}")
 
     def _note_hub_diag(self, pkt: Packet) -> None:
         """Record the hub's USB-RX counters (Cmd.HUB_DIAG).  Used to split a
@@ -1852,7 +1862,7 @@ class Bridge:
         # the hub rebooting.  This also covers reboots that happen while the
         # app is closed: the first report after reconnecting shows a low uptime
         # against the last one we saw.
-        rname = self._RESET_REASON_NAMES.get(h.reset_reason, f"code {h.reset_reason}")
+        rname = self._reset_name(h.node_name, h.reset_reason)
 
         # Within this session: uptime going DOWN was the only test, and it
         # misses a node that boots twice inside one report interval — a flash
@@ -1860,7 +1870,8 @@ class Bridge:
         # the first one did (2026-10-07).  See reboot_check for the others.
         cur  = NodeReport(h.uptime_s, h.tx_fail, h.reset_reason, time.monotonic())
         prev = self._node_uptime.get(who)
-        why  = (rebooted(prev, cur, self._RESET_REASON_NAMES)
+        why  = (rebooted(prev, cur, {r: self._reset_name(h.node_name, r)
+                                     for r in (prev.reset, cur.reset) if r is not None})
                 if prev is not None else None)
         # A mount powered up or flashed is starting up, not failing: its boots
         # go into one START-UP line when it is done (startup_quiet).  A boot

@@ -52,8 +52,9 @@ a:hover { text-decoration: underline; }
 
 /* Content column is capped for readability; auto side margins absorb the leftover
    free space so it sits centred in whatever room is left beside the sidebar,
-   instead of hugging it on a wide screen. */
-main.doc { flex: 1 1 auto; max-width: 820px; margin: 0 auto; padding: 40px 48px 80px; }
+   instead of hugging it on a wide screen.  min-width 0: without it a long line of
+   code widens the column, and the page with it, instead of scrolling in its box. */
+main.doc { flex: 1 1 auto; min-width: 0; max-width: 820px; margin: 0 auto; padding: 40px 48px 80px; }
 main.doc h1 { font-size: 34px; color: #fff; letter-spacing: -.01em; margin: 0 0 6px; }
 main.doc .subtitle { color: var(--dim); font-size: 17px; margin: 0 0 28px; }
 main.doc h2 {
@@ -159,5 +160,5 @@ figure.shot.round figcaption { text-align: left; }
   #sidebar { position: static; width: auto; height: auto; flex-basis: auto;
              border-right: none; border-bottom: 1px solid var(--border); display: none; }
   #sidebar.open { display: block; }
-  main.doc { padding: 24px 20px 60px; max-width: none; }
+  main.doc { padding: 24px 20px 60px; max-width: none; margin: 0; }
 }

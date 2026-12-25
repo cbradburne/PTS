@@ -30,13 +30,18 @@ from .protocol import Cmd
 OP_ASK, OP_BEGIN, OP_POLL, OP_GO, OP_CONFIRM, OP_CANCEL = 1, 2, 3, 4, 5, 6
 ST_IDLE, ST_TAKING, ST_READY, ST_RESTARTING, ST_ON_TRIAL = 0, 1, 2, 3, 4
 (WHY_OK, WHY_BUSY, WHY_NOT_NOW, WHY_MOVING, WHY_KIND, WHY_SIZE, WHY_KEY, WHY_FLASH,
- WHY_DAMAGED, WHY_SILENCE, WHY_ON_TRIAL, WHY_CANCELLED, WHY_NO_TARGET) = range(13)
+ WHY_DAMAGED, WHY_SILENCE, WHY_ON_TRIAL, WHY_CANCELLED, WHY_NO_TARGET, WHY_PLACE) = range(14)
+
+# Who it is for, at the address it goes to: the board itself, or a mount's Teensy, which
+# has no radio and gets it through the round screen in front of it (fw_relay.h).
+FOR_ITSELF, FOR_TEENSY = 0, 1
 
 PIECE      = 228
 BLOCK      = 4096
 STATE_LEN  = 20
 NUMBER_LEN = 8
 TAG_LEN    = 16
+TEENSY_PLACE = 0x100000        # FW_PLACE_SIZE in fw_places.h
 KEY_SALT   = b"PTS firmware 1"
 KEY_ROUNDS = 4096
 
@@ -52,7 +57,8 @@ WHY_TEXT = {
     WHY_SILENCE:   "the link to it was lost for a minute",
     WHY_ON_TRIAL:  "it is still trying out the last update: again in a minute",
     WHY_CANCELLED: "cancelled",
-    WHY_NO_TARGET: "it cannot pass firmware on",
+    WHY_NO_TARGET: "the round screen in front of it has to have its new version first",
+    WHY_PLACE:     "it was built for the other place in its memory: try again",
 }
 
 
@@ -70,6 +76,7 @@ class FwImage:
     version: int
     built:   str          # "Dec 25 2026 01:02:03"
     image:   bytes        # what the board will report as its fingerprint
+    place:   int = 0      # a Teensy's: where in its memory it was linked for (fw_places.h)
 
     @property
     def target(self) -> str:
@@ -81,7 +88,8 @@ class FwImage:
 
     @staticmethod
     def read(path: Path, target: str) -> "FwImage":
-        """The .bin that tools/build.sh made for `target`.  Raises ImageError."""
+        """The file that tools/build.sh made for `target`: a .bin, or a .hex for a Teensy,
+        whose targets have the place behind the name, "teensyts3-1".  Raises ImageError."""
         try:
             data = path.read_bytes()
         except OSError as e:
@@ -90,13 +98,19 @@ class FwImage:
 
     @staticmethod
     def of(data: bytes, target: str) -> "FwImage":
-        # An ESP32 image starts with 0xE9, and has its description at 0x20: a magic
-        # word, then at 0xB0 the fingerprint of the program it was made from.
-        if len(data) < 0x200 or data[0] != 0xE9 or data[0x20:0x24] != b"\x32\x54\xcd\xab":
-            raise ImageError("the file is not an ESP32 firmware")
-        # Its last 32 bytes are the fingerprint of all the others.
-        if hashlib.sha256(data[:-32]).digest() != data[-32:]:
-            raise ImageError("the file is damaged or not all there: build it again")
+        target, _, place = target.partition("-")
+        if place:
+            data = _teensy_image(data, int(place))
+            image = hashlib.sha256(data).digest()[:4]
+        else:
+            # An ESP32 image starts with 0xE9, and has its description at 0x20: a magic
+            # word, then at 0xB0 the fingerprint of the program it was made from.
+            if len(data) < 0x200 or data[0] != 0xE9 or data[0x20:0x24] != b"\x32\x54\xcd\xab":
+                raise ImageError("the file is not an ESP32 firmware")
+            # Its last 32 bytes are the fingerprint of all the others.
+            if hashlib.sha256(data[:-32]).digest() != data[-32:]:
+                raise ImageError("the file is damaged or not all there: build it again")
+            image = data[0xB0:0xB4]
         marks = set(re.findall(rb"PTSFW1\|(\w+)\|(\d+)\|([\w ]{11})\|([\d:]{8})\|", data))
         if not marks:
             raise ImageError("the file does not say which firmware it is: it is an old one")
@@ -106,7 +120,49 @@ class FwImage:
         if name != target:
             raise ImageError(f"the file is the firmware for {name}, not for {target}")
         kind = next(k for k, (t, _, _) in KINDS.items() if t == target)
-        return FwImage(data, kind, int(version), f"{date} {time}", data[0xB0:0xB4])
+        return FwImage(data, kind, int(version), f"{date} {time}", image, int(place or 0))
+
+
+def _teensy_image(text: bytes, place: int) -> bytes:
+    """What an Intel .hex puts into a Teensy's flash, from the start of that place on.
+    Raises ImageError."""
+    out, high, ended = {}, 0, False
+    for line in text.split():
+        try:
+            if not line.startswith(b":"):
+                raise ValueError
+            raw = bytes.fromhex(line[1:].decode("ascii"))
+        except ValueError:
+            raise ImageError("the file is not a Teensy's firmware") from None
+        if len(raw) < 5 or len(raw) != raw[0] + 5 or sum(raw) & 0xFF:
+            raise ImageError("the file is damaged: build it again")
+        kind, d = raw[3], raw[4:-1]
+        if kind == 0:
+            out[high + int.from_bytes(raw[1:3], "big")] = d
+        elif kind == 1:
+            ended = True
+        elif kind == 4:
+            high = int.from_bytes(d, "big") << 16
+        elif kind != 5:                     # 5: where it begins, which the image says itself
+            raise ImageError("the file is not a Teensy's firmware")
+    if not ended or not out:
+        raise ImageError("the file is not all there: build it again")
+    first = 0x60000000 + place * TEENSY_PLACE
+    if min(out) != first:
+        raise ImageError("the file was built for another place in the Teensy's memory")
+    end = max(at + len(d) for at, d in out.items()) - first
+    if end > TEENSY_PLACE:
+        raise ImageError("the firmware is too big for its place in the Teensy's memory")
+    img = bytearray(b"\xFF" * (-(-end // 1024) * 1024))
+    for at, d in out.items():
+        img[at - first:at - first + len(d)] = d
+    # As the Teensy looks at it before it starts one (fw_belongs): what it is, where it
+    # begins, and where it says it lies.
+    head, entry, self_at = (int.from_bytes(img[at:at + 4], "little") for at in (0x1000, 0x1004, 0x1014))
+    if img[:4] != b"FCFB" or head != 0x432000D1 or self_at != first + 0x1000 or \
+            not entry & 1 or not self_at < entry < first + len(img):
+        raise ImageError("the file is not a Teensy 4.1's firmware")
+    return bytes(img)
 
 
 def key_of(password: str) -> bytes:
@@ -146,8 +202,8 @@ class _State:
     number:  bytes
 
     @staticmethod
-    def read(payload: bytes) -> Optional["_State"]:
-        if len(payload) < STATE_LEN or payload[0] != 0:
+    def read(payload: bytes, target: int) -> Optional["_State"]:
+        if len(payload) < STATE_LEN or payload[0] != target:
             return None
         _, session, state, why, block, pieces, kind = struct.unpack(">BHBBHIB", payload[:12])
         return _State(session, state, why, block, pieces, kind, payload[12:STATE_LEN])
@@ -168,8 +224,10 @@ class FwSend:
     GO_EVERY_S = 1.0
     GONE_S     = 5.0       # told to restart, and no answer: it has, or is out of reach
 
-    def __init__(self, image: FwImage, key: bytes, session: Optional[int] = None) -> None:
+    def __init__(self, image: FwImage, key: bytes, session: Optional[int] = None,
+                 target: int = FOR_ITSELF) -> None:
         self.image   = image
+        self.target  = target
         self.session = session or int.from_bytes(os.urandom(2), "big") or 1
         self.phase   = ASKING
         self.error   = ""
@@ -199,7 +257,7 @@ class FwSend:
     # ── What the board says ──
 
     def on_state(self, payload: bytes, now: float) -> None:
-        s = _State.read(payload)
+        s = _State.read(payload, self.target)
         if s is None or self.phase == FAILED:
             return
         self._heard = now
@@ -291,7 +349,7 @@ class FwSend:
                 break
             if p in self._sent or self._held >> p & 1:
                 continue
-            out.append((Cmd.FW_DATA, struct.pack(">BHHB", 0, self.session, self._block, p)
+            out.append((Cmd.FW_DATA, struct.pack(">BHHB", self.target, self.session, self._block, p)
                         + data[p * PIECE:(p + 1) * PIECE]))
             self._sent[p] = self._count
             self._count  += 1
@@ -319,18 +377,19 @@ class FwSend:
         return []
 
     @staticmethod
-    def confirm() -> tuple[Cmd, bytes]:
+    def confirm(target: int = FOR_ITSELF) -> tuple[Cmd, bytes]:
         """To a board that runs the new firmware: it was heard, and may keep it."""
-        return Cmd.FW_CTRL, struct.pack(">BBH", OP_CONFIRM, 0, 0)
+        return Cmd.FW_CTRL, struct.pack(">BBH", OP_CONFIRM, target, 0)
 
     def _ctrl(self, op: int) -> tuple[Cmd, bytes]:
-        return Cmd.FW_CTRL, struct.pack(">BBH", op, 0, self.session)
+        return Cmd.FW_CTRL, struct.pack(">BBH", op, self.target, self.session)
 
     def _make_begin(self, number: bytes) -> bytes:
         img  = self.image
         what = struct.pack(">BHI", img.kind, img.version, len(img.data)) + img.sha256
-        tag  = hmac.new(self._key, number + b"\0" + what, hashlib.sha256).digest()[:TAG_LEN]
-        return struct.pack(">BBH", OP_BEGIN, 0, self.session) + what + tag
+        tag  = hmac.new(self._key, number + bytes([self.target]) + what,
+                        hashlib.sha256).digest()[:TAG_LEN]
+        return struct.pack(">BBH", OP_BEGIN, self.target, self.session) + what + tag
 
     def _fail(self, error: str) -> None:
         self.phase, self.error = FAILED, error

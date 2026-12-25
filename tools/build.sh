@@ -20,6 +20,10 @@
 #   teensy     *  a mount's Teensy 4.1, on our patched TeensyStep4
 #   teensyts3  *  the same mount on TeensyStep 3, for bench tests only
 #                 (firmware/teensy41_mount_ts3/README.md)
+#   teensy-1, teensy-2, teensyts3-1, teensyts3-2
+#                 the same for one of the two places in a Teensy's memory that
+#                 wireless updates go to.  The PC app builds and sends them; a
+#                 cable cannot put them on
 #   bench         ESP-NOW bench test, sending end: an amoled board
 #   benchrx       ESP-NOW bench test, receiving end: a hubeth-type board.
 #                 One sketch; set each board's role over serial (role tx/rx)
@@ -131,6 +135,16 @@ case "${CHIP:-}" in
     *) echo "CHIP must be prev3 (a P4 older than v3.00), or left unset"; exit 1 ;;
 esac
 FQBN_P4DISPLAY="esp32:esp32:esp32p4:ChipVariant=$P4_VARIANT,PSRAM=enabled,FlashSize=32M,PartitionScheme=app5M_fat24M_32MB,USBMode=hwcdc,CDCOnBoot=default"
+
+# A Teensy's firmware runs only from where it was linked for: "teensyts3-1" is
+# teensyts3 for the first of the places that wireless updates go to
+# (firmware/shared/fw_places.h).
+place_of() {
+    case "$1" in teensy-[12]|teensyts3-[12]) echo "${1##*-}" ;; esac
+}
+without_place() {
+    case "$1" in teensy-[12]|teensyts3-[12]) echo "${1%-*}" ;; *) echo "$1" ;; esac
+}
 
 # Build directory for a target.  Verbose builds get their own, because they
 # compile a different core and arduino-cli cannot reuse the cached one.
@@ -312,9 +326,11 @@ props_for() {
 
 compile_one() {
     t="$1"
-    sk="$(sketch_for "$t")"
+    place="$(place_of "$t")"
+    sk="$(sketch_for "$(without_place "$t")")"
     if [ -z "$sk" ]; then echo "unknown target: $t"; return 2; fi
-    printf '── %-8s %s\n' "$t" "$(fqbn_for "$t")"
+    fqbn="$(fqbn_for "$(without_place "$t")")"
+    printf '── %-8s %s\n' "$t" "$fqbn"
     props="$(props_for "$t")"
     # Say what is actually being compiled in.  A build whose flags were dropped
     # produces a binary that looks normal and behaves normally — the BLE spike
@@ -347,27 +363,34 @@ compile_one() {
             rm -rf "$(out_for "$t")"
         fi
     fi
-    if [ -n "$props" ]; then
-        arduino-cli compile \
-            --fqbn "$(fqbn_for "$t")" \
-            --libraries "$LIBS" \
-            --build-path "$(out_for "$t")" \
-            --build-property "$props" \
-            --warnings default \
-            "$sk"
-    else
-        arduino-cli compile \
-            --fqbn "$(fqbn_for "$t")" \
-            --libraries "$LIBS" \
-            --build-path "$(out_for "$t")" \
-            --warnings default \
-            "$sk"
-    fi
+    set -- --fqbn "$fqbn" --libraries "$LIBS" --build-path "$(out_for "$t")" --warnings default
+    [ -n "$props" ] && set -- "$@" --build-property "$props"
+    # Linked for its place.  The core's postbuild.1 hands every build to the Teensy
+    # Loader, whose next press of the board's button would flash it: not this one.
+    [ -n "$place" ] && set -- "$@" \
+        --build-property "build.flags.ldspecs=-Wl,--defsym=FW_PLACE=$place \"-T{build.source.path}/../shared/teensy41_place.ld\"" \
+        --build-property "recipe.hooks.postbuild.1.pattern="
+    arduino-cli compile "$@" "$sk" || return 1
+    # What a Teensy does first at every start, only a cable can mend.  So those
+    # instructions are run here before they go onto one.
+    case "$t" in
+        teensy|teensyts3)
+            if python3 -c "" >/dev/null 2>&1; then
+                python3 "$REPO/tools/check_teensy_start.py" "$(out_for "$t")"
+            else
+                echo "   start  not checked: python3 is not installed"
+            fi ;;
+    esac
 }
 
 if [ "${1:-}" = "flash" ]; then
     t="${2:?usage: build.sh flash <target> [port]}"
     port="${3:-}"
+    if [ -n "$(place_of "$t")" ]; then
+        echo "$t is for a wireless update: the PC app builds it and sends it."
+        echo "By cable:  tools/build.sh flash $(without_place "$t")"
+        exit 1
+    fi
     compile_one "$t" || exit 1
     if [ -z "$port" ]; then
         # macOS always exposes /dev/cu.debug-console and

@@ -44,7 +44,7 @@ Companion, and QLab cue stacks.
   and reset cause into the PC log; degradation is visible hours before it
   becomes a symptom
 - **Updates without a cable** — the PC app shows which firmware version every board
-  runs and puts new ones on the hub, the satellites and the mounts' round screens
+  runs and puts new ones on the hub, the satellites and both boards of every mount
   over the link they already have. A board that does not come up on the new one goes
   back to the old one by itself
 - **Show-control** — an OSC server on the hub: every function on Companion

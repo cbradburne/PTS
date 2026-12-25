@@ -31,9 +31,12 @@
  * Every word is answered with a STATE: which block is wanted, which pieces of it are
  * here.  So a lost piece is sent again on its own, and a lost answer is asked for.
  *
+ * A mount's Teensy has no radio.  Its firmware goes to the round screen in front of it,
+ * with target 1, and from there over the wire between the two (fw_relay.h).
+ *
  * This file is only the reasoning, without anything of the board in it: FwBoard is
- * what the board does for it (fw_esp.h).  tools/test_fw_update.py runs it on a
- * computer against the app's own sender, over a link that loses things.
+ * what the board does for it (fw_esp_update.h, fw_teensy.h).  tools/test_fw_update.py
+ * runs it on a computer against the app's own sender, over a link that loses things.
  *
  * Layouts, big-endian:
  *   CTRL   op, target, session(2)
@@ -75,8 +78,10 @@
 #define FW_WHY_ON_TRIAL   10   // still proving the last one
 #define FW_WHY_CANCELLED  11
 #define FW_WHY_NO_TARGET  12   // it cannot pass firmware on to what was named
+#define FW_WHY_PLACE      13   // linked for the other place in the flash (a Teensy)
 
 #define FW_TARGET_SELF     0
+#define FW_TARGET_TEENSY   1   // to a mount's round screen: for the Teensy behind it
 
 #define FW_CTRL_LEN        4
 #define FW_BEGIN_LEN      59
@@ -99,6 +104,37 @@
 // How many pieces a block of n bytes comes in.
 static inline uint8_t fw_pieces(uint32_t n) { return (uint8_t)((n + FW_PIECE - 1) / FW_PIECE); }
 
+// Is a BEGIN from somebody who has the rig's password?
+class FwKey {
+public:
+    // password: AP_PASSWORD, the same on every board and in the app.  Null: whoever passed
+    // it on has looked already (a Teensy, behind its round screen).
+    explicit FwKey(const char *password) : _password(password) {}
+
+    // number: the one this board gave to sign with.
+    bool signs(const uint8_t *begin, const uint8_t number[FW_NUMBER_LEN]) {
+        if (!_password) return true;
+        if (!_have_key) {                       // a fifth of a second, so only if needed
+            pbkdf2_sha256(_password, FW_KEY_SALT, FW_KEY_ROUNDS, _key);
+            _have_key = true;
+        }
+        HmacSha256 m(_key, sizeof(_key));
+        m.add(number, FW_NUMBER_LEN);
+        m.add(begin + 1, 1);                    // target
+        m.add(begin + 4, 39);                   // kind, version, size, sha256
+        uint8_t want[32];
+        m.done(want);
+        uint8_t diff = 0;
+        for (int i = 0; i < FW_TAG_LEN; i++) diff |= (uint8_t)(want[i] ^ begin[43 + i]);
+        return diff == 0;
+    }
+
+private:
+    const char *_password;
+    uint8_t     _key[32] = {};
+    bool        _have_key = false;
+};
+
 // What the board does for it.  Called from the loop only, as FwUpdate itself is.
 struct FwBoard {
     virtual uint8_t  why_not_begin() = 0;      // FW_WHY_: is anything in the way of one?
@@ -106,8 +142,8 @@ struct FwBoard {
     virtual uint32_t room() = 0;               // bytes there are for a firmware, 0 if none
     virtual uint8_t *begin(uint32_t size) = 0; // FW_BLOCK bytes to collect a block in; or null
     virtual bool     write(uint32_t at, const uint8_t *p, uint32_t n) = 0;  // and read back
-    virtual bool     finish() = 0;             // all written: is it a whole image?
-    virtual bool     arm() = 0;                // start with it next time, on trial
+    virtual uint8_t  finish() = 0;             // all written.  FW_WHY_: is it a whole image?
+    virtual uint8_t  arm() = 0;                // start with it next time, on trial.  FW_WHY_
     virtual void     drop() = 0;               // forget it, and give the buffer back
     virtual void     restart() = 0;
     virtual void     keep() = 0;               // proven: this one stays
@@ -120,10 +156,10 @@ struct FwBoard {
 
 class FwUpdate {
 public:
-    // password: AP_PASSWORD, the same on every board and in the app.
+    // password: see FwKey.
     // mark: what every image of this firmware has in it, "PTSFW1|amoled|".
     FwUpdate(FwBoard &board, uint8_t kind, const char *password, const char *mark)
-        : _b(board), _kind(kind), _password(password), _mark(mark) {}
+        : _b(board), _kind(kind), _key(password), _mark(mark) {}
 
     // At start.  on_trial: this firmware runs for the first time (the bootloader
     // knows).
@@ -211,13 +247,17 @@ public:
     void poll(uint32_t now, bool in_touch) {
         if (_state == FW_ST_TAKING && clock_silent(now, _heard_ms, FW_SILENCE_MS)) {
             _stop(FW_WHY_SILENCE);
-        } else if (_state == FW_ST_RESTARTING && clock_silent(now, _since_ms, FW_GO_DELAY_MS)) {
-            _b.restart();
+        } else if (_state == FW_ST_RESTARTING) {
+            // From the first turn after its answer: arm() may have taken seconds.
+            if (!_leaving) { _leaving = true; _since_ms = now; }
+            else if (clock_silent(now, _since_ms, FW_GO_DELAY_MS)) _b.restart();
         } else if (_state == FW_ST_ON_TRIAL) {
             if (!in_touch) _touch_ms = 0;
             else if (!_touch_ms) _touch_ms = now ? now : 1;
             if (_touch_ms && clock_silent(now, _touch_ms, FW_PROVEN_MS)) _proven();
-            else if (clock_silent(now, _since_ms, FW_TRIAL_MS)) {
+            // Not in the middle of a move: a hub on trial whose PC app was closed right
+            // after the update may be driving a mount for somebody with a phone.
+            else if (clock_silent(now, _since_ms, FW_TRIAL_MS) && _b.why_not_go() != FW_WHY_MOVING) {
                 _b.go_back();
                 _state = FW_ST_IDLE;               // still here: there is none to go back to
             }
@@ -227,13 +267,11 @@ public:
 private:
     FwBoard       &_b;
     const uint8_t  _kind;
-    const char    *_password;
+    FwKey          _key;
     const char    *_mark;
     uint8_t  _state = FW_ST_IDLE;
     uint8_t  _why = FW_WHY_OK;
     uint8_t  _number[FW_NUMBER_LEN] = {};
-    uint8_t  _key[32] = {};
-    bool     _have_key = false;
     uint16_t _session = 0;
     uint32_t _size = 0;
     uint8_t  _sha[32] = {};
@@ -247,6 +285,7 @@ private:
     bool     _mark_seen = false;
     uint32_t _heard_ms = 0;
     uint32_t _since_ms = 0;
+    bool     _leaving = false;      // _since_ms is the start of FW_GO_DELAY_MS
     uint32_t _touch_ms = 0;
     uint32_t _said_ms = 0;
 
@@ -264,7 +303,7 @@ private:
 
     void _begin(const uint8_t *p, uint16_t session, uint32_t now) {
         // The one that is running, sent again because its answer was lost.
-        if (_state == FW_ST_TAKING && session == _session &&
+        if ((_state == FW_ST_TAKING || _state == FW_ST_READY) && session == _session &&
                 memcmp(p + 11, _sha, sizeof(_sha)) == 0) {
             _heard_ms = now;
             _answer(_why, now);
@@ -275,7 +314,7 @@ private:
                               ((uint32_t)p[9] << 8) | p[10];
         if (!why && p[4] != _kind) why = FW_WHY_KIND;
         if (!why && (size == 0 || size > _b.room())) why = FW_WHY_SIZE;
-        if (!why && !_signed(p)) why = FW_WHY_KEY;
+        if (!why && !_key.signs(p, _number)) why = FW_WHY_KEY;
         if (why) { _answer(why, now); return; }
         _stop(FW_WHY_OK);
         _buf = _b.begin(size);
@@ -293,22 +332,6 @@ private:
         _state      = FW_ST_TAKING;
         _b.number(_number);             // that signature is used up
         _answer(FW_WHY_OK, now);
-    }
-
-    bool _signed(const uint8_t *p) {
-        if (!_have_key) {
-            pbkdf2_sha256(_password, FW_KEY_SALT, FW_KEY_ROUNDS, _key);
-            _have_key = true;
-        }
-        HmacSha256 m(_key, sizeof(_key));
-        m.add(_number, FW_NUMBER_LEN);
-        m.add(p + 1, 1);                // target
-        m.add(p + 4, 39);               // kind, version, size, sha256
-        uint8_t want[32];
-        m.done(want);
-        uint8_t diff = 0;
-        for (int i = 0; i < FW_TAG_LEN; i++) diff |= (uint8_t)(want[i] ^ p[43 + i]);
-        return diff == 0;
     }
 
     void _block_done(uint32_t n) {
@@ -330,16 +353,18 @@ private:
         _sum.done(sum);
         if (memcmp(sum, _sha, sizeof(sum)) != 0) { _stop(FW_WHY_DAMAGED); return; }
         if (!_mark_seen)                         { _stop(FW_WHY_KIND);    return; }
-        if (!_b.finish())                        { _stop(FW_WHY_DAMAGED); return; }
+        const uint8_t why = _b.finish();
+        if (why)                                 { _stop(why);            return; }
         _state = FW_ST_READY;
     }
 
     void _go(uint32_t now) {
         uint8_t why = _b.why_not_go();
         if (why) { _answer(why, now); return; }
-        if (!_b.arm()) { _stop(FW_WHY_DAMAGED); _answer(_why, now); return; }
-        _state    = FW_ST_RESTARTING;
-        _since_ms = now;
+        why = _b.arm();
+        if (why) { _stop(why); _answer(why, now); return; }
+        _state   = FW_ST_RESTARTING;
+        _leaving = false;
         _answer(FW_WHY_OK, now);
     }
 

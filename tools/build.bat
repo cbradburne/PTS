@@ -63,14 +63,34 @@ if "%TARGET%"=="" (
     goto :fail
 )
 
-call :resolve "%TARGET%"
+REM teensy-1, teensyts3-2 and so on: a Teensy's firmware runs only from where it was
+REM linked for, and wireless updates go to two places of their own in its memory
+REM (firmware\shared\fw_places.h).  The PC app builds and sends these.
+set "PLACE="
+set "BASE=%TARGET%"
+for %%t in (teensy teensyts3) do for %%p in (1 2) do if /i "%TARGET%"=="%%t-%%p" (
+    set "PLACE=%%p"
+    set "BASE=%%t"
+)
+if defined DO_FLASH if defined PLACE (
+    echo %TARGET% is for a wireless update: the PC app builds it and sends it.
+    echo By cable:  tools\build.bat flash %BASE% ^<port^>
+    goto :fail
+)
+
+call :resolve "%BASE%"
 if "%FQBN%"=="" (
     echo unknown target: %TARGET%
     goto :fail
 )
 
+REM Linked for its place.  The core's postbuild.1 hands every build to the Teensy
+REM Loader, whose next press of the board's button would flash it: not this one.
+set EXTRA=
+if defined PLACE set EXTRA=--build-property "build.flags.ldspecs=-Wl,--defsym=FW_PLACE=%PLACE% \"-T{build.source.path}/../shared/teensy41_place.ld\"" --build-property "recipe.hooks.postbuild.1.pattern="
+
 echo -- %TARGET%  %FQBN%
-arduino-cli compile --fqbn %FQBN% --libraries "%REPO%\libraries" --build-path "%OUT%\%TARGET%" --warnings default "%REPO%\%SKETCH%"
+arduino-cli compile --fqbn %FQBN% --libraries "%REPO%\libraries" --build-path "%OUT%\%TARGET%" --warnings default %EXTRA% "%REPO%\%SKETCH%"
 if errorlevel 1 (
     echo.
     echo COMPILE FAILED: %TARGET%
@@ -82,6 +102,21 @@ if errorlevel 1 (
     echo     arduino-cli cache clean
     echo     rmdir /s /q "%OUT%\%TARGET%"
     goto :fail
+)
+
+REM What a Teensy does first at every start, only a cable can mend.  So those
+REM instructions are run here before they go onto one.
+set "START="
+if /i "%TARGET%"=="teensy" set "START=1"
+if /i "%TARGET%"=="teensyts3" set "START=1"
+if defined START (
+    python -c "" >nul 2>&1
+    if errorlevel 1 (
+        echo    start  not checked: python is not installed
+    ) else (
+        python "%REPO%\tools\check_teensy_start.py" "%OUT%\%TARGET%"
+        if errorlevel 1 goto :fail
+    )
 )
 
 REM ---- preserve the ELF, keyed by the commit it was built from --------------

@@ -11,7 +11,7 @@ work out, delete this folder, `libraries/TeensyStep` and the `teensyts3` target.
 |---|---|
 | `MountMotion.cpp` | the same file, unchanged |
 | `MountMotion.h` | the same, except that it includes `ts4_on_ts3.h` instead of `<teensystep4.h>` |
-| `teensy41_mount_ts3.ino` | the same, plus the lines marked `(TS3)`: a note in the header, a second banner line, and TeensyStep 3's reports in `loop()` |
+| `teensy41_mount_ts3.ino` | the same, plus the lines marked `(TS3)`: a note in the header, its own name (which firmware it is, and which it takes as an update), a second banner line, and TeensyStep 3's reports in `loop()` |
 | `ts4_on_ts3.h` | **the port**: TeensyStep4's interface, as MountMotion uses it, on TeensyStep 3. Each call's mapping is described at its top |
 | `protocol.h`, `shared` | the same |
 
@@ -30,6 +30,10 @@ tools/build.sh flash teensyts3
 On Windows: `tools\build.bat flash teensyts3 COMxx`.  Back to production:
 `tools/build.sh flash teensy`.  Either is a Teensy flash like any other:
 re-home and set ref 0/0 afterwards, as usual.
+
+From then on a newer version of the same firmware can come without a cable (the
+manual's "Updating without a cable").  Changing between `teensy` and `teensyts3`
+cannot: each takes only its own.
 
 The build uses the repo's `libraries/TeensyStep` (3.0.0).  The Arduino IDE
 would use whichever TeensyStep it has installed — 2.3.4 on this Mac — and

@@ -81,7 +81,13 @@ inline void setPin(int p, bool level) {
     g_inIrq = was;
 }
 #define SERIAL_8E1 0
-#define SRC_SRSR 1u                 // why it started: power-on
+// Why it started, a bit for each reason: power-on.  Writing a 1 clears one.
+struct ResetReasons {
+    uint32_t bits = 1;
+    operator uint32_t() const { return bits; }
+    ResetReasons &operator=(const ResetReasons &o) { bits &= ~o.bits; return *this; }
+};
+inline ResetReasons SRC_SRSR;
 #define INPUT 0
 #define OUTPUT 1
 #define HIGH 1
@@ -110,12 +116,41 @@ struct HardwareSerial : Print {
     std::function<void(HardwareSerial &)> due;                 // asked before every look at rx
     std::function<void()> library;                             // the driver library is about to use it
     void begin(uint32_t, int = 0) {}
+    void addMemoryForRead(void *, size_t) {}
     explicit operator bool() const { return true; }
     int  available() { if (due) due(*this); return (int)rx.size(); }
     int  read() { if (rx.empty()) return -1; const int c = (uint8_t)rx[0]; rx.erase(0, 1); return c; }
     size_t write(const uint8_t *d, size_t n) { if (sent) sent(*this, d, n); return n; }
 };
 extern HardwareSerial Serial, Serial3, Serial4, Serial5, Serial6, Serial7, Serial8;
+'''
+# What fw_teensy.h does with the chip's flash and its restart is tools/test_fw_teensy_start.py's
+# subject.  Here the mount's program has somebody in its place who takes everything.
+FW_TEENSY_H = r'''
+#pragma once
+#include "../shared/fw_info.h"
+#include "../shared/fw_update.h"
+struct FwTeensy : FwBoard {
+    uint8_t (*go)(); void (*out)(const uint8_t *, uint8_t);
+    std::string got; std::function<void()> restarts; uint8_t block[FW_BLOCK];
+    FwTeensy(uint8_t (*g)(), void (*s)(const uint8_t *, uint8_t)) : go(g), out(s) {}
+    bool first_run() { return false; }
+    void feed(uint32_t) {}
+    void info(FwInfo &fw) const { fw.flags = FW_FLAG_WIRELESS | FW_FLAG_PLACE_1; }
+    uint8_t  why_not_begin() override { return FW_WHY_OK; }
+    uint8_t  why_not_go() override { return go(); }
+    uint32_t room() override { return 0x50000; }
+    uint8_t *begin(uint32_t) override { got.clear(); return block; }
+    bool     write(uint32_t at, const uint8_t *p, uint32_t n) override { got.resize(at); got.append((const char *)p, n); return true; }
+    uint8_t  finish() override { return FW_WHY_OK; }
+    uint8_t  arm() override { return FW_WHY_OK; }
+    void     drop() override {}
+    void     restart() override { if (restarts) restarts(); restarts = nullptr; }
+    void     keep() override {}
+    void     go_back() override {}
+    void     number(uint8_t out[FW_NUMBER_LEN]) override { memset(out, 7, FW_NUMBER_LEN); }
+    void     say(const uint8_t *s, uint8_t n) override { out(s, n); }
+};
 '''
 EEPROM_H = r'''
 #pragma once
@@ -594,12 +629,16 @@ def main_program(tree: pathlib.Path) -> str:
     declared ahead of the first, and with its mount made by the rig's Global, so that a
     Rig can take it over (m.reset(&mount))."""
     ino = (tree / f"{tree.name}.ino").read_text()
-    heads = re.findall(r"^((?:static |inline )*[\w:<>]+[ *&]+\w+\([^;{}]*\))\s*\{", ino, re.M)
+    heads = [h for h in re.findall(r"^((?:static |inline )*[\w:<>]+[ *&]+\w+\([^;{}]*\))\s*\{", ino, re.M)
+             if "[](" not in h]                          # an object that is given one is no function
     assert "void setup()" in heads and "void loop()" in heads, f"{tree.name}.ino: {heads}"
     first = ino.index(heads[0])
     ino, n = re.subn(r"^static MountMotion\s+mount;$", "static MountMotion &mount = *Global::make();",
                      ino[:first] + "".join(h + ";\n" for h in heads) + ino[first:], flags=re.M)
     assert n == 1, f"{tree.name}.ino: its mount is not where it was"
+    chip = '#include "../shared/fw_teensy.h"'
+    assert ino.count(chip) == 1, f"{tree.name}.ino: it takes no firmware, or from somewhere else"
+    ino = ino.replace(chip, '#include "fw_teensy_here.h"')
     return "#pragma once\n#include \"rig.h\"\n" + ino
 
 
@@ -629,7 +668,7 @@ def library(tmp: pathlib.Path, lib: str) -> list:
     core = tmp / f"core-{lib}"
     if not core.exists():
         core.mkdir()
-        for file, text in (("Arduino.h", ARDUINO_H), ("EEPROM.h", EEPROM_H), ("TMCStepper.h", TMCSTEPPER_H), ("sim.h", SIM_H), ("rig.h", RIG_H),
+        for file, text in (("Arduino.h", ARDUINO_H), ("EEPROM.h", EEPROM_H), ("fw_teensy_here.h", FW_TEENSY_H), ("TMCStepper.h", TMCSTEPPER_H), ("sim.h", SIM_H), ("rig.h", RIG_H),
                            ("program.h", main_program(TS3 if lib == "ts3" else TS4)),
                            ("stops.h", STOPS_H.replace("@DIAG@", _pins("DIAG")).replace("@STEP@", _pins("STEP"))),
                            ("sim.cpp", SIM_CPP), ("timers.cpp", TIMERS_TS3 if lib == "ts3" else TIMERS_TS4)):

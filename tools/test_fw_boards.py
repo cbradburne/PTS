@@ -14,8 +14,11 @@ they get.
      firmware built without them, which is what an update is
   4. the hub: an update goes to itself, a mount or one satellite, never to all of them;
      it will not restart while any mount moves
-  5. a round screen: not while SETUP is open, not in the middle of a move or a run;
-     and the pieces are not ACKed one by one
+  5. a round screen: not while SETUP is open, not in the middle of a move or a run; what
+     is for it and what is for the Teensy behind it; and no piece is ACKed
+  6. a Teensy: the frames the round screen writes are the ones it takes, and only those;
+     it does not restart while anything moves; and once it has, it says that its
+     subjects are gone
 
 Run directly, or via tools/run_tests.sh with the rest.
 """
@@ -31,9 +34,10 @@ sys.path.insert(0, str(REPO / "pc_app"))
 from comms.protocol import Cmd                                        # noqa: E402
 
 FW = REPO / "firmware"
-SAT, HUB, AMO = ((FW / p).read_text(encoding="utf-8") for p in (
+SAT, HUB, AMO, TS4, TS3 = ((FW / p).read_text(encoding="utf-8") for p in (
     "esp32_satellite/esp32_satellite.ino", "esp32_hub_eth/esp32_hub_eth.ino",
-    "esp_mount_amoled175/esp_mount_amoled175.ino"))
+    "esp_mount_amoled175/esp_mount_amoled175.ino", "teensy41_mount/teensy41_mount.ino",
+    "teensy41_mount_ts3/teensy41_mount_ts3.ino"))
 CXX = shutil.which("c++") or shutil.which("g++")
 if not CXX:
     print("no C++ compiler — skipping what the boards add to an update.\n\nALL CHECKS PASSED")
@@ -95,10 +99,30 @@ for src, kind, name, touch in ((SAT, "FW_KIND_SAT", '"sat"', "_uplink.connected(
     assert src.index("_fw_update.start(") > src.index("void setup()") and \
         src.index("_fw_update.poll(") > src.index("void loop()")
     assert '#include "../shared/fw_esp_update.h"' in src
-for t in ("teensy41_mount/teensy41_mount.ino", "teensy41_mount_ts3/teensy41_mount_ts3.ino",
-          "esp32_display_p4/hub_display.cpp"):
-    assert "FW_FLAG_WIRELESS" not in (FW / t).read_text(encoding="utf-8"), \
-        f"{t} says it takes updates, and has no receiver"
+for src, kind, name in ((TS4, "FW_KIND_TEENSY", "teensy"), (TS3, "FW_KIND_TEENSYTS3", "teensyts3")):
+    assert f'_fw_update(_fw_teensy, {kind}, nullptr, "PTSFW1|{name}|");' in src, \
+        f"{name} would take the other Teensy firmware, or none"
+    assert f'FW_MARK("{name}", ' in src and f"fw.kind    = {kind};" in src
+    setup, loop = (src[src.index(f"void {f}() {{"):] for f in ("setup", "loop"))
+    assert setup.index("_fw_update.start(_fw_teensy.first_run(), millis());") < setup.index("void loop() {")
+    assert "_fw_teensy.feed(millis());" in loop, f"{name}: its watchdog would end every new version"
+    assert "_fw_update.poll(millis(), _hub_pinged && !clock_silent(millis(), _hub_ping_ms, 15000UL));" in loop, \
+        f"{name}: never keeps a new version"
+    assert "_fw_teensy.info(fw);" in loop, f"{name}: does not say which place the next one has to be built for"
+    # A turn of loop() can take 44 ms, and the wire brings 11.5 bytes in each.
+    room = int(re.search(r"^static uint8_t _esp_rx\[(\d+)\];", src, re.M)[1])
+    assert room >= 2 * 44 * 11.5 and "ESP_SERIAL.addMemoryForRead(_esp_rx, sizeof(_esp_rx));" in setup, \
+        f"{name}: pieces of an update are lost while loop() is busy"
+    assert re.search(r"_reset_reason = \(uint8_t\)\(SRC_SRSR & 0xFF\);\s+SRC_SRSR = SRC_SRSR;", setup) and \
+        "h.reset_reason  = _reset_reason;" in loop, f"{name}: why it restarted is mixed with the times before"
+assert AMO.index("_fw_relay.start();") > AMO.index("void setup()") and \
+    AMO.index("_fw_relay.poll(millis());") > AMO.index("void loop()")
+assert re.search(r"Serial1\.setTxBufferSize\(512\);\s+Serial1\.begin\(", AMO), \
+    "a round screen's loop() stands still while the wire takes a piece"
+assert "_fw_esp.flags(_fw_update.on_trial()) | FW_FLAG_PASSES_ON);" in AMO, \
+    "a round screen does not say that it passes firmware on"
+assert "FW_FLAG_WIRELESS" not in (FW / "esp32_display_p4/hub_display.cpp").read_text(encoding="utf-8"), \
+    "the display says it takes updates, and has no receiver"
 if shutil.which("bash"):                   # a password given for one flash reaches every board that checks with it
     sh = (REPO / "tools/build.sh").read_text(encoding="utf-8")
     for target in ("hub", "hubeth", "sat", "amoled"):
@@ -106,7 +130,8 @@ if shutil.which("bash"):                   # a password given for one flash reac
                            env={"PATH": "/usr/bin:/bin", "AP_PASSWORD": "one of ours"}, capture_output=True, text=True)
         assert '-DAP_PASSWORD="one of ours"' in r.stdout, \
             f"{target} is built with another password than it was given: it would refuse every update"
-print("   satellite, both hubs, round screen; the others do not claim to; one password   OK")
+print("   satellite, both hubs, round screen, both Teensys; the display does not claim to;\n"
+      "   one password   OK")
 
 
 print("\n2. a satellite:")
@@ -243,26 +268,126 @@ print("   each to the one it is for; no restart while anything moves   OK")
 
 
 print("\n5. a round screen:")
-out = run("amoled", COMMON + r"""
-static bool _setup_active = false, _pair_active = false, _run_active = false;
-struct { bool active; } _prun = {}; struct { uint8_t state; } _ms = {};
-""" + block(AMO, "static uint8_t fw_why_not_begin()") + block(AMO, "static uint8_t fw_why_not_go()") + r"""
-#define SHOW(x) x = true; printf("%d%d ", fw_why_not_begin(), fw_why_not_go()); x = false
-int main() {
-    printf("%d%d ", fw_why_not_begin(), fw_why_not_go());
-    SHOW(_setup_active); SHOW(_pair_active); SHOW(_run_active); SHOW(_prun.active);
-    for (_ms.state = 0; _ms.state <= 7; _ms.state++) printf("%d%d ", fw_why_not_begin(), fw_why_not_go());
-    puts("");
-}
-""")
-assert " ".join(out).split() == ["00", "22", "22", "03", "03",
-                                 "00", "03", "03", "03", "00", "03", "03", "03"], out
 h = AMO[AMO.index("static void handle_hub_packet(const ParsedPacket &pkt) {"):]
 own = h.index("if (pkt.cmd == CMD_FW_CTRL || pkt.cmd == CMD_FW_DATA) {")
 assert own < h.index("Everything gets an ACK except JOG"), "every piece of an update is ACKed"
-piece = h[own:h.index("\n    }\n", own)]
-assert "if (pkt.mount_id != _mount_id) return;" in piece[:piece.index("on_ctrl")] and piece.rstrip().endswith("return;"), \
-    "an update for one round screen goes on to its Teensy, or into another's flash"
-print("   not in SETUP, a move or a run; its pieces go no further   OK")
+taking = h[own:h.index("\n    }\n", own) + 7]
+states = AMO[AMO.index("static void handle_teensy_packet(const ParsedPacket &pkt) {"):]
+states = states[states.index("{\n") + 2:states.index("    if (pkt.cmd == CMD_STATUS")]
+out = run("amoled", COMMON + r"""
+static bool _setup_active = false, _pair_active = false, _run_active = false;
+struct { bool active; } _prun = {}; struct { uint8_t state; } _ms = {};
+static uint32_t _teensy_heard_ms = 0; static uint8_t _mount_id = 3;
+enum { FW_WHY_BUSY = 1, FW_TARGET_TEENSY = 1 };
+struct {
+    bool on = false;
+    bool busy() { return on; }
+    void on_ctrl(const uint8_t *p, uint8_t n, uint32_t) { printf("on: ctrl %d %d\n", p[0], n); }
+    void on_data(const uint8_t *p, uint8_t n) { printf("on: data %d %d\n", p[0], n); }
+    void on_state(const uint8_t *p, uint8_t n, uint32_t) { printf("back: %d %d\n", p[0], n); }
+} _fw_relay;
+""" + block(AMO, "static uint8_t fw_why_not_begin()") + block(AMO, "static uint8_t mount_why_not_go()")
+  + "static bool fw_passing_on() { return _fw_relay.busy(); }\n"
+  + block(AMO, "static uint8_t fw_why_not_go()", "\n") + r"""
+static void from_hub(const ParsedPacket &pkt) {
+""" + taking + r"""
+    puts("and further");
+}
+static void from_teensy(const ParsedPacket &pkt) {
+""" + states + r"""
+    puts("and further");
+}
+static void show() { printf("%d%d%d ", fw_why_not_begin(), fw_why_not_go(), mount_why_not_go()); }
+#define SHOW(x) x = true; show(); x = false
+static void got(void (*to)(const ParsedPacket &), uint8_t mount, uint8_t cmd, uint8_t n, uint8_t a, uint8_t b) {
+    uint8_t bytes[250] = {a, b}; ParsedPacket p = {}; p.mount_id = mount; p.cmd = (CmdType)cmd;
+    p.payload_len = n; p.payload = bytes;
+    printf("> "); to(p); puts(".");
+}
+int main() {
+    _teensy_heard_ms = millis();
+    show(); SHOW(_setup_active); SHOW(_pair_active); SHOW(_run_active); SHOW(_prun.active); SHOW(_fw_relay.on);
+    for (_ms.state = 0; _ms.state <= 7; _ms.state++) show();
+    _ms.state = STATE_JOGGING; g_ms += 6000; show();        // its last word, and then none
+    SHOW(_run_active);
+    puts("\n--");
+    got(from_hub, 3, CMD_FW_CTRL, 59, 2, 0); got(from_hub, 3, CMD_FW_DATA, 234, 0, 9);
+    got(from_hub, 3, CMD_FW_CTRL, 59, 2, 1); got(from_hub, 3, CMD_FW_DATA, 234, 1, 9);
+    got(from_hub, 3, CMD_FW_CTRL, 4, 1, 7);  got(from_hub, 3, CMD_FW_DATA, 234, 7, 9);     // for whom?
+    got(from_hub, 4, CMD_FW_CTRL, 59, 2, 0); got(from_hub, 0, CMD_FW_DATA, 234, 1, 9); got(from_hub, 3, CMD_FW_CTRL, 1, 2, 1);
+    got(from_hub, 3, CMD_PING, 4, 1, 1);
+    got(from_teensy, MOUNT_WIRE, CMD_FW_STATE, 20, 0, 9); got(from_teensy, 3, CMD_STATUS, 7, 0, 9);
+    printf("%d\n", _teensy_heard_ms == millis());
+}
+""")
+when, got = "\n".join(out).split("--\n")
+assert when.split() == ["000", "222", "222", "033", "033", "010",
+                        "000", "033", "033", "033", "000", "033", "033", "033", "000", "033"], when
+assert steps(got) == ["ctrl 2 59 .", "data 0 234 .", "on: ctrl 2 59 .", "on: data 1 234 .",
+                      "ctrl 1 4 .", "data 7 234 .", ".", ".", ".", "and further .",
+                      "back: 0 20 .", "and further . 1"], got
+print("   not in SETUP, a move or a run, nor while its Teensy takes one; each piece to the\n"
+      "   one it is for, and no further   OK")
+
+
+print("\n6. a Teensy:")
+for tag, src in (("ts4", TS4), ("ts3", TS3)):
+    loop = src[src.index("void loop() {"):]
+    i = loop.index("if (pkt.cmd == CMD_FW_CTRL || pkt.cmd == CMD_FW_DATA) {")
+    taking = loop[i:loop.index("dispatch(pkt);", i)]
+    out = run(tag, COMMON.replace("enum : uint8_t { FW_WHY_OK = 0, FW_WHY_NOT_NOW = 2, FW_WHY_MOVING = 3 };", "") + r"""
+#include "fw_relay.h"
+static uint32_t _hub_ping_ms = 0; static bool _hub_pinged = false; static uint8_t _tx_seq = 0;
+struct { uint8_t st; bool moving; MountState getState() { return (MountState)st; } bool isMoving() { return moving; } } mount = {};
+static int _lanc_speed = 0;
+struct { bool look_at_mode; } _cfg = {};
+static void send_subject_list() { printf("subjects "); }
+static void arrives(uint8_t byte) {                 // a byte at the Teensy, as its loop() takes it
+    static PacketParser parser; static bool begun = false;
+    if (!begun) { pkt_parser_init(&parser); begun = true; }
+    for (int once = 1; once; once = 0) {
+        ParsedPacket pkt;
+        if (!pkt_feed(&parser, byte, &pkt)) break;
+        """ + taking + r"""
+        printf("%02X further ", pkt.cmd);
+    }
+}
+struct { void write(const uint8_t *p, size_t n) { while (n--) arrives(*p++); } } Serial1;
+static void send_to_hub(CmdType, const uint8_t *, uint8_t) {}
+static uint8_t mount_why_not_go() { return 0; }
+struct { void number(uint8_t *) {} } _fw_esp;
+""" + block(AMO, "struct FwWire : FwRelayBoard {", "\n};\n") + block(src, "static uint8_t fw_why_not_go()") + r"""
+int main() {
+    FwWire wire; FwRelay relay(wire, nullptr); relay.start();
+    uint8_t ctrl[59] = {FW_OP_BEGIN, FW_TARGET_TEENSY, 1, 2}, data[234] = {FW_TARGET_TEENSY, 1, 2, 0, 0, 5};
+    for (int i = 6; i < 234; i++) data[i] = (uint8_t)(i * 7);
+    printf("> "); relay.on_ctrl(ctrl, sizeof(ctrl), millis()); relay.poll(g_ms += 100); puts(".");
+    printf("> "); relay.on_data(data, sizeof(data)); relay.poll(g_ms += 100); puts(".");
+    uint8_t raw[PKT_BUF_SIZE + 4];                  // what the round screen passes on from the hub
+    for (uint8_t to : {(uint8_t)3, (uint8_t)MOUNT_BROADCAST}) {
+        printf("> "); Serial1.write(raw, build_packet(raw, to, 9, CMD_FW_CTRL, ctrl, sizeof(ctrl))); puts(".");
+    }
+    printf("> %d ", _hub_pinged); Serial1.write(raw, build_packet(raw, 3, 9, CMD_PING, data, 4));
+    printf("%d %d .", _hub_pinged, _hub_ping_ms == millis());
+    for (int look_at = 0; look_at < 2; look_at++) {     // the first since a start, and the next
+        _cfg.look_at_mode = look_at; _hub_pinged = false; printf("> ");
+        for (int k = 0; k < 2; k++) Serial1.write(raw, build_packet(raw, 3, 9, CMD_PING, data, 4));
+        puts(".");
+    }
+    puts("--");
+    for (mount.st = 0; mount.st <= 7; mount.st++) printf("%d", fw_why_not_go());
+    mount.st = STATE_IDLE;
+    mount.moving = true; printf(" %d", fw_why_not_go()); mount.moving = false;
+    _lanc_speed = -3; printf("%d", fw_why_not_go()); _lanc_speed = 0; printf("%d\n", fw_why_not_go());
+}
+""")
+    got, moving = "\n".join(out).split("--\n")
+    ping = f"{Cmd.PING:02X} further"
+    assert steps(got) == ["ctrl 2 59 .", "data 0 234 .", ".", ".", f"0 {ping} 1 1 .",
+                          f"{ping} {ping} .", f"subjects {ping} {ping} ."], got
+    assert moving.strip() == "03330333 330", f"it would restart in a move, or never: {moving}"
+print("   what the round screen writes, and nothing that only came through it; not in a\n"
+      "   move, nor while the camera zooms; and after a start it says that its subjects\n"
+      "   are gone   OK")
 
 print("\nALL CHECKS PASSED")

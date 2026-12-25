@@ -21,11 +21,17 @@ mount, so what goes wrong in here is dear to put right.
   E-STOP      in a find that has not touched anything keeps the limits, and says that
               it was stopped.  In a homing that has taken a stall on the way for the
               stop it does not, and says so
+  an update   new firmware from the round screen is taken while the slider drives, and
+              the restart waits until it stands.  What comes with the mount's own number
+              is not for the Teensy.  And after a start everybody hears, once, that the
+              subjects are gone
 
 Skips cleanly with no C++ compiler.  Run directly, or via tools/run_tests.sh.
 """
+import hashlib
 import pathlib
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -33,6 +39,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "pc_app"))
 from mount_motion_rig import CXX, LIB_NAME, LIBS, build
+from comms import fw_update as fu
 from comms import protocol as P
 from comms.protocol import Axis, Cmd
 
@@ -63,6 +70,7 @@ struct Mount : Stops {
             printf("\n");
         };
         setup();
+        _fw_teensy.restarts = [this] { printf("%.3f %d RESTART\n", g_now, Rig::turning()); };
         look(); zoom.look();
     }
     EndStops &end(char c) { return c == 'z' ? zoom : *this; }
@@ -118,12 +126,16 @@ class Mount:
                 self.lost.append((a, b))
                 continue
             _, turning, data = line.split()
+            if data == "RESTART":
+                said.append((data, None, int(turning)))
+                continue
             pkt = P.parse_packet(bytes.fromhex(data))
             assert pkt.cmd != Cmd.NACK, f"{self.name}: a command is refused: {P.decode_nack(pkt.payload)}"
             if pkt.cmd == Cmd.ACK:
                 continue
             decode = {Cmd.CONFIG_REPORT: P.decode_config_report, Cmd.LIMITS_FOUND: P.decode_limits_found, Cmd.FIND_RUN: P.decode_find_run,
-                      Cmd.STATE_REPORT: P.decode_state_report, Cmd.HOME_COMPLETE: P.decode_home_complete}.get(pkt.cmd, bytes)
+                      Cmd.STATE_REPORT: P.decode_state_report, Cmd.HOME_COMPLETE: P.decode_home_complete,
+                      Cmd.SUBJECT_LIST: P.decode_subject_list, Cmd.FW_STATE: lambda p: (pkt.mount_id, p[3], p[4])}.get(pkt.cmd, bytes)
             said.append((pkt.cmd, decode(pkt.payload), int(turning)))
         return said
 
@@ -292,7 +304,34 @@ def check_stop(exe, who):
     assert not state.slider_max_steps, f"{who}: and after a power cut the limits are back: {state}"
 
 
-CHECKS = [("settings", check_settings), ("a find", check_find), ("none", check_none), ("E-STOP", check_stop)]
+def check_update(exe, who):
+    m = Mount(exe, "update", slider=3000)
+    kind, name = (6, b"teensyts3") if who == LIB_NAME["ts3"] else (5, b"teensy")
+    d = bytes(5000) + b"PTSFW1|" + name + b"|9|Dec 25 2026|01:02:03|" + bytes(4000)
+    begin = struct.pack(">BBHBHI", fu.OP_BEGIN, 0, 5, kind, 9, len(d)) + hashlib.sha256(d).digest() + bytes(fu.TAG_LEN)
+    sent = [(Cmd.FW_CTRL, begin)] + [
+        (Cmd.FW_DATA, struct.pack(">BHHB", 0, 5, at // fu.BLOCK, i) + d[at:at + fu.BLOCK][i * fu.PIECE:(i + 1) * fu.PIECE])
+        for at in range(0, len(d), fu.BLOCK) for i in range(-(-len(d[at:at + fu.BLOCK]) // fu.PIECE))]
+    go = (Cmd.FW_CTRL, struct.pack(">BBH", fu.OP_GO, 0, 5))
+    wire = lambda *what, by=0xFF: [P.build_packet(by, cmd, p) for cmd, p in what]
+    said = m.on(*wire(*sent, go, by=CAM), "run 0.5")
+    assert not said, f"{who}: what comes with the mount's number is taken for firmware: {said}"
+    said = m.on(P.pkt_move_rel(CAM, 0, 0, 9000, 0, 4), "run 0.3", *wire(*sent), "run 0.2", *wire(go), "run 0.2", "stands 60",
+                "run 1", *wire(go), "run 1")
+    assert {s[0] for c, s, _ in said if c == Cmd.FW_STATE} == {0xFF}, f"{who}: {said}"
+    said = [(c if c == "RESTART" else s[1:], turning) for c, s, turning in said if c in (Cmd.FW_STATE, "RESTART")]
+    held = ((fu.ST_READY, fu.WHY_MOVING), 1)
+    assert held in said, f"{who}: told to restart while the slider drives, it says {said}"
+    moving = said.index(held)
+    assert ((fu.ST_TAKING, 0), 1) in said[:moving] and said[moving + 1:] == [((fu.ST_RESTARTING, 0), 0), ("RESTART", 0)], \
+        f"{who}: an update while the slider drives: {said}"
+    m.on(P.pkt_set_orientation(CAM, False, False, True, look_at_mode=True), "run 0.2")
+    ping = P.pkt_ping(CAM), "run 0.2"
+    lists = [d for c, d, _ in m.on(*ping, *ping, *ping) if c == Cmd.SUBJECT_LIST]
+    assert len(lists) == 1 and not any(r.valid for r in lists[0]), f"{who}: after a start it tells of its subjects: {lists}"
+
+
+CHECKS = [("settings", check_settings), ("a find", check_find), ("none", check_none), ("E-STOP", check_stop), ("an update", check_update)]
 try:
     with ThreadPoolExecutor(2) as pool:
         exe = dict(zip(LIBS, pool.map(lambda lib: build(TMP, "program", MAIN, "-I", str(TMP / f"core-{lib}"), lib=lib), LIBS)))
@@ -304,5 +343,6 @@ try:
 finally:
     shutil.rmtree(TMP, ignore_errors=True)
 print("   the main program itself: settings and limits outlive a power cut, every run at an\n"
-      "   end stop reaches the app, and what comes to nothing leaves nothing behind")
+      "   end stop reaches the app, what comes to nothing leaves nothing behind, and new\n"
+      "   firmware waits for the mount to stand still")
 print("\nALL CHECKS PASSED")

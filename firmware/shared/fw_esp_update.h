@@ -75,16 +75,16 @@ public:
     // Every byte is what was sent.  Whether they make a firmware the bootloader will
     // start is arm()'s to find out: reading all of it takes a while, and by then the
     // mount stands still.
-    bool finish() override {
+    uint8_t finish() override {
         _close();
         Serial.println("[UPDATE] all of it is here: waiting to be told to restart");
-        return true;
+        return FW_WHY_OK;
     }
 
-    bool arm() override {
+    uint8_t arm() override {
         const esp_err_t e = esp_ota_set_boot_partition(_spare);
         Serial.printf("[UPDATE] restarting on it: %s\n", esp_err_to_name(e));
-        return e == ESP_OK;
+        return e == ESP_OK ? FW_WHY_OK : FW_WHY_DAMAGED;
     }
 
     void drop() override    { _close(); free(_buf); _buf = nullptr; }

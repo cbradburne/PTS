@@ -50,6 +50,7 @@
 #include "../shared/crash_report.h"
 #include "../shared/cam_cmd_queue.h" // camera commands: one write out, newest value wins
 #include "../shared/fw_esp_update.h" // which firmware this is, and taking a new one
+#include "../shared/fw_relay.h"     // passing one on to the Teensy
 #include "../shared/on_air.h"       // which cameras are on air, in the hub's own ping
 // What a wireless update must be signed with.  Not needed for anything else here:
 // see shared/ap_secret.h.example.
@@ -567,6 +568,7 @@ static uint32_t _last_hub_rx_ms      = 0;
 static volatile uint32_t _last_espnow_tx_ok_ms = 0;
 static bool     _watchdog_fired      = false;
 static uint32_t _last_teensy_st_ms   = 0;
+static uint32_t _teensy_heard_ms     = 0;    // anything from it; the one above is also the probe's
 // When a client last asked for a position.  The unsolicited 5 Hz stream is
 // filtered out; an explicit request still gets answered.
 static uint32_t _last_getpos_ms      = 0;
@@ -1902,16 +1904,35 @@ static uint8_t fw_why_not_begin() {
 
 // The Teensy keeps its positions through a restart of this board, but nothing
 // reaches it for some seconds: not in the middle of a move, or between two of a run.
-static uint8_t fw_why_not_go() {
+// The last word of a Teensy that has gone silent does not count: it may never say another.
+static uint8_t mount_why_not_go() {
     if (_setup_active || _pair_active) return FW_WHY_NOT_NOW;
-    const bool still = _ms.state == STATE_IDLE || _ms.state == STATE_ERROR;
+    const bool still = _ms.state == STATE_IDLE || _ms.state == STATE_ERROR ||
+                       clock_silent(millis(), _teensy_heard_ms, 5000);
     return still && !_run_active && !_prun.active ? FW_WHY_OK : FW_WHY_MOVING;
 }
+static bool fw_passing_on();                 // firmware for the Teensy, just below
+static uint8_t fw_why_not_go() { return fw_passing_on() ? FW_WHY_BUSY : mount_why_not_go(); }
 
 static FwEsp    _fw_esp(fw_why_not_begin, fw_why_not_go, [](const uint8_t *p, uint8_t n) {
     send_to_hub(CMD_FW_STATE, p, n);
 });
 static FwUpdate _fw_update(_fw_esp, FW_KIND_AMOLED, AP_PASSWORD, "PTSFW1|amoled|");
+
+// The Teensy has no radio.  New firmware for it goes through here, and down the wire
+// (shared/fw_relay.h).
+struct FwWire : FwRelayBoard {
+    void to_teensy(uint8_t cmd, const uint8_t *p, uint8_t n) override {
+        uint8_t buf[PKT_BUF_SIZE + 4];
+        Serial1.write(buf, build_packet(buf, MOUNT_WIRE, ++_tx_seq, (CmdType)cmd, p, n));
+    }
+    void    say(const uint8_t *p, uint8_t n) override   { send_to_hub(CMD_FW_STATE, p, n); }
+    uint8_t why_not_go() override                       { return mount_why_not_go(); }
+    void    number(uint8_t out[FW_NUMBER_LEN]) override { _fw_esp.number(out); }
+};
+static FwWire  _fw_wire;
+static FwRelay _fw_relay(_fw_wire, AP_PASSWORD);
+static bool fw_passing_on() { return _fw_relay.busy(); }
 
 // Drain the RF window and report it, then start a fresh one.  Swapped under the
 // same lock the callback writes with: a min taken from this window against a
@@ -2116,7 +2137,7 @@ static void send_health(bool anomaly) {
                             &t.cam_fail_code, &t.cam_slowest_ms);
     encode_health_bridge_tail(p + 24, &t);
     const FwInfo fw = fw_info_now(FW_KIND_AMOLED, FW_VERSION_AMOLED, FW_BUILT,
-                                  _fw_esp.flags(_fw_update.on_trial()));
+                                  _fw_esp.flags(_fw_update.on_trial()) | FW_FLAG_PASSES_ON);
     encode_fw_info(p + 24 + HEALTH_BRIDGE_TAIL_LEN, &fw);
     send_to_hub(CMD_HEALTH, p, sizeof(p));   // no-op while unpaired (send_to_hub guards)
     _health_last_ms     = millis();
@@ -2418,12 +2439,16 @@ static void handle_hub_packet(const ParsedPacket &pkt) {
     _last_hub_rx_ms = millis();
     if (pkt.cmd == CMD_JOG) _last_jog_fwd_ms = _last_hub_rx_ms;  // health-send deferral
     if (pkt.cmd == CMD_GET_POSITION) _last_getpos_ms = _last_hub_rx_ms;
-    // New firmware for this board.  Not ACKed: hundreds of pieces a second, and the
-    // CMD_FW_STATE that answers them says more than an ACK would.
+    // New firmware for this board, or for the Teensy behind it.  Not ACKed: hundreds of
+    // pieces a second, and the CMD_FW_STATE that answers them says more than an ACK would.
     if (pkt.cmd == CMD_FW_CTRL || pkt.cmd == CMD_FW_DATA) {
-        if (pkt.mount_id != _mount_id) return;
-        if (pkt.cmd == CMD_FW_CTRL) _fw_update.on_ctrl(pkt.payload, pkt.payload_len, millis());
-        else                        _fw_update.on_data(pkt.payload, pkt.payload_len, millis());
+        if (pkt.mount_id != _mount_id || pkt.payload_len < 2) return;
+        const bool ctrl = pkt.cmd == CMD_FW_CTRL;
+        const bool on   = pkt.payload[ctrl ? 1 : 0] == FW_TARGET_TEENSY;
+        if (on && ctrl) _fw_relay.on_ctrl(pkt.payload, pkt.payload_len, millis());
+        else if (on)    _fw_relay.on_data(pkt.payload, pkt.payload_len);
+        else if (ctrl)  _fw_update.on_ctrl(pkt.payload, pkt.payload_len, millis());
+        else            _fw_update.on_data(pkt.payload, pkt.payload_len, millis());
         return;
     }
     // The hub's own ping says which cameras are on air, behind the time.
@@ -2641,6 +2666,11 @@ static bool teensy_frame_worth_sending(const ParsedPacket &pkt) {
 }
 
 static void handle_teensy_packet(const ParsedPacket &pkt) {
+    _teensy_heard_ms = millis();
+    if (pkt.cmd == CMD_FW_STATE) {               // how its own update stands
+        _fw_relay.on_state(pkt.payload, pkt.payload_len, millis());
+        return;
+    }
     if (pkt.cmd == CMD_STATUS && pkt.payload_len >= 2) {
         _last_teensy_st_ms = millis();
         _last_heartbeat_ms = millis();
@@ -4271,7 +4301,9 @@ void setup() {
     else
         Serial.println("\n=== esp_mount_amoled175  UNPAIRED — SETUP will open ===");
 
-    // Teensy UART
+    // Teensy UART.  With room for what is on its way out, or loop() would stand still
+    // while the wire takes a piece of firmware.
+    Serial1.setTxBufferSize(512);
     Serial1.begin(TEENSY_BAUD, SERIAL_8N1, TEENSY_RX, TEENSY_TX);
 
     // Touch — library init (handles reset sequence + I2C)
@@ -4443,6 +4475,7 @@ void setup() {
     esp_task_wdt_add(NULL);
 
     _fw_update.start(_fw_esp.first_run(), millis());
+    _fw_relay.start();
 
     delay(100);
     send_status_heartbeat();
@@ -4764,6 +4797,7 @@ void loop() {
     // ── Hub connection state ─────────────────────────────────────────────
     bool hub_ok = !clock_silent(millis(), _last_hub_rx_ms, HUB_TIMEOUT_MS - 1);
     _fw_update.poll(millis(), hub_ok);
+    _fw_relay.poll(millis());
     // Contact restored — hand back the full quota, so a mount that recovers
     // and is later isolated again gets to retry rather than staying passive
     // because of an outage hours ago.
@@ -4967,11 +5001,14 @@ void loop() {
     // ── RSSI label refresh (every 2 s) ───────────────────────────────────
     if (_lbl_rssi && (now - _last_rssi_update_ms >= 2000)) {
         _last_rssi_update_ms = now;
-        const uint8_t fwst = _fw_update.state();
+        const bool    own  = _fw_update.state() != FW_ST_IDLE;
+        const uint8_t fwst = own ? _fw_update.state()   : _fw_relay.state();
+        const int     done = own ? _fw_update.percent() : _fw_relay.percent();
         if (fwst != FW_ST_IDLE) {
-            // The same line, for as long as an update is under way.
-            char b[28];
-            if (fwst == FW_ST_TAKING) snprintf(b, sizeof(b), "UPDATE %d%%", _fw_update.percent());
+            // The same line, for as long as an update is under way: this board's, or its
+            // Teensy's.
+            char b[28] = "UPDATE";
+            if (done >= 0) snprintf(b, sizeof(b), "UPDATE %d%%", done);
             lv_label_set_text(_lbl_rssi, fwst == FW_ST_TAKING   ? b
                                        : fwst == FW_ST_ON_TRIAL ? "NEW VERSION"
                                                                 : "UPDATE READY");

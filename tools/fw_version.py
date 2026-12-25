@@ -20,9 +20,9 @@ made of is written down with its number (tools/fw_made_of.json), and
 tools/test_fw_versions.py fails while the two do not match.  Comments and layout do
 not count: they are not in the board.
 
-What a firmware is made of: its own folder, every header it reaches from there, and
-the libraries it uses.  Not this version list itself, and not ap_secret.h, which is
-each machine's own.
+What a firmware is made of: its own folder, every header it reaches from there, the
+libraries it uses, and for a Teensy's the linker's script for a wireless one.  Not
+the version list itself, and not ap_secret.h, which is each machine's own.
 """
 from __future__ import annotations
 
@@ -50,6 +50,7 @@ SKETCHES = {
 VERSIONS = "firmware/shared/fw_versions.h"
 MADE_OF  = "tools/fw_made_of.json"
 NOT_COUNTED = {"fw_versions.h", "ap_secret.h"}
+PLACE_LD    = "firmware/shared/teensy41_place.ld"      # tools/build.sh hands it to the linker
 CODE = {".ino", ".h", ".hpp", ".c", ".cpp", ".S", ".inl"}
 
 # A string (raw ones included, which is where the web app lives), a character, or a
@@ -123,6 +124,8 @@ def made_of(name: str, root: Path = REPO) -> dict[str, str]:
     if (sketch / "src").is_dir():
         todo += sorted(p for p in (sketch / "src").rglob("*") if p.suffix in CODE)
     out: dict[str, str] = {}
+    if "teensy" in name:
+        out[PLACE_LD] = _digest(code_only((root / PLACE_LD).read_text(encoding="utf-8")).encode())
     seen: set[Path] = set()
     want_libs: list[str] = []
     while todo:

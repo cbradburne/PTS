@@ -15,9 +15,10 @@ clock is simulated, so an update of a minute takes a second.
      somebody at its screen, another app, and an overheard BEGIN played again
   6. damage, a flash that will not take it, a file without its mark: never READY
   7. the link lost in the middle: forgotten after a minute, and it can begin again
-  8. the restart: only when told, never while it moves, and its last word gets out
+  8. the restart: only when told, never while it moves, and its last word gets out, also
+     from a board that takes seconds to write it first
   9. on trial: kept when the app has heard it or after a minute in touch, back to the
-     old one otherwise
+     old one otherwise, but not in the middle of a move
  10. the same across the 49.7-day wrap of the clock
  11. the file: what it is, and what it is not
 
@@ -37,7 +38,7 @@ sys.path.insert(0, str(REPO / "pc_app"))
 sys.path.insert(0, str(REPO / "tools"))
 from comms import fw_update as fu                                     # noqa: E402
 from comms.protocol import Cmd                                        # noqa: E402
-from fw_sim import (AMOLED, ARMED, BACK, BAD_IMAGE, BAD_WRITE, C, DROPS, KEPT, NOT_BEGIN, NOT_GO,  # noqa: E402
+from fw_sim import (AMOLED, ARMED, BACK, BAD_ARM, BAD_IMAGE, BAD_WRITE, C, DROPS, KEPT, NOT_BEGIN, NOT_GO,  # noqa: E402
                     PASSWORD, PERCENT, REFUSE_BEGIN, RESTARTS, SIZE, SPACE, STATE, TMP, WRITES,
                     Board, Link, made, sealed)
 
@@ -88,12 +89,21 @@ for prefix, ours in (("FW_OP_", "OP_"), ("FW_ST_", "ST_"), ("FW_WHY_", "WHY_")):
     theirs = {k[len(prefix):]: v for k, v in defs.items() if k.startswith(prefix)}
     mine   = {k[len(ours):]: v for k, v in vars(fu).items() if k.startswith(ours) and isinstance(v, int)}
     assert theirs == mine and theirs, (prefix, theirs, mine)
-assert set(fu.WHY_TEXT) == set(range(1, 13)), "a reason without words"
+assert set(fu.WHY_TEXT) == {v for k, v in defs.items() if k.startswith("FW_WHY_") and v}, "a reason without words"
 assert (defs["FW_PIECE"], defs["FW_BLOCK"], defs["FW_STATE_LEN"], defs["FW_NUMBER_LEN"],
         defs["FW_TAG_LEN"], defs["FW_KEY_ROUNDS"]) == \
        (fu.PIECE, fu.BLOCK, fu.STATE_LEN, fu.NUMBER_LEN, fu.TAG_LEN, fu.KEY_ROUNDS)
 assert f'"{fu.KEY_SALT.decode()}"' in HEADER
-print("   ops, states, reasons, sizes, salt and rounds   OK")
+assert (defs["FW_TARGET_SELF"], defs["FW_TARGET_TEENSY"]) == (fu.FOR_ITSELF, fu.FOR_TEENSY)
+places = (REPO / "firmware/shared/fw_places.h").read_text(encoding="utf-8")
+assert int(re.search(r"#define FW_PLACE_SIZE +(0x[0-9A-F]+)UL", places)[1], 16) == fu.TEENSY_PLACE and \
+    "#define FW_PLACE_AT(n)   (0x60000000UL + " in places, "the app looks for a Teensy's firmware in another place"
+for mine, theirs in ((0, 1), (1, 0)):                    # a mount's two boards have one address
+    s = fu.FwSend(fu.FwImage.of(made(5000), "amoled"), b"k" * 32, 7, target=mine)
+    s.poll(0.0)
+    s.on_state(bytes([theirs]) + bytes(19), 0.1); assert s.phase == fu.ASKING, "it listens to the other board"
+    s.on_state(bytes([mine]) + bytes(19), 0.2);   assert s.phase != fu.ASKING
+print("   ops, states, reasons, targets, sizes, places, salt and rounds   OK")
 
 
 print("\n3. a round screen's firmware, over a clean link:")
@@ -164,6 +174,10 @@ for i in [4, 5, 8, 11, 42, 43, 58]:
     p = bytearray(s._make_begin(number)); p[i] ^= 1
     b.take(Cmd.FW_CTRL, bytes(p), 1)
     assert b.get(STATE) == fu.ST_IDLE, f"byte {i} of BEGIN changed, and it was taken"
+# A Teensy has no password: its round screen has looked.  All the rest it looks at itself.
+b = Board(password=None); s = fu.FwSend(SMALL, fu.key_of("whatever")); run(s, Link(b), lambda: s.phase == fu.READY)
+assert b.flash() == SMALL.data
+refused(fu.WHY_SIZE, board=Board(password=None), before=lambda b: b.set(SPACE, 100_000))
 # Two apps: the second is told, and may take over once the first has gone quiet.
 b = Board(); link = Link(b); one = fu.FwSend(SMALL, KEY, 1)
 ms = run(one, link, lambda: one.fraction > 0.3)
@@ -265,8 +279,26 @@ b = Board(); b.take(Cmd.FW_CTRL, bytes([fu.OP_ASK, 0, 0, 1]), 0); b.said.clear()
 s = fu.FwSend(SMALL, KEY); link = Link(b); ms = run(s, link, lambda: s.phase == fu.READY)
 b.take(Cmd.FW_CTRL, bytes([fu.OP_GO, 0]) + s.session.to_bytes(2, "big"), ms)
 assert b.said[-1][3] == fu.ST_RESTARTING
-b.step(ms + 250); assert b.get(RESTARTS) == 0, "it restarted before its answer was on the air"
-b.step(ms + 400); assert b.get(RESTARTS) == 1
+b.step(ms + 100)                                        # the last block is written by now
+b.step(ms + 390); assert b.get(RESTARTS) == 0, "it restarted before its answer was on the air"
+b.step(ms + 401); assert b.get(RESTARTS) == 1
+# A Teensy writes all of it first, for seconds: its answer comes after that, and still leaves.
+b = Board(); b.ARM_MS = 2500; s = fu.FwSend(SMALL, KEY); link = Link(b); ms = run(s, link, lambda: s.phase == fu.READY)
+s.go(ms / 1000); link.sent.clear(); said = None
+for k in range(ms, ms + 6000):
+    for cmd, p in s.poll(k / 1000): link.send(cmd, p, k)
+    link.step(k, lambda x: s.on_state(x, k / 1000))
+    if s.phase == fu.GOING and said is None: said = k
+    if b.get(RESTARTS): break
+assert said and said - ms < 2700 and k - ms > 2750, f"told after {said and said - ms} ms, gone after {k - ms}"
+assert b.get(ARMED) == 1 and len(link.sent) >= 2, "a GO that came while it was writing had it write again"
+# It could not be written: it says why, and goes on with what it has.
+b = Board(); b.set(BAD_ARM, fu.WHY_FLASH); s = fu.FwSend(SMALL, KEY); link = Link(b)
+ms = run(s, link, lambda: s.phase == fu.READY); s.go(ms / 1000)
+ms = run(s, link, lambda: s.phase == fu.FAILED, ms=ms, limit_s=5)
+assert s.error == fu.WHY_TEXT[fu.WHY_FLASH] and b.get(STATE) == fu.ST_IDLE and b.get(DROPS) >= 1, s.error
+for k in range(ms, ms + 2000, 10): b.step(k)
+assert b.get(RESTARTS) == 0
 # That word is lost: the board is silent, and then it is there again, on trial.
 for back_after in (3000, None):
     b = Board(); s = fu.FwSend(SMALL, KEY); link = Link(b)
@@ -310,6 +342,13 @@ kept, back = trial(lambda t: False);                 assert kept is None and bac
 kept, back = trial(lambda t: t % 50 > 1);            assert kept is None and back and 180 <= back <= 181, \
     f"touch that comes and goes was taken for a minute of it: {kept}"
 kept, back = trial(lambda t: t > 100);               assert 160 <= kept <= 161 and back is None, (kept, back)
+# Somebody is driving the mount with a phone when the three minutes are over: not now.
+b = Board(trial=True); b.touch = False
+for k in range(0, 260_000, 100):
+    b.set(NOT_GO, fu.WHY_MOVING if k < 250_000 else fu.WHY_NOT_NOW)
+    b.step(k)
+    if b.get(BACK): break
+assert k == 250_000, f"it went back {k / 1000:.0f} s after its start, in the middle of a move"
 b = Board(trial=True)
 s = fu.FwSend(SMALL, KEY); run(s, Link(b), lambda: s.phase == fu.FAILED, limit_s=5)
 assert s.error == fu.WHY_TEXT[fu.WHY_ON_TRIAL] and b.get(WRITES) == 0, \
@@ -358,6 +397,33 @@ try:
     fu.FwImage.read(Path(TMP) / "none.bin", "amoled")
 except fu.ImageError as e:
     assert "no built firmware" in str(e)
+# A Teensy's is a .hex, linked for one place in its flash.
+good = made(170_000, "teensyts3-2", version=7)
+img = fu.FwImage.of(good, "teensyts3-2")
+assert (img.kind, img.version, img.place, img.target) == (6, 7, 2, "teensyts3")
+assert len(img.data) == 167 * 1024 and img.data[:4] == b"FCFB" and img.data[170_000:] == b"\xFF" * (167 * 1024 - 170_000)
+assert img.image == img.sha256[:4], "it would not know its own firmware again"
+lines = good.split(b"\r\n")
+def changed(at, new): return b"\r\n".join(lines[:at] + new + lines[at + 1:])
+for what, data, target, words in [
+        ("one for the other place", good,                          "teensyts3-1", "built for another place"),
+        ("one for the cable",   made(170_000, "teensyts3-0"),      "teensyts3-1", "built for another place"),
+        ("the other library's", good,                              "teensy-2",    "is the firmware for teensyts3, not for teensy"),
+        ("half of one",         good[:200_000 - 200_000 % 45],     "teensyts3-2", "damaged"),
+        ("one without its end", b"\r\n".join(lines[:-2]),          "teensyts3-2", "not all there"),
+        ("a bit flipped",       changed(77, [lines[77][:20] + (b"0" if lines[77][20:21] != b"0" else b"1") + lines[77][21:]]),
+                                                                   "teensyts3-2", "damaged"),
+        ("an ESP32's",          made(50_000),                      "teensyts3-2", "not a Teensy's firmware"),
+        ("a text",              b"hello\nthere\n",                 "teensyts3-2", "not a Teensy's firmware"),
+        ("a big one",           made(1_100_000, "teensyts3-2"),    "teensyts3-2", "too big"),
+        ("another chip's",      made(170_000, "teensyts3-2").replace(lines[1], b":10000000" + b"00" * 16 + b"F0", 1),
+                                                                   "teensyts3-2", "not a Teensy 4.1's")]:
+    try:
+        fu.FwImage.of(data, target)
+    except fu.ImageError as e:
+        assert words in str(e), (what, e)
+    else:
+        raise AssertionError(f"{what} was taken for a Teensy's firmware")
 img = fu.FwImage.of(made(50_000, version=12), "amoled")
 assert (img.kind, img.version, img.built, img.target) == (4, 12, "Dec 25 2026 01:02:03", "amoled")
 shared = Path(TMP) / "shared"; shared.mkdir()
