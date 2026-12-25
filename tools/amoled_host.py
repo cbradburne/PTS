@@ -11,7 +11,7 @@ glass and the finger on it are stand-ins, and the clock is a fake one.
 play() gives it a script to act out: a C++ function plan(), with CHECK(what must be so,
 "what is wrong when it is not") in it.  It starts as camera 2, or once for each of the
 numbers asked for (0 is a mount that has none yet); _mount_id tells the script which.
-Used by tools/test_amoled_ring.py and tools/test_amoled_setup.py.
+Used by tools/test_amoled_ring.py, test_amoled_dots.py and test_amoled_setup.py.
 """
 import concurrent.futures
 import math

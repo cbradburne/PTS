@@ -56,10 +56,10 @@
   }
  },
  "amoled": {
-  "version": 2,
+  "version": 3,
   "made_of": {
    "firmware/esp_mount_amoled175/ble_camera.h": "4d1565ecf2a6dba5",
-   "firmware/esp_mount_amoled175/esp_mount_amoled175.ino": "c256d59265503ffb",
+   "firmware/esp_mount_amoled175/esp_mount_amoled175.ino": "d84678bf76756878",
    "firmware/esp_mount_amoled175/lv_conf.h": "95b20d0de425685d",
    "firmware/esp_mount_amoled175/status_ring.h": "8253a6094f8a09d1",
    "firmware/esp_mount_amoled175/ui_types.h": "e00a20eb3ab8ac3d",

@@ -7,7 +7,7 @@ slot on the site fills itself in (no HTML edits needed):
 |---|---|
 | `hero.jpg` | Hero — the rig in production (landing page) |
 | `mount-pole.jpg` | Mounts — head on a clamp, built without the slider |
-| `mount-home.svg` | Mounts — the round AMOLED status screen |
+| `mount-home.png` | Mounts — the round AMOLED status screen |
 | `hub-home.png` | Hub — the 7" touchscreen home screen |
 | `phone-landscape.png` | Hub — the web app on a phone |
 | `lookat-move.mp4` | Look-at — a move mid-travel (video, with `.jpg` poster) |
@@ -21,7 +21,8 @@ Landscape ~1600px wide works best; JPG for photos, PNG for screenshots.
 
 The hub display's screens (`hub-*.png`) are its own UI, drawn on a Mac by
 `firmware/esp32_display_p4/host/render.sh` (1024 × 600, into
-`.build/p4-host/shots/`): re-render and copy them after a UI change.
+`.build/p4-host/shots/`): re-render and copy them after a UI change. The mounts'
+round screens (`mount-*.png`) come from `python3 tools/amoled_host.py <folder>`.
 
 ## Video
 
@@ -50,7 +51,7 @@ So far:
 | File | Where it appears |
 |---|---|
 | `rig-overview.jpg` | Getting started — a whole rig |
-| `mount-home.svg` | The mounts — round AMOLED status screen |
+| `mount-home.png` | The mounts — round AMOLED status screen |
 | `mount-level.svg` | The mounts — spirit-level screen |
 | `mount-setup.png` | The mounts + Pairing — Setup screen |
 | `mount-number.png` | Pairing — the number pad behind Setup's camera button |

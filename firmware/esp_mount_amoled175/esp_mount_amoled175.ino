@@ -1149,11 +1149,15 @@ static lv_color_t _col_accent;
 #define RING_PREVIEW    RingLook{ 0x00E05A, 13 }   // on preview — bright green
 #define RING_PROGRAM    RingLook{ 0xFF1A1A, 22 }   // on air — bright red
 
-// Slot colours
-#define COL_SLOT_EMPTY  lv_color_hex(0x1A1A1A)
-#define COL_SLOT_OCC    lv_color_hex(0x761100)
-#define COL_SLOT_AT     lv_color_hex(0x2E7D32)
-#define COL_SLOT_TGT    lv_color_hex(0xA2A500)
+// The ten slots' dots, as on every other screen: a white ring, a shot is stored here;
+// filled, the camera is there (green) or on its way (yellow).  Red is for on air.
+enum : uint8_t { SLOT_EMPTY, SLOT_STORED, SLOT_GOING, SLOT_THERE };
+static const struct { uint32_t fill, edge; uint8_t edge_w; } SLOT_LOOK[] = {
+    { 0x1A1A1A, 0x383838, 1 },      // SLOT_EMPTY
+    { 0x1A1A1A, 0xC3CED4, 3 },      // SLOT_STORED: the PC app's BORDER_STORED
+    { 0xA2A500, 0x383838, 1 },      // SLOT_GOING
+    { 0x2E7D32, 0x383838, 1 },      // SLOT_THERE
+};
 
 // ---------------------------------------------------------------------------
 // UI objects — main screen
@@ -4089,10 +4093,10 @@ static void ui_build() {
         lv_obj_set_size(circle, dia, dia);
         lv_obj_set_pos(circle, cx - dia / 2, cy - dia / 2);
         lv_obj_set_style_radius(circle, LV_RADIUS_CIRCLE, 0);
-        lv_obj_set_style_bg_color(circle, COL_SLOT_EMPTY, 0);
+        lv_obj_set_style_bg_color(circle, lv_color_hex(SLOT_LOOK[SLOT_EMPTY].fill), 0);
         lv_obj_set_style_bg_opa(circle, LV_OPA_COVER, 0);
-        lv_obj_set_style_border_color(circle, lv_color_hex(0x383838), 0);
-        lv_obj_set_style_border_width(circle, 1, 0);
+        lv_obj_set_style_border_color(circle, lv_color_hex(SLOT_LOOK[SLOT_EMPTY].edge), 0);
+        lv_obj_set_style_border_width(circle, SLOT_LOOK[SLOT_EMPTY].edge_w, 0);
         lv_obj_set_style_pad_all(circle, 0, 0);
         lv_obj_remove_flag(circle, (lv_obj_flag_t)(LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE));
 
@@ -4175,33 +4179,22 @@ static void ui_update() {
     update_arc_strip(&_sl_strip, _ms.sl_preset);
 
     /* Slot circles */
-    bool la_mode = (_ms.flags & FLAG_LOOK_AT_MODE) != 0;
+    // On a look-at mount the first eight are its subjects, and the last two nothing.
+    const bool la_mode = _ms.flags & FLAG_LOOK_AT_MODE;
     for (int i = 0; i < 10; i++) {
-        uint16_t bit = (uint16_t)(1 << i);
-        lv_color_t col;
-        bool is_active = la_mode ? (i < 8 && i == (int)_ms.active_la_subject)
-                                 : !!(_ms.slot_at & bit);
-        if ((_ms.target_slot == i) && (_ms.state == STATE_MOVING_TO_POS))
-            col = COL_SLOT_TGT;
-        else if (is_active)
-            col = COL_SLOT_AT;
-        else if ((_ms.slot_occupied & bit) && !(la_mode && i >= 8))
-            col = COL_SLOT_OCC;
-        else
-            col = COL_SLOT_EMPTY;
-        static lv_color_t s_slot[10];
-        static bool       s_slot_valid = false;
-        static uint16_t   s_slot_occ   = 0xFFFF;
-        if (!s_slot_valid || !lv_color_eq(col, s_slot[i])) {
-            lv_obj_set_style_bg_color(_slot_obj[i], col, 0);
-            s_slot[i] = col;
-        }
-        if (((s_slot_occ ^ _ms.slot_occupied) & bit) || !s_slot_valid) {
-            lv_obj_t *nlbl = lv_obj_get_child(_slot_obj[i], 0);
-            if (nlbl) lv_obj_set_style_text_color(nlbl,
-                (_ms.slot_occupied & bit) ? COL_TEXT : COL_DIM, 0);
-        }
-        if (i == 9) { s_slot_valid = true; s_slot_occ = _ms.slot_occupied; }
+        const bool stored = (_ms.slot_occupied >> i & 1) && !(la_mode && i >= 8);
+        const bool there  = la_mode ? i < 8 && i == _ms.active_la_subject
+                                    : stored && (_ms.slot_at >> i & 1);
+        const uint8_t look = i == _ms.target_slot && _ms.state == STATE_MOVING_TO_POS ? SLOT_GOING
+                           : there ? SLOT_THERE : stored ? SLOT_STORED : SLOT_EMPTY;
+        static uint8_t s_look[10] = {};             // they are built as SLOT_EMPTY
+        if (look == s_look[i]) continue;            // only what has changed is drawn again
+        s_look[i] = look;
+        lv_obj_set_style_bg_color(_slot_obj[i], lv_color_hex(SLOT_LOOK[look].fill), 0);
+        lv_obj_set_style_border_color(_slot_obj[i], lv_color_hex(SLOT_LOOK[look].edge), 0);
+        lv_obj_set_style_border_width(_slot_obj[i], SLOT_LOOK[look].edge_w, 0);
+        lv_obj_set_style_text_color(lv_obj_get_child(_slot_obj[i], 0),
+                                    look == SLOT_EMPTY ? COL_DIM : COL_TEXT, 0);
     }
 }
 

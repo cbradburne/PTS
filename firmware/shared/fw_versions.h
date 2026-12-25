@@ -56,12 +56,14 @@
 #define FW_VERSION_SAT        4
 
 // ── amoled ──────────────────────────────────────────────────────────────────
+//   3  2026-12-25  Stored positions have a white ring, no longer a red dot. Red is left
+//                  to the camera on air.
 //   2  2026-12-25  Passes new versions on to the Teensy behind it. One on trial waits
 //                  for the end of a move before it goes back to the one before.
 //   1  2026-12-25  Says which version it runs, and takes new ones without a cable. The
 //                  ring is red on air and green on preview. Camera numbers up to 20,
 //                  from a number pad in SETUP.
-#define FW_VERSION_AMOLED     2
+#define FW_VERSION_AMOLED     3
 
 // ── teensy ──────────────────────────────────────────────────────────────────
 //   3  2026-12-25  A pan, tilt or zoom arrow in the PC app no longer stops a slider
