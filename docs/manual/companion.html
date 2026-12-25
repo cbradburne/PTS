@@ -188,13 +188,13 @@
     <table>
       <tr><th style="width:14%">Value</th><th>Meaning</th><th>Typical colour</th></tr>
       <tr><td>0</td><td>Empty — nothing stored here</td><td>dark</td></tr>
-      <tr><td>1</td><td>Occupied — stored, mount elsewhere</td><td>red</td></tr>
+      <tr><td>1</td><td>Occupied — stored, mount elsewhere</td><td>white</td></tr>
       <tr><td>2</td><td>Moving — mount is on its way here</td><td>amber</td></tr>
       <tr><td>3</td><td>At — mount is here</td><td>green</td></tr>
     </table>
     <p>It is the same stored / moving-to / arrived picture the hub display and the
-    web app show, and because it arrives as one message a button can never be caught
-    half-updated.</p>
+    web app show, where red is left to the camera on air. Because it arrives as one
+    message, a button can never be caught half-updated.</p>
     <p>A mount with no slider reports <code>speed/sl</code> as <strong>0</strong> —
     no preset ever uses 0 — so a button can hide or grey itself rather than showing
     a speed for an axis that cannot move. The hub also ignores
@@ -230,7 +230,7 @@
     on camera 1, and the button colours itself from the feedback:</p>
     <ul>
       <li>Press action: <code>/pts/cam/1/goto</code>, int <code>7</code></li>
-      <li>Feedback on <code>/pts/cam/1/slot/7/state</code> = <code>1</code> → red
+      <li>Feedback on <code>/pts/cam/1/slot/7/state</code> = <code>1</code> → white
       (stored)</li>
       <li>Same address = <code>2</code> → amber (on its way)</li>
       <li>Same address = <code>3</code> → green (arrived)</li>

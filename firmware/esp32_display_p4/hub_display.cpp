@@ -146,19 +146,20 @@ static const uint32_t C_CAM_BG[5] = {
 #define C_ARC_ACCENT  0x00AEEF
 #define C_ARC_TRACK   0x222222
 
-// Slot circle colours (used for overview dots etc.)
+// Home's ten dots for each camera: see shot_dot()
 #define C_SLOT_EMPTY  0x252525
-#define C_SLOT_OCC    0x761100   // saved position exists
-#define C_SLOT_AT     0x2E7D32   // mount is here now
+#define C_SLOT_AT     0x4CAF50   // mount is here now
 #define C_SLOT_TGT    0xCCCF19   // moving to this slot
 
-// Detail-screen position button border colours
-// Background stays dark grey; the border carries the status colour.
-#define C_BTN_BORDER_EMPTY  0x555555   // grey  — no position stored
-#define C_BTN_BORDER_OCC    0xC62828   // red   — position stored
+// A button's background stays dark grey; its border says how things are: see shot_button()
+#define C_BTN_BORDER_EMPTY  0x555555   // grey   — no position stored
+#define C_BTN_BORDER_OCC    0xC3CED4   // white  — position stored; the PC app's BORDER_STORED
 #define C_BTN_BORDER_TGT    0xCDD619   // yellow — moving to this slot
 #define C_BTN_BORDER_AT     0x4CAF50   // green  — mount is at this slot
+#define C_BTN_BORDER_BAD    0xC62828   // red    — homing found no end stop
 #define C_BTN_BORDER_W      3          // border width (px)
+#define C_BTN_BORDER_THIN   2          //   of a shot, stored or empty
+#define C_BTN_BORDER_FULL   4          //   of the one where the mount is, or is going
 
 // ============================================================
 //  Hardware objects
@@ -1044,6 +1045,20 @@ static void show(lv_obj_t *o, bool on) {
     else    lv_obj_add_flag(o, LV_OBJ_FLAG_HIDDEN);
 }
 
+// These two: only what has changed is drawn again.
+static void set_text(lv_obj_t *lbl, const char *txt, uint32_t col) {
+    if (strcmp(lv_label_get_text(lbl), txt) != 0) lv_label_set_text(lbl, txt);
+    if (!lv_color_eq(lv_obj_get_style_text_color(lbl, LV_PART_MAIN), lv_color_hex(col)))
+        lv_obj_set_style_text_color(lbl, lv_color_hex(col), 0);
+}
+
+static void set_border(lv_obj_t *o, uint32_t col, int32_t width) {
+    if (!lv_color_eq(lv_obj_get_style_border_color(o, LV_PART_MAIN), lv_color_hex(col)))
+        lv_obj_set_style_border_color(o, lv_color_hex(col), 0);
+    if (lv_obj_get_style_border_width(o, LV_PART_MAIN) != ui_ss(width))
+        lv_obj_set_style_border_width(o, width, 0);              // which scales it, too
+}
+
 // Row i's camera on whatever screens there are now: its number; an empty row, nothing.  A
 // tile keeps its place, so that taking a camera out moves none of the others.
 static void row_show(int i) {
@@ -1203,7 +1218,7 @@ static HomeLook home_look(int i, int k) {
     switch (how) {
         case HOMED_RUNNING: l.border = _home_lit ? C_BTN_BORDER_TGT : C_BORDER; l.say = "homing...";  break;
         case HOMED_YES:     l.border = C_BTN_BORDER_AT;                         l.say = "homed";      break;
-        case HOMED_FAILED:  l.border = C_BTN_BORDER_OCC;                        l.say = "no end stop"; break;
+        case HOMED_FAILED:  l.border = C_BTN_BORDER_BAD;                        l.say = "no end stop"; break;
         case HOMED_NOT:     break;
     }
     return l;
@@ -1595,89 +1610,81 @@ static void ev_pos_focus(lv_event_t *e) {
     cam_autofocus((int)(intptr_t)lv_event_get_user_data(e));
 }
 
+// ============================================================
+//  The shots, the same on every screen
+// ============================================================
+// On a look-at camera the first eight are its subjects, and the last two the arrows that
+// send the slider to its ends.
+enum class Shot : uint8_t { EMPTY, STORED, GOING, THERE, ARROW };
+
+static Shot shot_of(int i, int s) {
+    const TileSlots &sl  = _slots[i];
+    const bool       occ = sl.slot_occupied >> s & 1;
+    if (cam_is_look_at(i)) {
+        if (s >= 8) {
+            const int arr = _la_arrow_state[i];
+            return arr == s - 8 ? Shot::GOING : arr == s - 6 ? Shot::THERE : Shot::ARROW;
+        }
+        if (s == _active_la_subject[i]) return Shot::THERE;
+    } else {
+        if (s == sl.target_slot && sl.state == STATE_MOVING_TO_POS) return Shot::GOING;
+        if (occ && (sl.slot_at >> s & 1)) return Shot::THERE;
+    }
+    return occ ? Shot::STORED : Shot::EMPTY;
+}
+
+// As on the PC app and the web app: thin and white, a shot is stored here; thick and
+// coloured, the mount is there (green) or on its way (yellow, flashing).  Red is for the
+// camera on air.
+static void shot_button(int i, int s, lv_obj_t *btn) {
+    if (!btn) return;
+    const Shot is = shot_of(i, s);
+    set_border(btn, is == Shot::EMPTY                 ? C_BTN_BORDER_EMPTY
+                  : is == Shot::STORED                ? C_BTN_BORDER_OCC
+                  : is == Shot::THERE                 ? C_BTN_BORDER_AT
+                  : is == Shot::GOING && _la_flash_on ? C_BTN_BORDER_TGT : C_BORDER,
+               is == Shot::THERE || is == Shot::GOING ? C_BTN_BORDER_FULL : C_BTN_BORDER_THIN);
+    char nb[4];
+    snprintf(nb, sizeof(nb), "%d", s + 1);
+    set_text(lv_obj_get_child(btn, 0),
+             s < 8 || !cam_is_look_at(i) ? nb : s == 8 ? LV_SYMBOL_LEFT : LV_SYMBOL_RIGHT,
+             is == Shot::EMPTY ? C_DIM : C_TEXT);
+}
+
+// The same as one of Home's dots: a ring, a shot is stored here; filled, the mount is there
+// or on its way.
+static void shot_dot(int i, int s) {
+    lv_obj_t *dot = _tile_slot[i][s];
+    if (!dot) return;
+    const Shot       is   = shot_of(i, s);
+    const lv_color_t fill = lv_color_hex(is == Shot::THERE                 ? C_SLOT_AT
+                                       : is == Shot::GOING && _la_flash_on ? C_SLOT_TGT
+                                                                           : C_SLOT_EMPTY);
+    if (!lv_color_eq(lv_obj_get_style_bg_color(dot, LV_PART_MAIN), fill))
+        lv_obj_set_style_bg_color(dot, fill, 0);
+    if (is == Shot::STORED) set_border(dot, C_BTN_BORDER_OCC, 2);
+    else                    set_border(dot, C_BORDER, 1);
+}
+
 static void refresh_positions_row(int i) {
     if (!_scr_positions || i < 0 || i >= 5) return;
     pos_focus_refresh(i);
-    {
-        uint16_t occ = _slots[i].slot_occupied;
-        uint16_t at  = _slots[i].slot_at;
-        uint8_t  tgt = _slots[i].target_slot;
-        uint8_t  st  = _slots[i].state;
-        bool     la  = cam_is_look_at(i);
-        for (int s = 0; s < 10; s++) {
-            if (!_pos_slot_btn[i][s]) continue;
-            lv_obj_t *lbl = lv_obj_get_child(_pos_slot_btn[i][s], 0);
-            uint16_t bit = (uint16_t)(1u << s);
-            uint32_t border_col;
-
-            if (la && s >= 8) {
-                // Arrow buttons — border reflects look-at move state.
-                int8_t arr = _la_arrow_state[i];
-                bool moving = (arr == 0 && s == 8) || (arr == 1 && s == 9);
-                bool done   = (arr == 2 && s == 8) || (arr == 3 && s == 9);
-                if (moving)
-                    border_col = _la_flash_on ? C_BTN_BORDER_TGT : C_BORDER;
-                else if (done)
-                    border_col = C_BTN_BORDER_AT;    // green  — slider arrived
-                else
-                    border_col = C_BORDER;            // grey   — idle
-                lv_obj_set_style_bg_color(_pos_slot_btn[i][s], lv_color_hex(C_SURF2), 0);
-                lv_obj_set_style_bg_color(_pos_slot_btn[i][s], lv_color_hex(C_SURF2), LV_STATE_PRESSED);
-                lv_obj_set_style_border_color(_pos_slot_btn[i][s], lv_color_hex(border_col), 0);
-                lv_obj_set_style_border_width(_pos_slot_btn[i][s], 2, 0);
-                if (lbl) {
-                    lv_label_set_text(lbl, (s == 8) ? LV_SYMBOL_LEFT : LV_SYMBOL_RIGHT);
-                    lv_obj_set_style_text_color(lbl, lv_color_hex(C_TEXT), 0);
-                }
-                continue;
-            }
-
-            if (la && s < 8) {
-                // Subject buttons — green=active subject, red=stored, grey=empty
-                if (s == (int)_active_la_subject[i])
-                    border_col = C_BTN_BORDER_AT;
-                else if (occ & bit)
-                    border_col = C_BTN_BORDER_OCC;
-                else
-                    border_col = C_BTN_BORDER_EMPTY;
-                lv_obj_set_style_bg_color(_pos_slot_btn[i][s], lv_color_hex(C_SURF2), 0);
-                lv_obj_set_style_bg_color(_pos_slot_btn[i][s], lv_color_hex(C_SURF2), LV_STATE_PRESSED);
-                lv_obj_set_style_border_color(_pos_slot_btn[i][s], lv_color_hex(border_col), 0);
-                lv_obj_set_style_border_width(_pos_slot_btn[i][s], C_BTN_BORDER_W, 0);
-                if (lbl) {
-                    char nb[4]; snprintf(nb, sizeof(nb), "%d", s + 1);
-                    lv_label_set_text(lbl, nb);
-                    lv_obj_set_style_text_font(lbl,  &lv_font_montserrat_12, 0);
-                    lv_obj_set_style_text_color(lbl, lv_color_hex(C_DIM), 0);
-                }
-                continue;
-            }
-
-            // Normal position-slot buttons.  The target flashes while the mount
-            // travels — same behaviour as the PC app and the web app.
-            if (tgt != 0xFF && s == (int)tgt && st == STATE_MOVING_TO_POS)
-                border_col = _la_flash_on ? C_BTN_BORDER_TGT : C_BORDER;
-            else if ((at & bit) && (occ & bit)) border_col = C_BTN_BORDER_AT;
-            else if (occ & bit)                 border_col = C_BTN_BORDER_OCC;
-            else                                border_col = C_BTN_BORDER_EMPTY;
-
-            lv_obj_set_style_bg_color(_pos_slot_btn[i][s], lv_color_hex(C_SURF2), 0);
-            lv_obj_set_style_bg_color(_pos_slot_btn[i][s], lv_color_hex(C_SURF2), LV_STATE_PRESSED);
-            lv_obj_set_style_border_color(_pos_slot_btn[i][s], lv_color_hex(border_col), 0);
-            lv_obj_set_style_border_width(_pos_slot_btn[i][s], C_BTN_BORDER_W, 0);
-            if (lbl) {
-                char nb[4]; snprintf(nb, sizeof(nb), "%d", s + 1);
-                lv_label_set_text(lbl, nb);
-                lv_obj_set_style_text_font(lbl,  &lv_font_montserrat_12, 0);
-                lv_obj_set_style_text_color(lbl, lv_color_hex(C_DIM), 0);
-            }
-        }
-    }
+    for (int s = 0; s < 10; s++) shot_button(i, s, _pos_slot_btn[i][s]);
 }
 
 static void refresh_positions_slots() {
     if (!_scr_positions) return;
     for (int i = 0; i < 5; i++) refresh_positions_row(i);
+}
+
+static void refresh_detail_slots();       // forward declaration
+
+// One camera's shots wherever they are to be seen: Home's dots always, the screen that is
+// open if it has them.  Caller must hold _lvgl_mux.
+static void refresh_shots(int i) {
+    for (int s = 0; s < 10; s++) shot_dot(i, s);
+    if (_scr_detail && _detail_cam == i) refresh_detail_slots();
+    if (_scr_positions && lv_scr_act() == _scr_positions) refresh_positions_row(i);
 }
 
 static void refresh_positions_dials() {
@@ -1710,7 +1717,7 @@ static void ev_pos_slot_btn(lv_event_t *e) {
             uint8_t sid = slot;
             to_cam(cam, CMD_SWITCH_SUBJECT, &sid, 1);
         }
-        refresh_positions_slots();
+        refresh_shots(cam);
         return;
     }
 
@@ -1810,7 +1817,6 @@ static StagedSlots    _slots_in[5]    = {};
 static volatile bool  _slots_dirty[5] = { false, false, false, false, false };
 
 static void apply_slots_locked(int i);    // forward declaration
-static void refresh_detail_slots();       // forward declaration
 static void refresh_detail_dials();       // forward declaration
 
 static void ev_goto_positions(lv_event_t *e) {
@@ -1898,7 +1904,7 @@ static void build_positions_screen() {
             lv_obj_set_style_bg_color(btn, lv_color_hex(C_SURF2), 0);
             lv_obj_set_style_bg_color(btn, lv_color_hex(C_SURF2), LV_STATE_PRESSED);
             lv_obj_set_style_border_color(btn, lv_color_hex(C_BTN_BORDER_EMPTY), 0);
-            lv_obj_set_style_border_width(btn, C_BTN_BORDER_W, 0);
+            lv_obj_set_style_border_width(btn, C_BTN_BORDER_THIN, 0);
             lv_obj_set_style_radius(btn, 6, 0);
             uint32_t ud = ((uint32_t)i << 8) | (uint32_t)s;
             lv_obj_add_event_cb(btn, ev_pos_slot_btn, LV_EVENT_CLICKED, (void *)(uintptr_t)ud);
@@ -1977,7 +1983,6 @@ static void ev_cfg_tilt_minus(lv_event_t *e);
 static void ev_cfg_tilt_zero(lv_event_t *e);
 static void ev_cfg_tilt_plus(lv_event_t *e);  // save current camera config to mount EEPROM
 static void build_detail_screen();
-static void refresh_detail_slots();
 static void refresh_detail_dials();
 
 // Destroy the detail screen and clear all its widget handles.
@@ -2259,8 +2264,7 @@ static void flush_jog() {
             (_jog_pan != 0 || _jog_tilt != 0 || _jog_sl != 0)) {
         if (_active_la_subject[_detail_cam] != -1) {
             _active_la_subject[_detail_cam] = -1;
-            refresh_detail_slots();
-            if (_scr_positions) refresh_positions_slots();
+            refresh_shots(_detail_cam);
         }
     }
 }
@@ -2327,88 +2331,21 @@ static void det_reset_calib() {
 static void refresh_detail_slots() {
     if (!_scr_detail) return;
     int  i = _detail_cam;
-    uint16_t occ = _slots[i].slot_occupied;
-    uint16_t at  = _slots[i].slot_at;
-    uint8_t  tgt = _slots[i].target_slot;
-    uint8_t  st  = _slots[i].state;
     for (int s = 0; s < 10; s++) {
-        if (!_det_pos_btn[s]) continue;
-        uint16_t bit = (uint16_t)(1u << s);
-
+        lv_obj_t *btn = _det_pos_btn[s];
+        if (!btn) continue;
         // In clear-select mode, slots toggled into the clear mask get an orange fill.
-        bool pending_clear = _det_clear_confirm && (_det_clear_mask & bit);
-        uint32_t bg_col = pending_clear ? C_ORANGE : C_SURF2;
-
-        uint32_t border_col;
-        if (tgt != 0xFF && s == (int)tgt && st == STATE_MOVING_TO_POS) {
-            // Follow the flash phase, not a solid colour: this runs on every
-            // STATUS (~10 Hz), so painting solid yellow here overrode the flash
-            // timer's grey phase — the border sat yellow ~90% of the time.
-            border_col = _la_flash_on ? C_BTN_BORDER_TGT : C_BORDER;
-        } else if (cam_is_look_at(i) && s < 8) {
-            // Look-at mode: slots 0-7 are subjects — green=active subject, red=stored.
-            if (s == (int)_active_la_subject[i])
-                border_col = C_BTN_BORDER_AT;    // green — camera targeting this subject
-            else if (occ & bit)
-                border_col = C_BTN_BORDER_OCC;   // red — subject stored, not targeting
-            else
-                border_col = C_BTN_BORDER_EMPTY; // grey — no subject
-        } else if ((at & bit) && (occ & bit)) {
-            border_col = C_BTN_BORDER_AT;    // green  — at this slot
-        } else if (occ & bit) {
-            border_col = C_BTN_BORDER_OCC;   // red    — stored
-        } else {
-            border_col = C_BTN_BORDER_EMPTY;  // grey   — empty
+        const bool       pending_clear = _det_clear_confirm && (_det_clear_mask >> s & 1);
+        const lv_color_t bg            = lv_color_hex(pending_clear ? C_ORANGE : C_SURF2);
+        if (!lv_color_eq(lv_obj_get_style_bg_color(btn, LV_PART_MAIN), bg)) {
+            lv_obj_set_style_bg_color(btn, bg, 0);
+            lv_obj_set_style_bg_color(btn, bg, LV_STATE_PRESSED);
         }
-
-        lv_obj_set_style_bg_color(_det_pos_btn[s], lv_color_hex(bg_col), 0);
-        lv_obj_set_style_bg_color(_det_pos_btn[s], lv_color_hex(bg_col), LV_STATE_PRESSED);
-        lv_obj_set_style_border_color(_det_pos_btn[s], lv_color_hex(border_col), 0);
-        lv_obj_set_style_border_width(_det_pos_btn[s], C_BTN_BORDER_W, 0);
+        shot_button(i, s, btn);
     }
-
-    // Slots 8-9: ◄/► arrows in look-at mode, numeric "9"/"10" otherwise.
-    // The border loop above handles border colour for all slots; this block
-    // only needs to manage the label text and font.
-    if (cam_is_look_at(i)) {
-        for (int s = 8; s <= 9; s++) {
-            if (!_det_pos_btn[s]) continue;
-            lv_obj_t *lbl = lv_obj_get_child(_det_pos_btn[s], 0);
-            if (lbl) {
-                lv_label_set_text(lbl, (s == 8) ? LV_SYMBOL_LEFT : LV_SYMBOL_RIGHT);
-                lv_obj_set_style_text_color(lbl, lv_color_hex(C_TEXT), 0);
-            }
-            lv_obj_set_style_bg_color(_det_pos_btn[s], lv_color_hex(C_SURF2), 0);
-            lv_obj_set_style_bg_color(_det_pos_btn[s], lv_color_hex(C_SURF2), LV_STATE_PRESSED);
-            // Apply look-at arrow state: yellow=moving, green=arrived, grey=idle.
-            int8_t arr = _la_arrow_state[i];
-            bool arr_moving = (arr == 0 && s == 8) || (arr == 1 && s == 9);
-            bool arr_done   = (arr == 2 && s == 8) || (arr == 3 && s == 9);
-            uint32_t arr_bc = arr_moving ? (_la_flash_on ? C_BTN_BORDER_TGT : C_BORDER) :
-                              arr_done   ? C_BTN_BORDER_AT  : C_BORDER;
-            lv_obj_set_style_border_color(_det_pos_btn[s], lv_color_hex(arr_bc), 0);
-            lv_obj_set_style_border_width(_det_pos_btn[s], 2, 0);
-        }
-        // Highlight the subject slot currently being calibrated (yellow border).
-        if (_calib_slot < 8 && _calib_state > 0 && _det_pos_btn[_calib_slot]) {
-            lv_obj_set_style_border_color(_det_pos_btn[_calib_slot],
-                                          lv_color_hex(C_BTN_BORDER_TGT), 0);
-            lv_obj_set_style_border_width(_det_pos_btn[_calib_slot], 4, 0);
-        }
-    } else {
-        // Not in look-at mode — restore slots 8/9 to numeric labels.
-        // Use montserrat_16 / C_TEXT to match how all 10 buttons are created.
-        for (int s = 8; s <= 9; s++) {
-            if (!_det_pos_btn[s]) continue;
-            lv_obj_t *lbl = lv_obj_get_child(_det_pos_btn[s], 0);
-            if (lbl) {
-                char nb[4]; snprintf(nb, sizeof(nb), "%d", s + 1);
-                lv_label_set_text(lbl, nb);
-                lv_obj_set_style_text_font(lbl,  &lv_font_montserrat_16, 0);
-                lv_obj_set_style_text_color(lbl, lv_color_hex(C_TEXT), 0);
-            }
-        }
-    }
+    // The subject that is being calibrated: yellow, and it does not flash.
+    if (cam_is_look_at(i) && _calib_state > 0 && _calib_slot < 8 && _det_pos_btn[_calib_slot])
+        set_border(_det_pos_btn[_calib_slot], C_BTN_BORDER_TGT, C_BTN_BORDER_FULL);
 }
 
 static void refresh_detail_dials() {
@@ -2705,7 +2642,7 @@ static void ev_detail_pos_btn(lv_event_t *e) {
             uint8_t sid = slot;
             to_cam(i, CMD_SWITCH_SUBJECT, &sid, 1);
         }
-        refresh_detail_slots();
+        refresh_shots(i);
         return;
     }
 
@@ -3658,7 +3595,7 @@ static void build_detail_screen() {
         lv_obj_set_style_bg_color(btn, lv_color_hex(C_SURF2), 0);
         lv_obj_set_style_bg_color(btn, lv_color_hex(C_SURF2), LV_STATE_PRESSED);
         lv_obj_set_style_border_color(btn, lv_color_hex(C_BTN_BORDER_EMPTY), 0);
-        lv_obj_set_style_border_width(btn, C_BTN_BORDER_W, 0);
+        lv_obj_set_style_border_width(btn, C_BTN_BORDER_THIN, 0);
         lv_obj_set_style_radius(btn, 6, 0);
         lv_obj_add_event_cb(btn, ev_detail_pos_btn, LV_EVENT_CLICKED, (void *)(uintptr_t)s);
         if (s == 8 || s == 9) {
@@ -3862,86 +3799,30 @@ static void init_lvgl() {
 }
 
 // ============================================================
-//  Look-at arrow flash timer (500 ms, driven by lv_timer_handler)
+//  Flash timer (500 ms, driven by lv_timer_handler)
 // ============================================================
 
-// True while this camera is travelling to a stored position (not look-at).
-static inline bool cam_moving_to_pos(int i) {
-    return _slots[i].state == STATE_MOVING_TO_POS && _slots[i].target_slot != 0xFF;
-}
-
 static void la_flash_timer_cb(lv_timer_t *) {
-    // Act if any look-at arrow is moving OR any mount is travelling to a stored
-    // position — the target slot flashes in both cases, matching the PC and web
-    // apps.  (Position targets were previously left out, so they never flashed.)
-    bool any_moving = false;
-    for (int i = 0; i < 5; i++) {
-        if ((cam_is_look_at(i) &&
-                (_la_arrow_state[i] == 0 || _la_arrow_state[i] == 1))
-            || cam_moving_to_pos(i)) {
-            any_moving = true;
-            break;
-        }
-    }
-    if (!any_moving) return;
+    // Whatever a mount is on its way to flashes on the screen that shows: a stored position,
+    // or a look-at camera's arrow.
+    uint16_t going[5] = {};
+    for (int i = 0; i < 5; i++)
+        for (int s = 0; s < 10; s++)
+            if (shot_of(i, s) == Shot::GOING) going[i] |= (uint16_t)(1u << s);
+    if (!(going[0] | going[1] | going[2] | going[3] | going[4])) return;
 
     _la_flash_on = !_la_flash_on;
 
-    lv_obj_t *active_scr = lv_scr_act();
-
-    if (active_scr == _scr_positions && _scr_positions) {
-        // Positions screen — flash the border on moving arrow buttons.
-        uint32_t bc = _la_flash_on ? C_BTN_BORDER_TGT : C_BORDER;
-        for (int i = 0; i < 5; i++) {
-            // Normal recall: flash the slot being travelled to.
-            if (!cam_is_look_at(i) && cam_moving_to_pos(i)) {
-                lv_obj_t *btn = _pos_slot_btn[i][_slots[i].target_slot];
-                if (btn) lv_obj_set_style_border_color(btn, lv_color_hex(bc), 0);
-                continue;
-            }
-            if (!cam_is_look_at(i)) continue;
-            int8_t arr = _la_arrow_state[i];
-            for (int s = 8; s <= 9; s++) {
-                lv_obj_t *btn = _pos_slot_btn[i][s];
-                if (!btn) continue;
-                if ((arr == 0 && s == 8) || (arr == 1 && s == 9))
-                    lv_obj_set_style_border_color(btn, lv_color_hex(bc), 0);
-            }
-        }
-    } else if (active_scr == _scr_detail && _scr_detail) {
-        // Detail screen — flash the border on the moving arrow button.
-        int i = _detail_cam;
-        uint32_t bc = _la_flash_on ? C_BTN_BORDER_TGT : C_BORDER;
-        if (!cam_is_look_at(i)) {
-            if (cam_moving_to_pos(i)) {          // normal recall in progress
-                lv_obj_t *btn = _det_pos_btn[_slots[i].target_slot];
-                if (btn) lv_obj_set_style_border_color(btn, lv_color_hex(bc), 0);
-            }
-            return;
-        }
-        int8_t arr = _la_arrow_state[i];
-        for (int s = 8; s <= 9; s++) {
-            if (!_det_pos_btn[s]) continue;
-            if ((arr == 0 && s == 8) || (arr == 1 && s == 9))
-                lv_obj_set_style_border_color(_det_pos_btn[s], lv_color_hex(bc), 0);
-        }
-    } else {
-        // Home/status screen — flash the tile dot bg colour.
-        uint32_t dot_col = _la_flash_on ? C_SLOT_TGT : C_SLOT_EMPTY;
-        for (int i = 0; i < 5; i++) {
-            if (!cam_is_look_at(i)) {
-                if (cam_moving_to_pos(i)) {      // normal recall in progress
-                    lv_obj_t *dot = _tile_slot[i][_slots[i].target_slot];
-                    if (dot) lv_obj_set_style_bg_color(dot, lv_color_hex(dot_col), 0);
-                }
-                continue;
-            }
-            int8_t arr = _la_arrow_state[i];
-            for (int s = 8; s <= 9; s++) {
-                if (!_tile_slot[i][s]) continue;
-                if ((arr == 0 && s == 8) || (arr == 1 && s == 9))
-                    lv_obj_set_style_bg_color(_tile_slot[i][s], lv_color_hex(dot_col), 0);
-            }
+    lv_obj_t *scr = lv_scr_act();
+    for (int i = 0; i < 5; i++) {
+        for (int s = 0; s < 10; s++) {
+            if (!(going[i] >> s & 1)) continue;
+            if (_scr_positions && scr == _scr_positions)
+                shot_button(i, s, _pos_slot_btn[i][s]);
+            else if (_scr_detail && scr == _scr_detail) {
+                if (i == _detail_cam) shot_button(i, s, _det_pos_btn[s]);
+            } else
+                shot_dot(i, s);
         }
     }
 }
@@ -3988,13 +3869,6 @@ static void fmt_mac(char *out, size_t n, const uint8_t *m) {
 static bool table_mac_valid(int i) {
     const uint8_t *m = _mount_table[i];
     return (m[0] | m[1] | m[2] | m[3] | m[4] | m[5]) != 0;
-}
-
-// Only what has changed is drawn again: the page is gone over once a second.
-static void set_text(lv_obj_t *lbl, const char *txt, uint32_t col) {
-    if (strcmp(lv_label_get_text(lbl), txt) != 0) lv_label_set_text(lbl, txt);
-    if (!lv_color_eq(lv_obj_get_style_text_color(lbl, LV_PART_MAIN), lv_color_hex(col)))
-        lv_obj_set_style_text_color(lbl, lv_color_hex(col), 0);
 }
 
 static void mount_line_make(int k) {
@@ -4698,18 +4572,6 @@ static void lvgl_task_fn(void *arg) {
                 _pending_screen = nullptr;
             }
 
-            // ── Pending look-at subject refresh ───────────────────────────
-            // hub_ui_notify_look_at_status() writes _active_la_subject[] and
-            // sets this flag from loop() (core 0) without taking the mutex.
-            // We apply the refresh here, inside the mutex, so there is no
-            // contention and no 100 ms timeout risk.
-            //
-            // Targeted refresh: only update the 8 subject border colours per
-            // look-at mount row that actually changed.  The full
-            // refresh_positions_slots() marks all 50 buttons dirty (~350 LVGL
-            // style calls) and drives a full-screen re-render every time; the
-            // targeted path makes ≤ 8 border-colour calls per look-at mount
-            // and only touches the currently active screen.
             // ── Slot updates that could not take the mutex ───────────────
             // hub_ui_update_slots() stages and flags rather than blocking, so
             // anything it could not apply is applied here, inside the mutex we
@@ -4719,68 +4581,15 @@ static void lvgl_task_fn(void *arg) {
             for (int i = 0; i < 5; i++)
                 if (_slots_dirty[i]) apply_slots_locked(i);
 
+            // ── Pending look-at subject refresh ───────────────────────────
+            // hub_ui_notify_look_at_status() writes _active_la_subject[] and
+            // sets this flag from loop() (core 0) without taking the mutex.
+            // We apply the refresh here, inside the mutex, so there is no
+            // contention and no 100 ms timeout risk.
             if (_la_refresh_pending) {
                 _la_refresh_pending = false;
-                lv_obj_t *active_scr = lv_scr_act();
-
-                if (active_scr == _scr_positions && _scr_positions) {
-                    // Update only the subject slot border colours — leave bg,
-                    // label, and non-look-at rows completely untouched.
-                    for (int i = 0; i < 5; i++) {
-                        if (!cam_is_look_at(i)) continue;
-                        uint16_t occ = _slots[i].slot_occupied;
-                        for (int s = 0; s < 10; s++) {
-                            lv_obj_t *btn = _pos_slot_btn[i][s];
-                            if (!btn) continue;
-                            uint32_t bc;
-                            if (s >= 8) {
-                                // Arrow buttons (◀ = slot 8, ▶ = slot 9)
-                                int8_t arr = _la_arrow_state[i];
-                                bool moving = (arr == 0 && s == 8) || (arr == 1 && s == 9);
-                                bool done   = (arr == 2 && s == 8) || (arr == 3 && s == 9);
-                                if (moving)
-                                    bc = _la_flash_on ? C_BTN_BORDER_TGT : C_BORDER;
-                                else if (done)
-                                    bc = C_BTN_BORDER_AT;    // green  — arrived
-                                else
-                                    bc = C_BORDER;            // grey   — idle
-                            } else {
-                                bc = (s == (int)_active_la_subject[i]) ? C_BTN_BORDER_AT :
-                                     ((occ & (1u << s))                ? C_BTN_BORDER_OCC :
-                                                                         C_BTN_BORDER_EMPTY);
-                            }
-                            lv_obj_set_style_border_color(btn, lv_color_hex(bc), 0);
-                        }
-                    }
-                } else if (active_scr == _scr_detail && _scr_detail) {
-                    refresh_detail_slots();
-                } else {
-                    // Home / status screen — refresh tile dot colours.
-                    for (int i = 0; i < 5; i++) {
-                        // Never repaint slots for an offline camera — its _slots
-                        // data may be stale and would show phantom saved-position dots.
-                        if (!_cam[i].connected || !cam_is_look_at(i) || !_tile_slot[i][0]) continue;
-                        const TileSlots &sl = _slots[i];
-                        for (int s = 0; s < 10; s++) {
-                            uint16_t bit = (uint16_t)(1u << s);
-                            lv_color_t col;
-                            if (s >= 8) {
-                                // Arrow dots — reflect look-at move direction state.
-                                int8_t arr = _la_arrow_state[i];
-                                bool arr_m = (arr == 0 && s == 8) || (arr == 1 && s == 9);
-                                bool arr_d = (arr == 2 && s == 8) || (arr == 3 && s == 9);
-                                col = lv_color_hex(arr_m ? (_la_flash_on ? C_SLOT_TGT : C_SLOT_EMPTY) :
-                                                   arr_d ? C_SLOT_AT  : C_SLOT_EMPTY);
-                            } else if (s == (int)_active_la_subject[i])
-                                col = lv_color_hex(C_SLOT_AT);
-                            else if (sl.slot_occupied & bit)
-                                col = lv_color_hex(C_SLOT_OCC);
-                            else
-                                col = lv_color_hex(C_SLOT_EMPTY);
-                            lv_obj_set_style_bg_color(_tile_slot[i][s], col, 0);
-                        }
-                    }
-                }
+                for (int i = 0; i < 5; i++)
+                    if (_cam[i].connected && cam_is_look_at(i)) refresh_shots(i);
             }
 
             // ── On-air marks ──────────────────────────────────────────────
@@ -5174,14 +4983,11 @@ void hub_ui_update_cam(uint8_t mount_id,
     // carry the fact outright, on every STATUS, so there is no unknown-idle
     // state left to guess at on a fresh boot.
 
-    // If Look-at mode toggled, clear the active subject selection and refresh
-    // whichever position view is currently open.
+    // If Look-at mode toggled, clear the active subject selection: its shots are
+    // subjects now, or positions again.
     if (look_at_changed) {
         _active_la_subject[i] = -1;
-        if (_scr_detail && _detail_cam == i)
-            refresh_detail_slots();
-        if (_scr_positions)
-            refresh_positions_slots();
+        refresh_shots(i);
     }
 
     xSemaphoreGive(_lvgl_mux);
@@ -5249,16 +5055,14 @@ static void row_clear(int i) {
     update_tile_dial(&_pos_pt_dial[i], 0);
     update_tile_dial(&_pos_sl_dial[i], 0);
 
-    for (int s = 0; s < 10; s++)
-        lv_obj_set_style_bg_color(_tile_slot[i][s], lv_color_hex(C_SLOT_EMPTY), 0);
-
-    // Clear the stale slot DATA and flags too — not just the visual tiles.
+    // The stale slot DATA and flags go too, not just what the screens show.
     // Otherwise a periodic re-render (the look-at flash keys on cam_is_look_at(),
     // which reads _cam[i].flags) repaints phantom saved-position dots from this
     // leftover data for a camera that's been offline for months.  Both are
     // repopulated by hub_ui_update_cam() the moment the mount reconnects.
     _slots[i]     = {};
     _cam[i].flags = 0;
+    refresh_shots(i);
 
     // If the detail screen for this camera is currently displayed, return to
     // the main status screen — there is nothing useful to show for an offline mount.
@@ -5352,46 +5156,8 @@ static void apply_slots_locked(int i) {
     // is idle for hours these values are constant, reducing LVGL work from
     // ~40 calls/STATUS to zero and preventing progressive heap fragmentation.
     if (slots_changed) {
-        for (int s = 0; s < 10; s++) {
-            uint16_t bit = (uint16_t)(1u << s);
-            lv_color_t col;
-            // In LA mode: green = currently tracked subject; slots 8-9 = ◀/▶ arrow dots.
-            // In normal mode: green = physically at that stored position (slot_at).
-            bool is_active = la ? (s < 8 && s == (int)_active_la_subject[i])
-                                : ((slot_at & bit) && (slot_occupied & bit));
-            if (la && s >= 8) {
-                // Arrow dots — reflect look-at move direction state.
-                int8_t arr = _la_arrow_state[i];
-                bool arr_moving = (arr == 0 && s == 8) || (arr == 1 && s == 9);
-                bool arr_done   = (arr == 2 && s == 8) || (arr == 3 && s == 9);
-                col = lv_color_hex(arr_moving ? (_la_flash_on ? C_SLOT_TGT : C_SLOT_EMPTY) :
-                                   arr_done   ? C_SLOT_AT  : C_SLOT_EMPTY);
-            } else if (target_slot != 0xFF && s == (int)target_slot &&
-                    state == STATE_MOVING_TO_POS)
-                col = lv_color_hex(_la_flash_on ? C_SLOT_TGT : C_SLOT_EMPTY);  // flash, don't sit solid
-            else if (is_active)
-                col = lv_color_hex(C_SLOT_AT);
-            else if (slot_occupied & bit)
-                col = lv_color_hex(C_SLOT_OCC);
-            else
-                col = lv_color_hex(C_SLOT_EMPTY);
-            lv_obj_set_style_bg_color(_tile_slot[i][s], col, 0);
-        }
-
-        // Refresh the detail screen only when slot data changed.  Calling
-        // refresh_detail_slots() unconditionally at 50 Hz was the primary cause
-        // of progressive ESP32 heap fragmentation that froze the UI after hours.
-        if (_scr_detail && _detail_cam == (int)i)
-            refresh_detail_slots();
-
-        // ...and the Positions screen, which was previously never repainted from
-        // here — so its borders only updated when the page was opened, and a
-        // recall's amber "moving" / green "arrived" transitions were invisible.
-        // Only this camera's row, for the same cost reason as above.
-        if (_scr_positions && lv_scr_act() == _scr_positions)
-            refresh_positions_row((int)i);
+        refresh_shots(i);
     }
-
 }
 
 void hub_ui_update_slots(uint8_t mount_id, uint16_t slot_occupied,

@@ -1,6 +1,6 @@
 {
  "hub": {
-  "version": 4,
+  "version": 5,
   "made_of": {
    "firmware/esp32_hub_eth/esp32_hub_eth.ino": "0f563cd26c0b2e08",
    "firmware/shared/atem_tally.h": "fe8cb5e1192218f2",
@@ -27,14 +27,14 @@
    "firmware/shared/sha256.h": "f60e80bd527fa9a9",
    "firmware/shared/tx_queue.h": "9c2544985593b5cf",
    "firmware/shared/usb_tx_guard.h": "cf7710a656a30796",
-   "firmware/shared/web_app.h": "25f87bfa58051b2c",
+   "firmware/shared/web_app.h": "162cd05bb45e1208",
    "firmware/shared/ws_status_gate.h": "6e7ef842ac475be4",
    "libraries/Async_TCP/": "8d45d8a2f8d5ae46",
    "libraries/ESP_Async_WebServer/": "e5f1f58a1f3e93ba"
   }
  },
  "sat": {
-  "version": 3,
+  "version": 4,
   "made_of": {
    "firmware/esp32_satellite/esp32_satellite.ino": "49f4e05c63be9d69",
    "firmware/shared/board_eth.h": "8b34ce0350b0ec45",
@@ -49,7 +49,7 @@
    "firmware/shared/protocol.h": "9d290fc900996e76",
    "firmware/shared/sat_link.h": "e81bd2c4dc19a2cc",
    "firmware/shared/sha256.h": "f60e80bd527fa9a9",
-   "firmware/shared/web_app.h": "25f87bfa58051b2c",
+   "firmware/shared/web_app.h": "162cd05bb45e1208",
    "firmware/shared/ws_status_gate.h": "6e7ef842ac475be4",
    "libraries/Async_TCP/": "8d45d8a2f8d5ae46",
    "libraries/ESP_Async_WebServer/": "e5f1f58a1f3e93ba"
@@ -137,7 +137,7 @@
   }
  },
  "p4display": {
-  "version": 2,
+  "version": 3,
   "made_of": {
    "firmware/esp32_display_p4/board_p4.cpp": "cdaae66eb9134227",
    "firmware/esp32_display_p4/board_p4.h": "788cf6ea062b873b",
@@ -145,7 +145,7 @@
    "firmware/esp32_display_p4/esp_lcd_ek79007.c": "8f32643e15bee3cb",
    "firmware/esp32_display_p4/esp_lcd_ek79007.h": "aa0ac6eb39348c1f",
    "firmware/esp32_display_p4/esp_lcd_panel_interface.h": "149514c34965a685",
-   "firmware/esp32_display_p4/hub_display.cpp": "4a3585fec8af96cb",
+   "firmware/esp32_display_p4/hub_display.cpp": "02f7228b0687f697",
    "firmware/esp32_display_p4/hub_display.h": "b6e8f7e5f8e59712",
    "firmware/esp32_display_p4/pad_icon.h": "3aed9f97b388c91c",
    "firmware/esp32_display_p4/pad_map.h": "78e13676708bfe9b",

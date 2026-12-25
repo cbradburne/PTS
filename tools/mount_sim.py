@@ -757,7 +757,7 @@ def selftest() -> int:
     seen.clear(); s.sendall(pkt_goto_slot(1, 4)); pump(1.5)
     st = [p for p in seen[Cmd.STATUS] if p.mount_id == 1][-1]
     at = (st.payload[6] << 8) | st.payload[7]
-    check("recall returns: AT bit restored (red → green)", bool(at & (1 << 4)))
+    check("recall returns: AT bit restored (white → green)", bool(at & (1 << 4)))
 
     # Jog away from the stored spot so the recall has real travel time
     s.sendall(pkt_jog(1, 800, 800, 0, 0)); pump(0.35)

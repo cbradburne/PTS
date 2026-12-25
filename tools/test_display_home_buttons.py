@@ -374,7 +374,7 @@ static void plan() {
                   hub_ui_update_limits(3, AXIS_ZOOM, 310, 9000, false);
                   hub_ui_update_limits(3, AXIS_SLIDER, 0, 0, true); hub_ui_notify_home_complete(3, AXIS_SLIDER);
                   status(3, 0, SL | FLAG_REF_SET); });
-    then(50, [] { CHECK(reads(_pop_home.say[1], "no end stop") && border(_pop_home.btn[1], C_BTN_BORDER_OCC), "C: no end stop found, and it says '%s'", text(_pop_home.say[1]));
+    then(50, [] { CHECK(reads(_pop_home.say[1], "no end stop") && border(_pop_home.btn[1], C_BTN_BORDER_BAD), "C: no end stop found, and it says '%s'", text(_pop_home.say[1]));
                   hub_ui_update_limits(3, AXIS_ZOOM, 0, 9000, false); });
     then(50, [] { CHECK(hidden(_pop_home.say[0]) && border(_pop_home.btn[0], C_BTN_BORDER_EMPTY), "C: switched off and on: '%s'", text(_pop_home.say[0]));
                   mutex_busy() = true; hub_ui_notify_home_complete(3, AXIS_SLIDER);

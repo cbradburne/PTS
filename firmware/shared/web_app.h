@@ -51,6 +51,7 @@ static const char WEB_APP_HTML[] PROGMEM = R"rawhtml(
   --green:    #388e3c;
   --green-lit:#66bb6a;
   --yellow:   #ffc107;
+  --stored:   #c3ced4;   /* a shot is stored here; the PC app's BORDER_STORED */
 }
 *{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent;}
 html,body{width:100%;height:100%;overflow:hidden;background:var(--bg);color:var(--text);
@@ -153,18 +154,23 @@ body.home-open .view #gc-estop,body.home-open .view #btn-estop-ext{pointer-event
    less height than standalone (home-screen) mode. */
 .pos-grid{display:grid;grid-template-columns:repeat(5,1fr);gap:6px;padding:8px;
   flex:0 0 auto;align-content:start;overflow-y:auto;background:var(--cam-bg);}
-.pos-btn{aspect-ratio:1;background:var(--surf2);border:6px solid var(--border);
+/* As on the PC app: thin and white, a shot is stored here; thick and coloured, the mount is
+   there or on its way.  Red is for the camera on air and nothing else in the grid.
+   What a border gains its padding loses, so that a name stays where it is. */
+.pos-btn{aspect-ratio:1;background:var(--surf2);border:3px solid var(--border);
   border-radius:8px;color:var(--dim);font-size:11px;cursor:pointer;
   display:flex;align-items:center;justify-content:center;
-  text-align:center;padding:4px;line-height:1.2;word-break:break-word;position:relative;}
-.pos-btn.stored   {color:var(--text);border-color:var(--red-lit);}
+  text-align:center;padding:7px;line-height:1.2;word-break:break-word;position:relative;}
+.pos-btn.at-pos,.pos-btn.moving-to,.pos-btn.la-active,.pos-btn.la-moving,.pos-btn.la-done{
+  border-width:6px;padding:4px;}
+.pos-btn.stored   {color:var(--text);border-color:var(--stored);}
 .pos-btn.at-pos   {border-color:var(--green-lit);box-shadow:0 0 6px rgba(102,187,106,.4);}
-.pos-btn.moving-to{border-color:var(--yellow);box-shadow:0 0 8px rgba(255,193,7,.5);}
+.pos-btn.moving-to{color:var(--text);border-color:var(--yellow);box-shadow:0 0 8px rgba(255,193,7,.5);}
 .pos-btn.moving-to.flash-off{border-color:var(--surf2);box-shadow:none;}
 .pos-btn.set-mode    {border-color:var(--orange);color:var(--text);}
 .pos-btn.edit-mode   {border-color:#888;color:var(--text);}
 .pos-btn.la-subject  {color:var(--dim);}
-.pos-btn.la-stored   {border-color:var(--red-lit);color:var(--text);}
+.pos-btn.la-stored   {border-color:var(--stored);color:var(--text);}
 .pos-btn.la-active   {border-color:var(--green-lit);color:var(--text);box-shadow:0 0 6px rgba(102,187,106,.4);}
 .pos-btn.la-arrow    {font-size:18px;color:var(--text);border-color:var(--border);}
 .pos-btn.la-arrow.la-moving           {border-color:var(--yellow);box-shadow:0 0 4px rgba(255,193,7,.4);}
@@ -447,15 +453,17 @@ canvas.hsl-c{display:block;touch-action:none;}
 /* No fixed aspect-ratio: cells fill the (flexing) row height, so the grid
    scales with the window rather than being locked to a width-derived square. */
 .ext-pcell{flex:1;min-height:0;border-radius:5px;background:var(--surf2);
-  border:4px solid var(--border);font-size:24px;color:var(--dim);
+  border:2px solid var(--border);font-size:24px;color:var(--dim);
   display:flex;align-items:center;justify-content:center;cursor:pointer;
-  text-align:center;padding:2px;line-height:1.1;word-break:break-all;overflow:hidden;}
+  text-align:center;padding:4px;line-height:1.1;word-break:break-all;overflow:hidden;}
+.ext-pcell.at-pos,.ext-pcell.moving,.ext-pcell.la-moving,.ext-pcell.la-done{
+  border-width:4px;padding:2px;}
 /* A named cell: the 24 px number size broke "Podium" into "Podiu / m", so a
    name gets a size that fits a word to the cell, and wraps between words. */
 .ext-pcell.named{font-size:clamp(11px,1.25vw,16px);word-break:normal;overflow-wrap:anywhere;}
-.ext-pcell.stored{border-color:var(--red-lit);color:var(--text);}
+.ext-pcell.stored{border-color:var(--stored);color:var(--text);}
 .ext-pcell.at-pos{background:rgba(102,187,106,.15);border-color:var(--green-lit);color:var(--text);}
-.ext-pcell.moving{border-color:var(--yellow);}
+.ext-pcell.moving{border-color:var(--yellow);color:var(--text);}
 .ext-pcell.moving.flash-off{border-color:var(--surf2);}
 .ext-pcell.la-arrow{font-size:26px;color:var(--text);}
 /* Per-row speed dials on positions page */
@@ -4509,7 +4517,7 @@ function refreshExtPositions() {
             //
             // Testing `tgt && _flashOn` instead dropped OUT of the branch on the
             // off-beat and fell through to `stored`, so a saved slot being moved
-            // to flashed yellow-to-RED — the colour that means "occupied" —
+            // to flashed between yellow and the colour that means "occupied"
             // rather than yellow-to-grey.  The cell was telling the truth twice
             // a second and contradicting itself.
             if (tgt) {

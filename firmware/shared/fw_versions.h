@@ -25,6 +25,8 @@
  */
 
 // ── hub ─────────────────────────────────────────────────────────────────────
+//   5  2026-12-25  Stored positions have a thin white border in the web app, no longer
+//                  a red one. Red is left to the camera on air.
 //   4  2026-12-25  On a computer's USB port it no longer loses part of what the PC app
 //                  sends while an update is going through. Updates over USB take a
 //                  fraction of the time, and no command given meanwhile is lost.
@@ -38,9 +40,11 @@
 //                  or over OSC. Locations: each with its own cameras, switcher and
 //                  screens. Camera numbers up to 20. The person tracker's windows come
 //                  from the switcher.
-#define FW_VERSION_HUB        4
+#define FW_VERSION_HUB        5
 
 // ── sat ─────────────────────────────────────────────────────────────────────
+//   4  2026-12-25  Stored positions have a thin white border in the web app, no longer
+//                  a red one. Red is left to the camera on air.
 //   3  2026-12-25  Home Zoom, Home Slider and Ref 0/0 in the web app: hold a camera's
 //                  button for half a second. The web app's E-STOP goes out as it is
 //                  touched, not when the finger lifts.
@@ -49,7 +53,7 @@
 //   1  2026-12-25  Says which version it runs, takes new ones without a cable, and keeps
 //                  the name and channel it was flashed with. Camera numbers up to 20. A
 //                  mount that gets another number keeps its connection.
-#define FW_VERSION_SAT        3
+#define FW_VERSION_SAT        4
 
 // ── amoled ──────────────────────────────────────────────────────────────────
 //   2  2026-12-25  Passes new versions on to the Teensy behind it. One on trial waits
@@ -88,6 +92,9 @@
 #define FW_VERSION_TEENSYTS3  3
 
 // ── p4display ───────────────────────────────────────────────────────────────
+//   3  2026-12-25  Stored positions have a thin white border, and on Home a white ring,
+//                  no longer red. Red is left to the camera on air. A subject chosen on
+//                  one screen shows on the others at once.
 //   2  2026-12-25  Home Zoom, Home Slider and Ref 0/0: hold a camera's tile or button
 //                  for half a second. Letting go of the stick with another finger still
 //                  on the zoom no longer swings the camera. E-STOP goes out as it is
@@ -95,4 +102,4 @@
 //   1  2026-12-25  Says which version it runs. Red and green borders. The cameras of the
 //                  location it is at, with numbers up to 20. The mounts are in Config,
 //                  and the bar at the top has more room.
-#define FW_VERSION_P4DISPLAY  2
+#define FW_VERSION_P4DISPLAY  3

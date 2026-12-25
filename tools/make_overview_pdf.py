@@ -328,7 +328,7 @@ def build():
            "Release: same address, int 0", "cell")],
         [P("<b>Shot button that shows its state</b>", "cellb"),
          P("Press: <font face='Courier'>/pts/cam/1/goto</font> int 7. Feedback on "
-           "<font face='Courier'>/pts/cam/1/slot/7/state</font>: 1 red (stored), "
+           "<font face='Courier'>/pts/cam/1/slot/7/state</font>: 1 white (stored), "
            "2 amber (on its way), 3 green (arrived).", "cell")],
         [P("<b>One speed button per camera</b>", "cellb"),
          P("<font face='Courier'>/pts/cam/1/speed/pt/inc</font> cycles 1-2-3-4-1 per "

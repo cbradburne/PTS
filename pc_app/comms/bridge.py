@@ -51,6 +51,7 @@ from .protocol import (PacketReader, Packet, Cmd, decode_health, bridge_reinits,
                        HUB_NET_P_UDP6, HUB_NET_P_IP6, HUB_NET_P_OTHER)
 from .reboot_check import NodeReport, rebooted, wrapped
 from .startup_quiet import StartupQuiet, start_up_reason, START_UP_S
+from .fw_update import is_taking
 from .fw_versions import FirmwareWatch, decode_fw_record
 
 log = logging.getLogger(__name__)
@@ -925,11 +926,19 @@ class Bridge:
         self._note_mount_outage(pkt)
         self._note_hub_net(pkt)
         self._note_node_health(pkt)
+        self._note_update(pkt)
         for cb in self._callbacks:
             try:
                 cb(pkt)
             except Exception as e:
                 log.error(f"Packet callback error: {e}")
+
+    _fw_taken_t = 0.0            # when a board last said that it is taking in new firmware
+
+    def _note_update(self, pkt: Packet) -> None:
+        """An update is under way, from this app or another: see _wedge_check."""
+        if pkt.cmd == Cmd.FW_STATE and is_taking(pkt.payload):
+            self._fw_taken_t = time.monotonic()
 
     _empty_reads = 0             # in a row on this link, each a read timeout long
     _silent_from = 0.0           # when the silence began
@@ -2449,11 +2458,18 @@ class Bridge:
                                cluster on one unit or spread across the shared link.
           pending            — total commands still awaiting an ACK.
 
+        While a board takes in new firmware, every mount counts as having answered.
+        Answers can be late or lost then without the link being stuck, and restarting
+        the hub would throw the update away: on 2026-12-25 it was 11 s short of that.
+        The board says so several times a second, so this ends with the update, or
+        with the link to that board; from then on everything counts afresh.
+
         Also prunes entries older than 60 s so the dict can't grow without bound
         (e.g. a permanently-absent mount queried every few seconds).
         """
         oldest = 0.0
         oldest_mount = 0
+        taken = self._fw_taken_t
         with self._diag_lock:
             for s in [s for s, (t, _n, _m) in self._pending_acks.items()
                       if now - t > 60.0]:
@@ -2461,7 +2477,7 @@ class Bridge:
             for t, _name, mt in self._pending_acks.values():
                 if mt not in self._acked_mounts and mt not in self._rx_mounts:
                     continue                      # absent mount — never escalate
-                if now - self._mount_last_ack.get(mt, 0.0) < self.MOUNT_ACK_STALE_S:
+                if now - max(self._mount_last_ack.get(mt, 0.0), taken) < self.MOUNT_ACK_STALE_S:
                     continue                      # still ACKing — not wedged
                 if now - self._mount_last_rx.get(mt, 0.0) > self.MOUNT_SILENT_S:
                     continue                      # not talking at all — it is
@@ -2470,7 +2486,7 @@ class Bridge:
                     continue                      # being powered up or flashed:
                                                   # on 2026-10-07 cam1's flash
                                                   # forced a reconnect of the hub
-                age = now - t
+                age = now - max(t, taken)
                 if age > oldest:
                     oldest = age
                     oldest_mount = mt

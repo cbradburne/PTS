@@ -209,6 +209,11 @@ class _State:
         return _State(session, state, why, block, pieces, kind, payload[12:STATE_LEN])
 
 
+def is_taking(payload: bytes) -> bool:
+    """A board's STATE: is it, or the Teensy behind it, taking in new firmware just now?"""
+    return len(payload) >= STATE_LEN and payload[3] == ST_TAKING
+
+
 class FwSend:
     """What to send one board next.
 
