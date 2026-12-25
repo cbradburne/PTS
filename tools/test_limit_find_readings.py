@@ -572,11 +572,11 @@ class _Win:
 
     class _status_label:
         text = ""
-        setText = classmethod(lambda cls, t: setattr(cls, "text", t))
+        say = classmethod(lambda cls, t, for_ms: setattr(cls, "text", t))
 
     _mm = _MM()
     _cam_btns = {1: None}                      # the cameras shown here
-    _say_limits = mw.MainWindow._say_limits
+    _say_result, RESULT_MS = mw.MainWindow._say_result, mw.MainWindow.RESULT_MS
 
 
 mw.save_config = lambda cfg: None

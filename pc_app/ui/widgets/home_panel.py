@@ -27,12 +27,14 @@ from ui.ask import yes_or_no
 from ..ui_scale import px as _px, scaled_style as _scaled_style
 from .estop_button import EStopButton
 from .position_grid import (BORDER_AT, BORDER_EMPTY, BORDER_FLASH_A, BORDER_FLASH_B,
-                            BORDER_NOT_AT, CAM_COLORS)
+                            CAM_COLORS)
 
 REF  = None                                   # in the place of an axis
 WHAT = ((Axis.ZOOM, "Home Zoom"), (Axis.SLIDER, "Home Slider"), (REF, "Ref 0/0"))
 
-_BORDER = {Homed.NOT: BORDER_EMPTY, Homed.YES: BORDER_AT, Homed.FAILED: BORDER_NOT_AT}
+BORDER_FAILED = "#F44336"
+
+_BORDER = {Homed.NOT: BORDER_EMPTY, Homed.YES: BORDER_AT, Homed.FAILED: BORDER_FAILED}
 
 
 class CamButton(QPushButton):

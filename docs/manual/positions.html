@@ -93,13 +93,24 @@
     run itself. The PC app then drives the run the old way, for as long as it is
     open; the web app says the mount needs updating rather than starting it.</div>
 
-    <h2>In the PC app</h2>
+    <h2 id="pc-app">In the PC app</h2>
     <p>The PC app shows its cameras as a <strong>position grid</strong> — ten
-    slots per camera, each a button. A filled slot has a coloured border; an empty
-    one is blank. Tap to recall, or use store/clear controls to manage a slot. The
-    grid mirrors live state, so a shot recalled from another surface lights up here
-    too. Slots can be named — see <a href="names.html">Camera &amp; position
-    names</a>.</p>
+    slots per camera, each a button. Tap to recall, or use store/clear controls to
+    manage a slot. The border says how a slot stands:</p>
+    <table>
+      <tr><th style="width:30%">Border</th><th>What it means</th></tr>
+      <tr><td><strong>White</strong></td><td>A shot is stored here</td></tr>
+      <tr><td><strong>Flashing yellow</strong></td><td>The camera is on its way to
+      it</td></tr>
+      <tr><td><strong>Green</strong></td><td>The camera is there</td></tr>
+      <tr><td><strong>Dark grey</strong></td><td>Empty</td></tr>
+    </table>
+    <p>A frame round a camera's whole row is something else: red for the camera on air,
+    green for the one on preview (<a href="locations.html">On air &amp;
+    locations</a>).</p>
+    <p>The grid mirrors live state, so a shot recalled from another surface lights up
+    here too. Slots can be named, and an empty one keeps its name — see
+    <a href="names.html">Camera &amp; position names</a>.</p>
 
     <figure class="shot" data-file="pc-app.png">
       <img src="../assets/img/pc-app.png" alt="The PC app position grid"

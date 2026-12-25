@@ -3,10 +3,12 @@ PositionGrid — the position recall/store grid: a row for each camera of this P
 location, up to five, with ten positions each.
 
 Each row has its colour.  Each position button border shows:
-  Grey         — no position stored (slot empty on mount)
-  Red          — position stored, camera NOT currently there
+  Dark grey    — no position stored (slot empty on mount)
+  White, thin  — position stored, camera NOT currently there
   Green        — position stored, camera IS currently there (mount reports AT_POSITION)
   Yellow/dark  — camera is actively moving to this position (1 Hz flash)
+Red is for the camera on air alone (_OnAirFrame).  Stored was red until 2026-12-25, and on
+a full grid the border round the row on air was one red of twenty.
 
 Slot occupancy and AT_POSITION state come from the mount (slot_occupied_mask /
 slot_at_mask in STATUS packets / STATE_REPORT).  Coordinates are never held
@@ -16,7 +18,7 @@ Each button's text is its slot's name, always: stored position or not, mount
 on or off.  The border says whether a position is there; the name says where
 a point stored there is meant to go.  It was hidden behind the slot number
 until a position was stored, so storing to a named slot made a name appear
-the operator had not seen (2026-10-08).
+the operator had not seen (2026-10-08).  It is as large as its button allows.
 
 Right side of each row: a FocusButton — one autofocus on that mount's camera —
 then two RotaryDial widgets (Slide speed, Pan/Tilt speed).
@@ -33,9 +35,12 @@ from PyQt6.QtWidgets import (
     QLabel, QSizePolicy, QInputDialog,
     QStyleOptionButton, QStylePainter, QStyle
 )
-from PyQt6.QtCore import pyqtSignal, Qt, QTimer, QRectF
-from PyQt6.QtGui import QColor, QPalette, QPaintEvent, QPainter, QPainterPath
+from PyQt6.QtCore import pyqtSignal, Qt, QTimer, QRect, QRectF
+from PyQt6.QtGui import (
+    QColor, QFont, QPalette, QPaintEvent, QPainter, QPainterPath, QTextOption
+)
 
+from .fit_text import type_to_fit
 from .rotary_dial import RotaryDial
 from .focus_button import FocusButton
 from comms import on_air
@@ -43,6 +48,7 @@ from comms.protocol import NUM_MOUNTS
 from config.position_store import PositionStore
 from ui import virtual_keyboard
 from ui.ask import yes_or_no
+from ui.ui_scale import qss
 
 
 # ---------------------------------------------------------------------------
@@ -50,22 +56,43 @@ from ui.ask import yes_or_no
 # ---------------------------------------------------------------------------
 
 class WrappingButton(QPushButton):
+    """Its text is broken between the words, and as large as it fits: `most` pixels, or
+    less for a long word.  One that is too long at LEAST is broken as well."""
+
+    LEAST = 9                      # px; below it nobody reads it anyway
+
+    def __init__(self, text: str) -> None:
+        super().__init__(text)
+        self.most = 24
+        self.edge = 10             # px kept free on every side, the widest border included
+
+    def type_size(self) -> int:
+        room = self._room()
+        return type_to_fit(self._type(), self.text(), room.width(), room.height(),
+                           self.most, self.LEAST)
+
+    def _room(self) -> QRect:
+        # The same whatever the border, so that no word moves when a camera arrives.
+        return self.rect().adjusted(self.edge, self.edge, -self.edge, -self.edge)
+
+    def _type(self) -> QFont:
+        font = self.font()
+        font.setBold(True)
+        return font
+
     def paintEvent(self, event: QPaintEvent) -> None:
         opt = QStyleOptionButton()
         self.initStyleOption(opt)
-        text = opt.text
         opt.text = ""
         p = QStylePainter(self)
         p.drawControl(QStyle.ControlElement.CE_PushButton, opt)
-        if text:
-            content_rect = self.style().subElementRect(
-                QStyle.SubElement.SE_PushButtonContents, opt, self)
-            p.setPen(self.palette().color(QPalette.ColorRole.ButtonText))
-            p.drawText(
-                content_rect,
-                int(Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap),
-                text,
-            )
+        font = self._type()
+        font.setPixelSize(self.type_size())
+        p.setFont(font)
+        p.setPen(self.palette().color(QPalette.ColorRole.ButtonText))
+        how = QTextOption(Qt.AlignmentFlag.AlignCenter)
+        how.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        p.drawText(QRectF(self._room()), self.text(), how)
 
 
 # ---------------------------------------------------------------------------
@@ -100,11 +127,12 @@ colour_rows((1, 2, 3, 4, 5))
 ALL_CAMS = range(1, NUM_MOUNTS + 1)
 
 BORDER_EMPTY          = "#4A4A4A"
+BORDER_STORED         = "#C3CED4"
 BORDER_AT             = "#4CAF50"
-BORDER_NOT_AT         = "#F44336"
 BORDER_FLASH_A        = "#FFC107"
 BORDER_FLASH_B        = "#2A2A2A"
 BORDER_CLEAR_SELECTED = "#FF9800"   # orange — slot selected for deletion
+BORDER_ARROW          = "#37474F"   # ◀ and ▶, at rest
 
 # ---------------------------------------------------------------------------
 # Mode constants
@@ -118,22 +146,21 @@ MODE_CLEAR      = "clear"
 
 # Metrics scale with the button, so the grid looks the same on any screen.
 #
-# These were fixed at 22px radius / 24px font against a 130x120 button, which
-# is right on a 1920x1080 screen and wrong on every other one: the app runs
-# full screen, so a display with more logical pixels got the same size grid in
-# a bigger space and it read as small and over-spaced.  Set from the height the
-# row actually gets — see PositionGrid._relayout().
+# These were fixed pixel counts once, right on a 1920x1080 screen and wrong on
+# every other one: the app runs full screen, so a display with more logical
+# pixels got the same size grid in a bigger space and it read as small and
+# over-spaced.  Set from the height the row actually gets — see
+# PositionGrid._relayout().
 # The button is not the whole row: it floats in the camera's coloured band,
 # and that band is as much of the look as the button is.  120 in a 178px row on
 # the screen this was designed against.
 _BTN_H_FRAC      = 120.0 / 178.0
-# The button's own shape, and the dials beside it, both as originally drawn.
-# Without the aspect cap the buttons simply absorbed every spare pixel of width
-# and came out stretched — wider than tall, which they never were — while the
-# dials were squeezed down onto their 72px floor.
-_BTN_ASPECT      = 130.0 / 120.0
+# The button's own shape.  It was 130 x 120 with 30px gaps until 2026-12-25; the
+# gaps went to the words, which are what an operator reads.  It is a cap: where
+# the row has not the width for it, the buttons are narrower, never the gaps.
+_BTN_ASPECT      = 1.30
+_GAP_FRAC        = 0.10            # of button height, the least between two buttons
 _DIAL_FRAC       = 0.78            # of button height
-_DIAL_GAP_FRAC   = 0.10
 # The focus crosshair between button 10 and the dials: small beside them, and
 # still a comfortable touch target (48px on the 1920x1080 screen).
 _FOCUS_FRAC      = 0.42            # of button height
@@ -147,26 +174,36 @@ _ROW_MARGIN_FRAC = 0.25
 # button, so the crosshair gets space round it instead of the band's ends.
 # Hidden, the row is exactly the layout it was before they existed.
 # (The first cut, 2026-09-24, used 0.20 and even gaps; on a MacBook screen that
-# left more room at the ends of the row than around the crosshair.)
-_ROW_MARGIN_FRAC_FOCUS = 0.10
+# left more room at the ends of the row than around the crosshair.  The second,
+# 0.10, had button 1 touch the frame of a camera on air: that is 0.09 wide.)
+_ROW_MARGIN_FRAC_FOCUS = 0.15
 _FOCUS_PAD_FRAC        = 0.10      # extra gap each side of the focus button
 _ROW_MARGIN      = 4     # the value used before _relayout() has run once
 _BTN_RADIUS_FRAC = 22.0 / 120.0    # of the BUTTON height, as originally tuned
-_BTN_FONT_FRAC   = 24.0 / 120.0
 _BTN_BORDER_FRAC =  8.0 / 120.0
+_THIN_FRAC       = 0.55            # of that border: one that is only there to be found
+_NAME_FRAC       = 0.27            # the type, at most; a long name has less
+_NUMBER_FRAC     = 0.20            # an empty slot's number
+_WORD_PAD_FRAC   = 0.045           # between the border and the words
+
+# How much of the camera's colour is left in the words of an empty slot.  A name says
+# where to store which shot, and after a power cut that is all there is: every slot is
+# empty then.  A bare number says nothing, and stands back.
+_NAME_DIM, _NUMBER_DIM = 0.80, 0.55
 
 
-def _btn_stylesheet(bg: str, text: str, border: str, border_w: int = 8,
-                    radius: int = 22, font_px: int = 24) -> str:
+def _dimmed(colour: str, part: float) -> str:
+    c = QColor(colour)
+    return QColor.fromRgbF(c.redF() * part, c.greenF() * part, c.blueF() * part).name()
+
+
+def _btn_stylesheet(bg: str, text: str, border: str, border_w: int, radius: int) -> str:
     return f"""
         QPushButton {{
             background: {bg};
             color: {text};
             border: {border_w}px solid {border};
             border-radius: {radius}px;
-            font-size: {font_px}px;
-            font-weight: bold;
-            padding: 2px;
         }}
         QPushButton:pressed {{
             background: #111111;
@@ -302,9 +339,10 @@ class PositionGrid(QWidget):
         # recomputed from the height actually granted — see _relayout().
         self._row_layouts: dict[int, object] = {}
         self._row_h   = self._REF_ROW_H
+        self._btn_h   = self._REF_ROW_H
         self._radius  = round(self._REF_ROW_H * _BTN_RADIUS_FRAC)
-        self._font_px = round(self._REF_ROW_H * _BTN_FONT_FRAC)
         self._border  = round(self._REF_ROW_H * _BTN_BORDER_FRAC)
+        self._laid_out: tuple | None = None      # the size _relayout() has done
 
         # What is known of every camera there can be, shown or not, so that a row
         # is right from its first moment.  The widgets further down are only those
@@ -369,7 +407,7 @@ class PositionGrid(QWidget):
         root.setContentsMargins(6, 6, 6, 6)
         self._nothing = QLabel(self)             # what it says without a camera
         self._nothing.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._nothing.setStyleSheet("color: #90A4AE; font-size: 22px;")
+        self._nothing.setStyleSheet(qss("color: #90A4AE; font-size: 22px;"))
         self.show_rows(rows)
 
     # ------------------------------------------------------------------
@@ -404,7 +442,7 @@ class PositionGrid(QWidget):
             # limits the buttons, and a higher row would only be emptier.
             root.addSpacing(left_out * root.spacing())
             root.addStretch(left_out)
-        self._row_h = 0          # _relayout() skips a height it has already done
+        self._laid_out = None    # _relayout() skips a size it has already done
         self._relayout()
 
     def set_mode(self, mode: str) -> None:
@@ -412,15 +450,14 @@ class PositionGrid(QWidget):
 
     def set_active_mount(self, mount_id: int) -> None:
         self._active = mount_id
-        self._refresh_all_borders()
+        self._refresh_all_rows()
 
     def update_slot_masks(self, mount_id: int,
                           occupied_mask: int, at_mask: int) -> None:
         """Call when STATUS / STATE_REPORT arrives with updated slot bitmasks."""
         self._slot_occupied[mount_id] = occupied_mask
         self._slot_at[mount_id]       = at_mask
-        self._refresh_row_borders(mount_id)
-        self._refresh_row_labels(mount_id)
+        self.refresh_row(mount_id)
 
     def mark_subject_deleted(self, mount_id: int, subject_id: int) -> None:
         """Optimistically remove a look-at subject after a local delete.
@@ -434,7 +471,7 @@ class PositionGrid(QWidget):
 
     def set_target_slot(self, mount_id: int, slot: int | None) -> None:
         self._target_slot[mount_id] = slot
-        self._refresh_row_borders(mount_id)
+        self.refresh_row(mount_id)
 
     def refresh_button(self, mount_id: int, slot: int) -> None:
         btn = self._buttons.get((mount_id, slot))
@@ -476,14 +513,14 @@ class PositionGrid(QWidget):
         """Clear all selections and refresh borders (called when exiting clear mode)."""
         for selected in self._clear_selected.values():
             selected.clear()
-        self._refresh_all_borders()
+        self._refresh_all_rows()
 
     def set_mount_connected(self, mount_id: int, connected: bool) -> None:
         """Show/hide the inactive overlay, and blank the row while it is offline."""
         self._connected[mount_id] = connected
         # Repaint either way: coming online reveals the masks that arrived while
         # offline, going offline blanks whatever was on screen.
-        self._refresh_row_borders(mount_id)
+        self.refresh_row(mount_id)
         if not connected:
             # Clear arrow flash state so stale yellow/green doesn't persist after
             # a reconnect.  State will be re-derived from the first STATUS packet.
@@ -511,7 +548,7 @@ class PositionGrid(QWidget):
         self._show_focus = show
         for btn in self._focus_btns.values():
             btn.setVisible(show)
-        self._row_h = 0          # _relayout() skips a height it has already done
+        self._laid_out = None    # _relayout() skips a size it has already done
         self._relayout()
 
     def set_cam_ready(self, mount_id: int, ready: bool) -> None:
@@ -556,12 +593,7 @@ class PositionGrid(QWidget):
         if self._has_slider[mount_id] == has_slider:
             return
         self._has_slider[mount_id] = has_slider
-        # Refresh all 10 buttons in that row
-        for slot in range(10):
-            btn = self._buttons.get((mount_id, slot))
-            if btn:
-                self._apply_border(btn, mount_id, slot)
-        self._refresh_row_labels(mount_id)
+        self.refresh_row(mount_id)
 
     def set_look_at_mode(self, mount_id: int, look_at_mode: bool) -> bool:
         """Switch between look-at subject mode and standard position-slot mode.
@@ -577,11 +609,7 @@ class PositionGrid(QWidget):
         self._active_la_subj[mount_id] = -1
         self._subjects[mount_id] = [None] * 8
         self._look_at_mode[mount_id] = look_at_mode
-        for slot in range(10):
-            btn = self._buttons.get((mount_id, slot))
-            if btn:
-                self._apply_border(btn, mount_id, slot)
-        self._refresh_row_labels(mount_id)
+        self.refresh_row(mount_id)
         return True
 
     def _has_subject(self, mount_id: int, slot: int) -> bool:
@@ -609,14 +637,13 @@ class PositionGrid(QWidget):
         """Update the cached subject list for a slider mount (list of SubjectRecord or None)."""
         self._subjects[mount_id] = list(subjects[:8]) + [None] * max(0, 8 - len(subjects))
         if self._look_at_mode[mount_id]:
-            self._refresh_row_labels(mount_id)
-            self._refresh_row_borders(mount_id)
+            self.refresh_row(mount_id)
 
     def set_active_la_subject(self, mount_id: int, slot: int) -> None:
         """Highlight the selected look-at subject (-1 = none).  Refreshes borders."""
         self._active_la_subj[mount_id] = slot
         if self._look_at_mode[mount_id]:
-            self._refresh_row_borders(mount_id)
+            self.refresh_row(mount_id)
 
     # ------------------------------------------------------------------
     # Build layout
@@ -645,28 +672,25 @@ class PositionGrid(QWidget):
         avail = self.height() - m.top() - m.bottom() \
                 - self.layout().spacing() * (len(ROW_COLORS) - 1)
         row_h = max(self._MIN_ROW_H, avail // len(ROW_COLORS))
-        if row_h == self._row_h:
+        if self._laid_out == (row_h, self.width()):
             return                      # nothing moved; don't churn stylesheets
-        self._row_h   = row_h
+        self._laid_out = (row_h, self.width())
+        self._row_h    = row_h
 
         # Height sets the size; the leftover WIDTH becomes even spacing.
-        #
-        # This is what the layout always did on the screen it was drawn for —
-        # 130px buttons with roughly 30px between them — and it is the look
-        # being matched.  Collecting the surplus in one place instead put a
-        # 300px hole between button 10 and the dials, and sizing from the width
-        # stretched the buttons out of shape.  Neither is what a bigger screen
-        # should do: it should give the same picture, larger.
+        # Collecting the surplus in one place instead put a 300px hole between
+        # button 10 and the dials, and sizing from the width stretched the
+        # buttons out of shape.  Neither is what a bigger screen should do: it
+        # should give the same picture, larger.
         btn_h = max(self._MIN_BTN_H, round(row_h * _BTN_H_FRAC))
-        btn_w = round(btn_h * _BTN_ASPECT)
         dial  = max(48, round(btn_h * _DIAL_FRAC))
         focus = max(28, round(btn_h * _FOCUS_FRAC))
 
         # Type, corners and border all scale with the button, or a 4K screen
         # gets 265px buttons with 24px digits rattling around inside them.
-        self._radius  = max(4, round(btn_h * _BTN_RADIUS_FRAC))
-        self._font_px = max(9, round(btn_h * _BTN_FONT_FRAC))
-        self._border  = max(2, round(btn_h * _BTN_BORDER_FRAC))
+        self._btn_h  = btn_h
+        self._radius = max(4, round(btn_h * _BTN_RADIUS_FRAC))
+        self._border = max(2, round(btn_h * _BTN_BORDER_FRAC))
 
         # Ten buttons and two dials, so 11 gaps.  With the focus button between
         # them, 13 items and 12 gaps, the ends tighter, and a pad either side
@@ -676,9 +700,14 @@ class PositionGrid(QWidget):
                                            else _ROW_MARGIN_FRAC)))
         pad      = round(btn_h * _FOCUS_PAD_FRAC) if show_focus else 0
         usable   = self.width() - m.left() - m.right() - row_margin * 2
-        leftover = usable - (10 * btn_w + 2 * dial
-                             + (focus + 2 * pad if show_focus else 0))
         gaps     = 12 if show_focus else 11
+        for_btns = usable - 2 * dial - (focus + 2 * pad if show_focus else 0)
+        # What fits, worked out here: left to the layout, buttons that do not
+        # fit are squeezed without a word, and the gaps with them.
+        btn_w    = min(round(btn_h * _BTN_ASPECT),
+                       (for_btns - gaps * max(3, round(btn_h * _GAP_FRAC))) // 10)
+        btn_w    = max(self._BTN_MIN_W, btn_w)
+        leftover = for_btns - 10 * btn_w
         spacing  = int(min(max(leftover / gaps, 3), btn_w * 0.35))
         # Whole-pixel gaps leave up to a pixel per gap over, and it collects at
         # the right-hand end.  With the focus button shown the ends are meant
@@ -689,9 +718,11 @@ class PositionGrid(QWidget):
             pad_l += spare // 2
             pad_r += spare - spare // 2
 
+        edge = self._border + round(btn_h * _WORD_PAD_FRAC)
         for btn in self._buttons.values():
             btn.setMaximumHeight(btn_h)
             btn.setMaximumWidth(btn_w)
+            btn.edge = edge
 
         # The dials scale with the row too.  They had a 72px minimum and no
         # maximum, so with the buttons expanding they were pushed to that floor
@@ -717,7 +748,7 @@ class PositionGrid(QWidget):
             hl.invalidate()              # the pads changed size under it
 
         for mid in list(self._row_containers):
-            self._refresh_row_borders(mid)
+            self.refresh_row(mid)
 
     _MIN_ROW_H = 56     # below this the digits stop being readable across a room
     _MIN_BTN_H = 38
@@ -725,9 +756,6 @@ class PositionGrid(QWidget):
     def resizeEvent(self, event):        # type: ignore[override]
         super().resizeEvent(event)
         self._relayout()
-
-    def _btn_target_width(self) -> int:
-        return 130
 
     def _build_camera_row(self, mount_id: int) -> QWidget:
         col = CAM_COLORS[mount_id]
@@ -793,8 +821,8 @@ class PositionGrid(QWidget):
         hl.addItem(pads[1])
 
         accent  = col["accent"]
-        pt_dial = RotaryDial(accent_colour=accent)
-        sl_dial = RotaryDial(accent_colour=accent)
+        pt_dial = RotaryDial(accent_colour=accent, label="PAN/TILT")
+        sl_dial = RotaryDial(accent_colour=accent, label="SLIDER")
         pt_dial.preset_changed.connect(self._make_pt_handler(mount_id))
         sl_dial.preset_changed.connect(self._make_sl_handler(mount_id))
         self._pt_dials[mount_id] = pt_dial
@@ -817,8 +845,33 @@ class PositionGrid(QWidget):
     # ------------------------------------------------------------------
 
     def _apply_border(self, btn: QPushButton, mount_id: int, slot: int) -> None:
+        """What the button looks like, all but the text on it."""
         col = CAM_COLORS[mount_id]
+        border, full, there = self._state_of(mount_id, slot)
 
+        named = self._label_text(mount_id, slot) != str(slot + 1)
+        empty = border == BORDER_EMPTY
+        if there:
+            words = "#FFFFFF"
+        elif not empty or (named and not self._connected[mount_id]):
+            words = col["btn_text"]             # an offline row is darkened as a whole
+        else:
+            words = _dimmed(col["btn_text"], _NAME_DIM if named else _NUMBER_DIM)
+
+        most  = max(btn.LEAST, round(self._btn_h * (_NUMBER_FRAC if empty and not named
+                                                    else _NAME_FRAC)))
+        width = self._border if full else max(2, round(self._border * _THIN_FRAC))
+        sheet = _btn_stylesheet(col["btn_bg"], words, border, width, self._radius)
+        # Mostly nothing is new, and the statuses come ten times a second.
+        if sheet != btn.styleSheet():
+            btn.setStyleSheet(sheet)
+        if most != btn.most:
+            btn.most = most
+            btn.update()
+
+    def _state_of(self, mount_id: int, slot: int) -> tuple[str, bool, bool]:
+        """Its border's colour, whether that has its full width, and whether the camera is
+        there, or looks at the subject."""
         # An offline mount shows nothing.  The overlay is only ~59% opaque, so
         # anything painted underneath stays legible through it, and STATUS is
         # relayed by the hub whether or not this app considers the mount
@@ -829,90 +882,42 @@ class PositionGrid(QWidget):
         # The masks are still stored by update_slot_masks(); only the drawing
         # waits.  set_mount_connected(True) repaints from them immediately.
         if not self._connected.get(mount_id, False):
-            btn.setStyleSheet(_btn_stylesheet(col["btn_bg"], col["btn_text"],
-                                              BORDER_EMPTY,
-                                          border_w=self._border,
-                                          radius=self._radius, font_px=self._font_px))
-            return
+            return BORDER_EMPTY, False, False
 
-        # Arrow buttons (slots 8-9 on look-at mounts) — state-driven border
-        if self._look_at_mode[mount_id] and slot >= 8:
-            arr = self._la_arrow_state[mount_id]
-            is_left  = (slot == 8)
-            if is_left:
-                if arr == 'left_moving':
-                    border = BORDER_FLASH_A if self._flash_on else BORDER_FLASH_B
-                elif arr == 'left_done':
-                    border = BORDER_AT
-                else:
-                    border = "#37474F"
-            else:  # slot == 9 (▶)
-                if arr == 'right_moving':
-                    border = BORDER_FLASH_A if self._flash_on else BORDER_FLASH_B
-                elif arr == 'right_done':
-                    border = BORDER_AT
-                else:
-                    border = "#37474F"
-            btn.setStyleSheet(_btn_stylesheet(col["btn_bg"], col["btn_text"], border,
-                                          border_w=max(2, self._border // 2),
-                                          radius=self._radius, font_px=self._font_px))
-            return
+        flash = BORDER_FLASH_A if self._flash_on else BORDER_FLASH_B
 
-        # Subject buttons (slots 0-7 on look-at mounts)
-        # Border colour only — background never changes (same as non-look-at slots).
-        # Green = stored + looking at, Red = stored + not looking at, Grey = empty.
-        if self._look_at_mode[mount_id] and slot < 8:
-            has_subject  = self._has_subject(mount_id, slot)
-            is_active_la = has_subject and self._active_la_subj[mount_id] == slot
-            if is_active_la:
-                border = BORDER_AT        # green — stored + camera currently looking at
-            elif has_subject:
-                border = BORDER_NOT_AT    # red   — stored + camera not looking at
-            else:
-                border = BORDER_EMPTY     # grey  — no subject stored
-            btn.setStyleSheet(_btn_stylesheet(col["btn_bg"], col["btn_text"], border,
-                                          border_w=self._border,
-                                          radius=self._radius, font_px=self._font_px))
-            return
+        if self._look_at_mode[mount_id]:
+            if slot >= 8:                       # the arrows, ◀ and ▶
+                side = 'left' if slot == 8 else 'right'
+                now  = self._la_arrow_state[mount_id]
+                if now == side + '_moving':
+                    return flash, False, False
+                return (BORDER_AT if now == side + '_done' else BORDER_ARROW), False, False
+            # The subjects.  Border colour only — the background never changes.
+            if not self._has_subject(mount_id, slot):
+                return BORDER_EMPTY, False, False
+            if self._active_la_subj[mount_id] == slot:
+                return BORDER_AT, True, True
+            return BORDER_STORED, False, False
 
-        # Normal position-slot buttons
-        occupied = bool(self._slot_occupied[mount_id] & (1 << slot))
-        at_pos   = bool(self._slot_at[mount_id]       & (1 << slot))
-
+        # Positions
         if self._mode == MODE_CLEAR and slot in self._clear_selected[mount_id]:
-            border = BORDER_CLEAR_SELECTED
-        elif not occupied:
-            border = BORDER_EMPTY
-        elif self._target_slot[mount_id] == slot:
-            border = BORDER_FLASH_A if self._flash_on else BORDER_FLASH_B
-        elif at_pos:
-            border = BORDER_AT
-        else:
-            border = BORDER_NOT_AT
+            return BORDER_CLEAR_SELECTED, True, False
+        if not self._slot_occupied[mount_id] & (1 << slot):
+            return BORDER_EMPTY, False, False
+        if self._target_slot[mount_id] == slot:
+            return flash, True, False
+        if self._slot_at[mount_id] & (1 << slot):
+            return BORDER_AT, True, True
+        return BORDER_STORED, False, False
 
-        btn.setStyleSheet(_btn_stylesheet(col["btn_bg"], col["btn_text"], border,
-                                          border_w=self._border,
-                                          radius=self._radius, font_px=self._font_px))
-
-    def _refresh_row_borders(self, mount_id: int) -> None:
+    def refresh_row(self, mount_id: int) -> None:
         for slot in range(10):
-            btn = self._buttons.get((mount_id, slot))
-            if btn:
-                self._apply_border(btn, mount_id, slot)
+            self.refresh_button(mount_id, slot)
 
-    def _refresh_row_labels(self, mount_id: int) -> None:
-        for slot in range(10):
-            btn = self._buttons.get((mount_id, slot))
-            if btn:
-                btn.setText(self._label_text(mount_id, slot))
-
-    def refresh_row_labels(self, mount_id: int) -> None:
-        """Public entry point — re-apply button labels for one row (look-at aware)."""
-        self._refresh_row_labels(mount_id)
-
-    def _refresh_all_borders(self) -> None:
+    def _refresh_all_rows(self) -> None:
         for mid in self._row_containers:
-            self._refresh_row_borders(mid)
+            self.refresh_row(mid)
 
     # ------------------------------------------------------------------
     # Flash timer
@@ -923,7 +928,7 @@ class PositionGrid(QWidget):
         for mid in self._row_containers:
             if self._target_slot[mid] is not None or \
                self._la_arrow_state[mid] in ('left_moving', 'right_moving'):
-                self._refresh_row_borders(mid)
+                self.refresh_row(mid)
 
     # ------------------------------------------------------------------
     # Click handlers

@@ -104,6 +104,7 @@ def start():
     global cfg, bridge, mm, w, store
     cfg = load_config(); cfg.numeric_keypad = False
     bridge = Bridge(); mm = MountManager(bridge); store = PositionStore()
+    mm._hb_timer.stop()              # what it sends is counted here: on a slow computer it came in between
     w = main_window.MainWindow(cfg, bridge, mm, store, joystick.JoystickHandler())
     w.resize(1500, 1000); w.show()
     bridge._transport, bridge._connected = types.SimpleNamespace(alive=True, write=lambda b: None), True
@@ -300,13 +301,11 @@ assert cam_tabs() == ["Camera 3", "Camera 1", "Camera 12"] and dlg._cam_tabs[3] 
     f"{cam_tabs()}; what was typed in Camera 3's is {'there' if dlg._cam_tabs.get(3) is kept else 'gone'}"
 assert ops() == 6 and pairs() == ["Cam 3", "Left", "Cam 12", "Cam 2  (at no location)", "Cam 7  (Foyer)"], pairs()
 for m in (3, 1, 12): status(m)
-mm._hb_timer.stop()                  # it asks every camera, every few seconds: this is about the tabs
 to_hub()
 for i in range(tabs.count()):
     if tabs.tabText(i).startswith("Camera "):
         tabs.setCurrentIndex(i); app.processEvents()
 assert [m for m, _ in to_hub(Cmd.GET_CONFIG)] == [3, 1, 12], "a tab asks another camera for its settings"
-mm._hb_timer.start()
 print("   a tab for each, in order; Homing; every pairing with where OK")
 
 # ---------------------------------------------------------------------------

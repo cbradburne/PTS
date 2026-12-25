@@ -1,20 +1,22 @@
 """
 MainWindow — operator interface.
 
-Layout (matches reference screenshots):
+Layout:
 
   ┌─────────────────────────────────────────────────────────────────────┐
-  │ [Move|Edit]  [Cam1][Cam2][Cam3][Cam4][Cam5]  [status]  [SET][ESTOP]│
+  │ [Move][Edit]  [Cam1][Cam2][Cam3][Cam4][Cam5]  the hub  [Clear][SET] │
   ├─────────────────────────────────────────────────────────────────────┤
-  │                                                           Pan Slide  │
-  │  [1][2][3][4][5][6][7][8][9][10]  ◎   ◎    ← CAM 1 (green)        │
-  │  [1][2][3][4][5][6][7][8][9][10]  ◎   ◎    ← CAM 2 (blue)         │
-  │  [1][2][3][4][5][6][7][8][9][10]  ◎   ◎    ← CAM 3 (olive)        │
-  │  [1][2][3][4][5][6][7][8][9][10]  ◎   ◎    ← CAM 4 (teal)         │
-  │  [1][2][3][4][5][6][7][8][9][10]  ◎   ◎    ← CAM 5 (purple)       │
+  │  [1][2][3][4][5][6][7][8][9][10]   slider  pan/tilt  ← green        │
+  │  [1][2][3][4][5][6][7][8][9][10]   slider  pan/tilt  ← blue         │
+  │  [1][2][3][4][5][6][7][8][9][10]   slider  pan/tilt  ← olive        │
+  │  [1][2][3][4][5][6][7][8][9][10]   slider  pan/tilt  ← teal         │
+  │  [1][2][3][4][5][6][7][8][9][10]   slider  pan/tilt  ← purple       │
   ├─────────────────────────────────────────────────────────────────────┤
-  │ [⚙ Config]  [CV Track]  [Find Limits]     [status label]   [Exit]  │
+  │ [Config][CC][CV Track]  the location  [Run]  what goes on  [E-STOP] │
   └─────────────────────────────────────────────────────────────────────┘
+
+The E-STOP has its corner to itself.  Exit, which stood beside it until 2026-12-25 and
+closed the app at one press, is in Config and asks first.
 
 The cameras are those of this PC's location (config/here.py), up to five.
 A camera's button at the top selects it.  Held, it opens Home Zoom, Home Slider and
@@ -39,13 +41,14 @@ from .widgets.position_grid import (
     PositionGrid, MODE_MOVE, MODE_LABEL_EDIT, MODE_SET, MODE_CLEAR, ALL_CAMS, CAM_COLORS
 )
 from .widgets.estop_button import EStopButton, EStopGuard
+from .widgets.fit_text import FitLabel
 from .widgets.home_panel import CamButton, HomePanel
 from .widgets.nudge_overlay import NudgeOverlay
 from .widgets.slider_travel_anim import SliderTravelAnim
 from .dialogs.config_dialog import ConfigDialog
 from . import virtual_keyboard
 from . import ui_scale
-from .ask import message_box, tell
+from .ask import message_box, tell, yes_or_no
 from comms import limit_find
 from comms.homing import Homed
 from comms.bridge import Bridge
@@ -344,22 +347,26 @@ class MainWindow(QMainWindow):
         central = QWidget()
         self.setCentralWidget(central)
         root = QVBoxLayout(central)
-        root.setContentsMargins(_px(6), _px(6), _px(6), _px(6))
+        root.setContentsMargins(_px(6), _px(6), 0, 0)      # the corner is the E-STOP's
         root.setSpacing(_px(4))
+        upper = QVBoxLayout()
+        upper.setContentsMargins(0, 0, _px(6), 0)
+        upper.setSpacing(_px(4))
+        root.addLayout(upper, stretch=1)
 
         # ---- Top bar ----
-        root.addWidget(self._build_top_bar())
+        upper.addWidget(self._build_top_bar())
 
         sep = QFrame()
         sep.setFrameShape(QFrame.Shape.HLine)
         sep.setStyleSheet("color:#222;")
-        root.addWidget(sep)
+        upper.addWidget(sep)
 
         # ---- Position grid ----
         self._grid = PositionGrid(self._store, rows=())
         self._show_rows()
         self._grid.set_focus_buttons(self._config.focus_buttons)
-        root.addWidget(self._grid, stretch=1)
+        upper.addWidget(self._grid, stretch=1)
 
         # ---- Nudge overlay (child of central widget, floats above grid) ----
         self._nudge_overlay = NudgeOverlay(self._mm, parent=central)
@@ -372,7 +379,7 @@ class MainWindow(QMainWindow):
         sep2 = QFrame()
         sep2.setFrameShape(QFrame.Shape.HLine)
         sep2.setStyleSheet("color:#222;")
-        root.addWidget(sep2)
+        upper.addWidget(sep2)
 
         # ---- Bottom bar ----
         root.addWidget(self._build_bottom_bar())
@@ -418,37 +425,39 @@ class MainWindow(QMainWindow):
         self._cam_btns_widget = self._build_cam_selector()
         grid.addWidget(self._cam_btns_widget, 0, 1, A.AlignVCenter | A.AlignHCenter)
 
-        # ---- Right: status label + Clear + SET ----
+        # ---- Right: how things stand with the hub, Clear, SET ----
         right = QWidget()
         right_hl = QHBoxLayout(right)
         right_hl.setContentsMargins(_px(0), _px(0), _px(0), _px(0))
         right_hl.setSpacing(_px(6))
 
-        right_hl.addStretch()  # push buttons to the right edge
-
-        self._conn_label = QLabel("Not connected")
-        self._conn_label.setStyleSheet(_qss("color:#555; font-size:10px;"))
-        right_hl.addWidget(self._conn_label)
-
-        right_hl.addSpacing(8)
+        self._conn_label = self._message_label()
+        self._conn_label.setText("Not connected")
+        right_hl.addWidget(self._conn_label, 1)
 
         self._clear_mode_btn = QPushButton("Clear")
         self._clear_mode_btn.setFixedHeight(_px(60))
-        self._clear_mode_btn.setMinimumWidth(_px(100))
         self._clear_mode_btn.setStyleSheet(_clear_mode_btn_style(False))
         self._clear_mode_btn.clicked.connect(self._toggle_clear_mode)
         right_hl.addWidget(self._clear_mode_btn)
 
         self._set_btn = QPushButton("SET")
         self._set_btn.setFixedHeight(_px(60))
-        self._set_btn.setMinimumWidth(_px(80))
         self._set_btn.setStyleSheet(_set_btn_style(False))
         self._set_btn.clicked.connect(self._on_set_btn)
         right_hl.addWidget(self._set_btn)
 
-        grid.addWidget(right, 0, 2, A.AlignVCenter | A.AlignRight)
+        grid.addWidget(right, 0, 2, A.AlignVCenter)
 
         return container
+
+    def _message_label(self) -> FitLabel:
+        """For what the app has to say, on the left of the last buttons in a bar."""
+        label = FitLabel("#B0BEC5", most=_px(19), loud=_px(24), least=_px(10),
+                         room=_px(125), high=_px(60))
+        label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        label.setContentsMargins(_px(10), 0, _px(12), 0)
+        return label
 
     def _build_cam_selector(self) -> QWidget:
         w  = QWidget()
@@ -493,15 +502,22 @@ class MainWindow(QMainWindow):
         # Three-column grid so Run is always perfectly centred.
         container = QWidget()
         grid = QGridLayout(container)
-        grid.setContentsMargins(_px(4), _px(4), _px(4), _px(4))
-        grid.setSpacing(_px(0))
+        grid.setContentsMargins(_px(4), _px(4), 0, 0)
+        grid.setSpacing(0)           # not _px(0): that is 1
         grid.setColumnStretch(0, 1)  # left
         grid.setColumnStretch(1, 0)  # centre — Run button
         grid.setColumnStretch(2, 1)  # right
+        # And a strip on the right and below, up to the edges of the window: the E-STOP's.
+        beyond = _px(4) + _px(6)
+        self._estop_btn = EStopButton(beyond=beyond)
+        high = self._estop_btn.minimumHeight() - beyond
+        grid.setColumnMinimumWidth(3, beyond)
+        grid.setRowMinimumHeight(0, high)
+        grid.setRowMinimumHeight(1, beyond)
 
         A = Qt.AlignmentFlag
 
-        # ---- Left: Config / CV Track / Stop Tracking + status label ----
+        # ---- Left: Config / CC / CV Track, where this PC is, Stop Tracking ----
         left = QWidget()
         left_hl = QHBoxLayout(left)
         left_hl.setContentsMargins(_px(0), _px(0), _px(0), _px(0))
@@ -540,10 +556,6 @@ class MainWindow(QMainWindow):
 
         left_hl.addStretch()
 
-        self._status_label = QLabel("")
-        self._status_label.setStyleSheet(_qss("color:#546E7A; font-size:10px;"))
-        left_hl.addWidget(self._status_label)
-
         grid.addWidget(left, 0, 0, A.AlignVCenter | A.AlignLeft)
 
         # ---- Centre: Run ----
@@ -554,29 +566,22 @@ class MainWindow(QMainWindow):
         self._run_mode_btn.clicked.connect(self._toggle_run_mode)
         grid.addWidget(self._run_mode_btn, 0, 1, A.AlignVCenter | A.AlignHCenter)
 
-        # ---- Right: E-Stop + Exit ----
+        # ---- Right: the E-STOP, no other button near it.  What the app has to say is
+        # beside it: that is where one looks when an E-STOP could not be sent.
         right = QWidget()
-        right_hl = QHBoxLayout(right)
-        right_hl.setContentsMargins(_px(0), _px(0), _px(0), _px(0))
-        right_hl.setSpacing(_px(6))
-
-        right_hl.addStretch()
-
-        self._estop_btn = EStopButton()
-        right_hl.addWidget(self._estop_btn)
+        right_gl = QGridLayout(right)
+        right_gl.setContentsMargins(0, 0, 0, 0)
+        right_gl.setHorizontalSpacing(_px(6))
+        right_gl.setVerticalSpacing(0)
+        right_gl.setRowMinimumHeight(0, high)
+        right_gl.setRowMinimumHeight(1, beyond)
+        right_gl.setColumnStretch(0, 1)
+        self._status_label = self._message_label()
+        right_gl.addWidget(self._status_label, 0, 0)
+        right_gl.addWidget(self._estop_btn, 0, 1, 2, 1)
         self._estop_guard = EStopGuard(self._estop_btn, self)
 
-        exit_btn = QPushButton("Exit")
-        exit_btn.setFixedHeight(_px(60))
-        exit_btn.setStyleSheet(_qss("""
-            QPushButton { background:#B71C1C; color:#FFF; font-size: 20px;
-                border: 4px solid #F00; border-radius: 20px; padding:4px 16px; }
-            QPushButton:pressed { background:#0D0D0D; }
-        """))
-        exit_btn.clicked.connect(self.close)
-        right_hl.addWidget(exit_btn)
-
-        grid.addWidget(right, 0, 2, A.AlignVCenter | A.AlignRight)
+        grid.addWidget(right, 0, 2, 2, 2)
 
         return container
 
@@ -773,8 +778,8 @@ class MainWindow(QMainWindow):
         st    = self._mm.state(mount_id)
         slots = [s for s in range(10) if st.slot_occupied_mask & (1 << s)]
         if len(slots) < 2:
-            self._status_label.setText(
-                f"Camera {mount_id}: need 2+ saved positions to start a run sequence.")
+            self._say_result(mount_id, f"Camera {mount_id}: need 2+ saved positions "
+                                       "to start a run sequence.")
             return
         if st.run_flags is not None:
             # The mount runs it (CMD_START_RUN, shared/pos_run.h), so it keeps
@@ -804,8 +809,8 @@ class MainWindow(QMainWindow):
                     subj = i
                     break
         if subj < 0:
-            self._status_label.setText(
-                f"Camera {mount_id}: select a subject before starting look-at run.")
+            self._say_result(mount_id, f"Camera {mount_id}: select a subject before "
+                                       "starting look-at run.")
             return
         rs = self._run_states[mount_id]
         rs['la_dir']  = 0        # start toward min limit
@@ -1035,8 +1040,7 @@ class MainWindow(QMainWindow):
     def _on_store(self, mount_id: int, slot: int) -> None:
         st = self._mm.state(mount_id)
         if not st.connected:
-            self._status_label.setText(
-                f"Cannot store — Camera {mount_id} is not connected")
+            self._say_result(mount_id, f"Cannot store — Camera {mount_id} is not connected")
             return
 
         # Coordinates are stored on the Teensy via CMD_STORE_POS.
@@ -1300,7 +1304,7 @@ class MainWindow(QMainWindow):
         self._watch_hub()
         shown = mount_id in self._cam_btns
         if shown:
-            self._say_link(f"Cam {mount_id} connected", _accent_hex(mount_id))
+            self._say_link(f"Cam {mount_id} connected")
             self._cam_containers[mount_id].set_connected(True)
         # Apply the slot masks from the STATUS packet that triggered this signal
         # *before* removing the overlay, so correct borders are visible immediately
@@ -1372,12 +1376,12 @@ class MainWindow(QMainWindow):
             elif axis == int(Axis.ZOOM):
                 mc.zoom_min = mc.zoom_max = None
             save_config(self._config)
-            self._say_limits(mount_id, f"Cam {mount_id} {name}: "
+            self._say_result(mount_id, f"Cam {mount_id} {name}: "
                                        f"{limit_find.no_limits_short(axis, rep)}")
             return
         if limit_find.result_of(rep, no_limits=False) == LIMIT_FIND_STOPPED:
             # Broken off in time: these are the limits it had.
-            self._say_limits(mount_id, f"Cam {mount_id} {name}: find stopped — "
+            self._say_result(mount_id, f"Cam {mount_id} {name}: find stopped — "
                                        "the limits are as they were.")
             return
         if axis == int(Axis.SLIDER):
@@ -1402,20 +1406,22 @@ class MainWindow(QMainWindow):
         else:
             detail = f"{min_steps} → {max_steps} steps"
         save_config(self._config)
-        self._say_limits(mount_id, f"Limits found — Cam {mount_id} {name}: {detail}")
+        self._say_result(mount_id, f"Limits found — Cam {mount_id} {name}: {detail}")
 
     def _on_home_complete(self, mount_id: int, axis: int) -> None:
         # After one that failed too, and _on_limits_found has just said that.
         if self._mm.homed(mount_id, axis) == Homed.YES:
             name = 'Slider' if axis == int(Axis.SLIDER) else 'Zoom'
-            self._say_limits(mount_id, f"Cam {mount_id} {name}: homed")
+            self._say_result(mount_id, f"Cam {mount_id} {name}: homed")
 
     def _on_ref_confirmed(self, mount_id: int, _pan_deg: float, _tilt_deg: float) -> None:
-        self._say_limits(mount_id, f"Cam {mount_id}: reference set")
+        self._say_result(mount_id, f"Cam {mount_id}: reference set")
 
-    def _say_limits(self, mount_id: int, text: str) -> None:
+    RESULT_MS = 30_000            # how long it says how something went
+
+    def _say_result(self, mount_id: int, text: str) -> None:
         if mount_id in self._cam_btns:       # another location's is no news here
-            self._status_label.setText(text)
+            self._status_label.say(text, for_ms=self.RESULT_MS)
 
     # ------------------------------------------------------------------
     # Action buttons
@@ -1451,6 +1457,7 @@ class MainWindow(QMainWindow):
         dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         dlg.accepted.connect(self._on_config_accepted)
         dlg.finished.connect(lambda _: setattr(self, "_config_dlg", None))
+        dlg.exit_requested.connect(self._on_exit)
         dlg.show()
         # raise_() ONLY — no activateWindow().  Making a window "key" at the
         # AppKit level is what asks macOS to bring the operator TO it, and with
@@ -1464,6 +1471,29 @@ class MainWindow(QMainWindow):
         # raise is applied before the window manager has finished placing the
         # window, which is how it ended up behind everything else.
         QTimer.singleShot(0, dlg.raise_)
+
+    # A mount goes on with these by itself.  (A jog it does not: that ends with the app.)
+    _GOES_ON = (MountState.MOVING_TO_POS, MountState.LOOK_AT_PRE_AIM, MountState.LOOK_AT_MOVE,
+                MountState.FINDING_LIMITS)
+
+    def _on_exit(self) -> None:
+        """Exit, in Config.  Closing the app stops no camera, so it says which one moves."""
+        moving = []
+        for mid in self._cam_btns:
+            st = self._mm.state(mid)
+            if st.connected and (st.run_flags or st.state in self._GOES_ON):
+                moving.append(self._config.mount_label(mid))
+        text = "Close the app?"
+        if moving:
+            who = " and ".join([", ".join(moving[:-1]), moving[-1]] if moving[1:] else moving)
+            text += (f"\n\n{who} {'are' if moving[1:] else 'is'} moving. "
+                     "Closing the app does not stop that.")
+        if self._bridge.updater.busy:
+            text += "\n\nAn update is being sent. Closing the app stops it."
+        dlg = self._config_dlg
+        if yes_or_no(dlg, "Exit", text):
+            dlg.reject()
+            self.close()
 
     def _on_config_accepted(self) -> None:
         conn_now = (self._config.bridge_mode, self._config.bridge_host,
@@ -1759,7 +1789,7 @@ class MainWindow(QMainWindow):
         # Force a label refresh even if look_at_mode didn't change — covers the case
         # where refresh_button() was called during a disconnect/reconnect cycle and
         # overwrote ◄/► with "9"/"10" while _look_at_mode was already correct.
-        self._grid.refresh_row_labels(mount_id)
+        self._grid.refresh_row(mount_id)
         if cr.has_slider:
             self._mm.send_get_subjects(mount_id)
 
@@ -1799,15 +1829,14 @@ class MainWindow(QMainWindow):
     NO_ANSWER_S = 3.0             # as long as a mount may be silent before it greys
 
     def _hub_trouble(self) -> str:
-        """What keeps the window from talking to the hub, or "".  In short lines: a
-        long one moves the camera buttons in a narrow window."""
+        """What keeps the window from talking to the hub, or ""."""
         if not self._bridge.connected:
-            return (f"No hub at\n{self._hub_name()},\ntrying again" if self._hub_name()
-                    else "No USB port\nchosen for the hub,\nsee Config")
+            return (f"No hub at {self._hub_name()}, trying again" if self._hub_name()
+                    else "No USB port chosen for the hub, see Config")
         # It reports on itself every second.  Over the network one that has lost its
         # power leaves the connection open, and a hub can hang.
         if self._bridge.no_answer_for() > self.NO_ANSWER_S:
-            return f"No answer from\nthe hub at\n{self._hub_name()}"
+            return f"No answer from the hub at {self._hub_name()}"
         return ""
 
     def _watch_hub(self) -> None:
@@ -1828,7 +1857,7 @@ class MainWindow(QMainWindow):
         for mid in self._cam_btns:
             self._grid.set_on_air(mid, self._mm.on_air_of(mid))
 
-    _HUB_IS_BACK = "The hub is back:<br>press E-STOP again if needed"
+    _HUB_IS_BACK = "The hub is back:\npress E-STOP again if needed"
     ESTOP_AGAIN_MS = 20_000       # how long it says that
 
     def _hub_is_back(self, how: str = "", colour: str = "#4CAF50") -> None:
@@ -1837,27 +1866,25 @@ class MainWindow(QMainWindow):
         if self._estop_lost:
             # It is not sent late: nobody is waiting for it by now.  So say what to do.
             self._estop_lost = False
-            self._say_not_sent(self._HUB_IS_BACK, big=True)
+            self._say_not_sent(self._HUB_IS_BACK, loud=True)
             QTimer.singleShot(self.ESTOP_AGAIN_MS,
                               lambda said=self._not_sent_said: self._unsay(said))
         elif self._HUB_IS_BACK not in self._not_sent_said:
             self._unsay(self._not_sent_said)
 
-    def _say_link(self, text: str, colour: str) -> None:
-        self._conn_label.setText(text)
-        self._conn_label.setStyleSheet(_qss(f"color:{colour}; font-size:10px;"))
+    def _say_link(self, text: str, colour: str = "") -> None:
+        self._conn_label.say(text, colour)
 
     def _on_not_sent(self, estop: bool) -> None:
         if estop:
             self._estop_lost = True
-            self._say_not_sent("E-STOP NOT SENT<br>no connection to the hub", big=True)
+            self._say_not_sent("E-STOP NOT SENT\nno connection to the hub", loud=True)
         elif not self._estop_lost:                    # that one matters more
             self._say_not_sent("Not sent: no connection to the hub")
 
-    def _say_not_sent(self, text: str, big: bool = False) -> None:
-        look = f"font-size:{_px(18)}px; font-weight:bold" if big else ""
-        self._not_sent_said = f"<span style='color:#EF5350; {look}'>{text}</span>"
-        self._status_label.setText(self._not_sent_said)
+    def _say_not_sent(self, text: str, loud: bool = False) -> None:
+        self._not_sent_said = text
+        self._status_label.say(text, "#EF5350", loud)
 
     def _unsay(self, said: str) -> None:
         """Take that message away, if it is still the one."""
@@ -1882,13 +1909,13 @@ class MainWindow(QMainWindow):
             return                             # _on_not_sent says so
         self._estop_lost = bool(self._hub_trouble())
         if self._estop_lost:
-            self._say_not_sent("E-STOP sent, but<br>the hub does not answer", big=True)
+            self._say_not_sent("E-STOP sent, but\nthe hub does not answer", loud=True)
         else:
             self._unsay(self._not_sent_said)
 
     def _on_bridge_reconnected_ui(self) -> None:
         if self._hub_was_there:
-            self._hub_is_back("\n(reconnected)", "#FFA726")
+            self._hub_is_back(" (reconnected)", "#FFA726")
         else:
             self._hub_was_there = True
             self._hub_is_back()

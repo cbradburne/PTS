@@ -111,13 +111,14 @@ print("   button and type scale together                       OK")
 
 # ---- 3. nothing is left hardcoded ------------------------------------------
 print("\n3. what is left in pixels:")
-for pat, what in ((r"setFixedHeight\(\d", "setFixedHeight"),
-                  (r"setFixedWidth\(\d", "setFixedWidth"),
-                  (r"setMinimumWidth\(\d", "setMinimumWidth"),
-                  (r"setSpacing\(\d", "setSpacing"),
-                  (r"setContentsMargins\(\d", "setContentsMargins")):
-    n = len(re.findall(pat, SRC))
-    assert n == 0, f"{n} {what}() calls still take a raw pixel count"
+bare = re.sub(r"_px\(\d+\)", "", SRC)              # and a plain 0 is 0 on every screen
+for what in ("setFixedHeight", "setFixedWidth", "setMinimumWidth", "setSpacing", "setHorizontalSpacing",
+             "setVerticalSpacing", "setContentsMargins", "setRowMinimumHeight", "setColumnMinimumWidth"):
+    args = re.findall(what + r"\(([^()]*)\)", bare)
+    if "Minimum" in what and what != "setMinimumWidth":
+        args = [a.split(",", 1)[1] for a in args]          # the first is which row or column
+    n = [a for a in args if re.search(r"(?<!\w)[1-9]", a)]
+    assert not n, f"{len(n)} {what}() calls still take a raw pixel count: {n}"
 print("   no raw sizes, spacings or margins                    OK")
 
 # Every stylesheet carrying a px must go through _qss(), directly or via a

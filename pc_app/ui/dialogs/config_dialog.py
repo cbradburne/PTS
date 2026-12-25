@@ -65,6 +65,7 @@ class ConfigDialog(QWidget):
     accepted = pyqtSignal()      # emitted on OK (after settings are applied)
     finished = pyqtSignal(int)   # emitted on any close: 1 = accepted, 0 = rejected
     names_changed = pyqtSignal() # emitted after a name set is Loaded
+    exit_requested = pyqtSignal() # Exit the app: whoever opened this asks, and closes it
 
     def __init__(self, config: AppConfig, mount_manager: MountManager,
                  bridge: Bridge, position_store=None, parent=None,
@@ -250,7 +251,14 @@ class ConfigDialog(QWidget):
         )
         buttons.accepted.connect(self._apply)
         buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        # In here because it is needed once a night, under every page.  Not just "Exit":
+        # beside OK and Cancel that would be a way out of this window.
+        exit_btn = QPushButton("Exit the app")
+        exit_btn.clicked.connect(self.exit_requested)
+        bottom = QHBoxLayout()
+        bottom.addWidget(exit_btn)
+        bottom.addWidget(buttons, 1)
+        layout.addLayout(bottom)
 
     # ------------------------------------------------------------------
     # The cameras of this PC's location

@@ -50,7 +50,7 @@ from PyQt6.QtTest import QTest
 app = QApplication.instance() or QApplication([])
 
 from ui.widgets.position_grid import (PositionGrid, _FOCUS_FRAC, _BTN_ASPECT,
-                                      _FOCUS_PAD_FRAC, _ROW_MARGIN_FRAC,
+                                      _FOCUS_PAD_FRAC, _GAP_FRAC, _ROW_MARGIN_FRAC,
                                       _ROW_MARGIN_FRAC_FOCUS)
 from config.position_store import PositionStore
 import config.mount_config as mc
@@ -60,7 +60,7 @@ GRID.show()
 
 
 def bars(h):
-    return round(h * 150 / 1080)          # as test_grid_scales: the top/bottom bars
+    return round(h * 192 / 1080)          # as test_grid_scales: the top/bottom bars
 
 
 def geometry(w, h, grid=None):
@@ -99,7 +99,8 @@ def check_room(g, where):
     assert min(before, after) >= g["gap"] + round(g["btn_h"] * _FOCUS_PAD_FRAC), \
         f"{where}: {before}/{after}px round the focus button is not the row's " \
         f"{g['gap']}px gap plus its pad — the ends kept the room"
-    assert max(left, right) <= round(0.12 * g["btn_h"]) + 1, \
+    # 0.09 of that is the frame of the camera on air, which button 1 is not to touch.
+    assert max(left, right) <= round(0.17 * g["btn_h"]) + 1, \
         f"{where}: {left}/{right}px at the ends of the row — they were meant to move " \
         "out towards the sides, leaving the room round the focus button"
     assert max(left, right) < min(before, after), \
@@ -143,7 +144,7 @@ assert on["btn1"][0] < off["btn1"][0], "the buttons did not move left to make ro
 assert on["pt"][1] > off["pt"][1], "the dials did not move right to make room"
 assert on["btn2"][0] - on["btn1"][0] < off["btn2"][0] - off["btn1"][0], \
     "the buttons did not close up to make room"
-assert on["btn1"][0] >= 0.08 * on["btn_h"], "button 1 is pinned against the band's edge"
+assert on["btn1"][0] >= 0.13 * on["btn_h"], "button 1 touches the frame of a camera on air"
 assert _ROW_MARGIN_FRAC_FOCUS < _ROW_MARGIN_FRAC
 print(f"   button 1 {off['btn1'][0]}->{on['btn1'][0]}, pitch "
       f"{off['btn2'][0] - off['btn1'][0]}->{on['btn2'][0] - on['btn1'][0]}, "
@@ -173,9 +174,15 @@ for w, h in ((1024, 600), (1366, 768), (1512, 945), (2560, 1440), (3840, 2160)):
         f"{w}x{h}: the focus button is not between button 10 and the dials: {g}"
     assert g["pt"][1] <= g["row_w"], f"{w}x{h}: the pan/tilt dial runs off the row"
     check_room(g, f"{w}x{h}")
-    assert abs(g["btn_w"] / g["btn_h"] - _BTN_ASPECT) < 0.06, \
-        f"{w}x{h}: the buttons were squeezed to {g['btn_w']}x{g['btn_h']} to fit the focus button"
-    print(f"   {w}x{h}: focus {g['focus_size'][0]}px, dials end {g['pt'][1]} of {g['row_w']}")
+    # A narrow screen has narrower buttons, which the grid works out.  Squeezed by the
+    # layout they would have other sizes than it thinks, and smaller gaps.
+    assert g["btn10"][1] - g["btn1"][0] == 10 * g["btn_w"] + 9 * g["gap"] and \
+           g["gap"] >= max(3, round(_GAP_FRAC * g["btn_h"])), \
+        f"{w}x{h}: the buttons were squeezed to fit the focus button: {g}"
+    assert 0.85 <= g["btn_w"] / g["btn_h"] <= _BTN_ASPECT + 0.02, \
+        f"{w}x{h}: a button is {g['btn_w']}x{g['btn_h']}"
+    print(f"   {w}x{h}: buttons {g['btn_w']}x{g['btn_h']}, focus {g['focus_size'][0]}px, "
+          f"dials end {g['pt'][1]} of {g['row_w']}")
     fresh.close()
 print("   fits   OK")
 
@@ -286,7 +293,7 @@ assert fake._grid.focus == [True], "accepting Config does not apply the option t
 assert fake._nudge_overlay.focus == [True], \
     "accepting Config does not apply the option to the Move panel"
 src = (REPO / "pc_app/ui/main_window.py").read_text()
-assert "self._grid.set_focus_buttons(self._config.focus_buttons)\n        root.addWidget(self._grid" in src, \
+assert "self._grid.set_focus_buttons(self._config.focus_buttons)\n        upper.addWidget(self._grid" in src, \
     "the grid is not told the setting when the window is built"
 assert "self._grid.focus_requested.connect(self._mm.send_cam_autofocus)" in src, \
     "a tap is not wired to the autofocus command"

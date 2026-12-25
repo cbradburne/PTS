@@ -388,8 +388,9 @@ def window():
     w._set_la_arrow = lambda *a: None
     w._no_hub, w._hub_trouble_said = lambda *a: False, ""       # the hub is there
     w._watch_hub = w._say_link = lambda *a: None
+    w.RESULT_MS = mw.MainWindow.RESULT_MS
     for name in ("_stop_run", "_start_run", "_start_look_at_run", "_on_status_updated",
-                 "_on_mount_disconnected", "_toggle_cam_run"):
+                 "_on_mount_disconnected", "_toggle_cam_run", "_say_result"):
         setattr(w, name, getattr(mw.MainWindow, name).__get__(w))
     return w
 

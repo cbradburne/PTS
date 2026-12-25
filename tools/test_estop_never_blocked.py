@@ -8,7 +8,9 @@ question, choosing a file, and the camera's Advanced window.
 This starts the app's whole main window, joined to nothing, opens each of them the way
 the app does, and clicks where the E-STOP is.  The click goes to whichever window is on
 top there and Qt decides whether that one may have it, as with a real mouse.  What
-counts is the packet that leaves the PC: one for each press.
+counts is the packet that leaves the PC: one for each press.  Every time it clicks twice:
+in the middle of the E-STOP, and in the very corner of the window, where a pointer comes
+to rest that is thrown there in a hurry.
 
   on top      the E-STOP that takes over is exactly where the real one is, also once the
               window has moved or a second one has opened over the first, and is gone
@@ -145,7 +147,13 @@ failed = []
 
 
 def press(what, blocked):
-    """A click where the E-STOP is, on whichever window is on top there."""
+    """Two clicks where the E-STOP is, on whichever window is on top there."""
+    assert real.mapTo(w, real.rect().bottomRight()) == w.rect().bottomRight(), "the E-STOP does not reach the corner of the window"
+    press_at(what, blocked, real.rect().center())
+    press_at(f"{what}, in the corner", blocked, real.rect().bottomRight())
+
+
+def press_at(what, blocked, spot):
     wait(260)                                   # it looks for windows ten times a second
     top = QApplication.activeModalWidget()
     if blocked:
@@ -153,9 +161,12 @@ def press(what, blocked):
         assert top is not None, f"{what}: nothing blocks the main window, so this shows nothing"
         assert len(other) == 1, f"{what}: {len(other)} E-STOPs over the blocked one"
         assert place(other[0]) == place(real), f"{what}: the E-STOP that works is at {place(other[0])}, the one to be seen at {place(real)}"
+        paint = other[0].grab().toImage().pixelColor(spot).alpha()
+        assert paint > 0, f"{what}: nothing is painted there, so the click goes to the window below"
+        assert (paint == 255) if spot == real.rect().center() else (paint < 4), f"{what}: it is painted there with alpha {paint}"
     else:
         assert top is None, f"{what}: {type(top).__name__} is still open"
-    g, n = real.mapToGlobal(real.rect().center()), stops()
+    g, n = real.mapToGlobal(spot), stops()
     window = QGuiApplication.topLevelAt(g)
     assert window is not None, f"{what}: there is no window where the E-STOP is, at {g.x()}, {g.y()}"
     QTest.mousePress(window, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, window.mapFromGlobal(g))
@@ -233,11 +244,12 @@ def click(at):
     wait(30)
 
 
-pulled.showPopup()
-popup = pulled.view().window()
-press("a list pulled down in Config", False)
-# Off screen Qt passes no click on, so this is all there is to be seen of it here.
-assert popup.testAttribute(Qt.WidgetAttribute.WA_NoMouseReplay), "a list pulled down in Config: one press would be two E-STOPs, except on a Mac"
+for spot in (real.rect().center(), real.rect().bottomRight()):
+    pulled.showPopup()
+    popup = pulled.view().window()
+    press_at("a list pulled down in Config", False, spot)
+    # Off screen Qt passes no click on, so this is all there is to be seen of it here.
+    assert popup.testAttribute(Qt.WidgetAttribute.WA_NoMouseReplay), "a list pulled down in Config: one press would be two E-STOPs, except on a Mac"
 for what, at in (("beside the E-STOP", w.mapToGlobal(QPoint(5, 5))), ("outside the app", QPoint(1915, 1195)), ("on the list", None)):
     pulled.setCurrentIndex(0)
     pulled.showPopup()
@@ -303,7 +315,8 @@ QTest.mouseClick(real, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier
 told = [l for l in log.lines if "E-STOP" in l[1]]
 assert len(wire.sent) == n and told == [("WARNING", "E-STOP pressed, but NOT SENT to every mount: no connection to the hub")], f"with no link: {told}"
 
-print("the E-STOP goes out on the first press, whatever is open        OK")
+print("the E-STOP goes out on the first press, whatever is open,")
+print("   and from the very corner of the window too                    OK")
 print("the one that takes over is on top of it exactly, and then gone   OK")
 print("typing goes on; a list closed on the E-STOP counts, once          OK")
 print("every press is in the log, sent or not                           OK")

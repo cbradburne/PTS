@@ -7,8 +7,9 @@ logical pixels either way; the number of them is.
 
 Three things now read from here:
 
-  PositionGrid    scales from the height it is given, and needs nothing from
-                  this module — it is the pattern the other two follow.
+  PositionGrid    scales from the height it is given — it is the pattern the
+                  other two follow — and needs this module only for the line it
+                  shows when there is no camera.
   the top and
   bottom bars     forty stylesheets, scaled through qss() at the STYLE HELPERS
                   rather than at each setStyleSheet() call, because those run

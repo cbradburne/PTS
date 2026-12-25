@@ -1,51 +1,52 @@
 """
-RotaryDial — circular knob widget with 4 detent positions.
+RotaryDial — a camera's speed, one of four presets.
 
-Visual: dark circular knob, coloured arc track, indicator line.
+Visual: a large number in an arc of the camera's colour that grows with the speed, and
+what it is the speed of under it.  The web app has the same dial.
 Interaction: tap anywhere to advance preset 1→2→3→4→1.
-             right-click / long-press to go backwards.
+             right-click to go backwards.
 
 The arc sweeps from ~7 o'clock to ~5 o'clock (300° range).
-The 4 presets are at equal intervals along that arc.
 """
 from __future__ import annotations
 
-import math
 from PyQt6.QtWidgets import QWidget
-from PyQt6.QtCore import pyqtSignal, Qt, QPoint, QTimer, QEvent
-from PyQt6.QtGui import QPainter, QColor, QPen, QBrush, QFont
+from PyQt6.QtCore import pyqtSignal, Qt, QEvent, QRectF
+from PyQt6.QtGui import QPainter, QColor, QPen
 
 
 # Arc extents in degrees, measured clockwise from 12 o'clock
 ARC_START  = 210   # 7 o'clock
-ARC_END    = 150   # 5 o'clock  (going clockwise 300° from start)
-ARC_SPAN   = 300   # total sweep
+ARC_SPAN   = 300   # total sweep, to 5 o'clock
 
-KNOB_COLOUR    = QColor("#2A2A2A")
-TRACK_COLOUR   = QColor("#444444")
+TRACK_COLOUR   = QColor("#3A3A3A")
 ACTIVE_COLOUR  = QColor("#4FC3F7")
-INDICATOR_COL  = QColor("#FFFFFF")
+NUMBER_COLOUR  = QColor("#FFFFFF")
+LABEL_COLOUR   = QColor("#A9B4B9")
+OFF_COLOUR     = QColor("#555555")
 
-
-def _angle_to_xy(cx: float, cy: float, r: float, deg_cw_from_12: float):
-    """Convert clockwise-from-12 angle to (x, y) on a circle."""
-    rad = math.radians(deg_cw_from_12)
-    return cx + r * math.sin(rad), cy - r * math.cos(rad)
+# Of the dial's side.
+_R_FRAC      = 0.36                # the middle of the arc
+_ARC_FRAC    = 0.10                # its thickness
+_UP_FRAC     = 0.05                # how far it stands above the middle, for the label
+_NUMBER_FRAC = 0.36
+_LABEL_FRAC  = 0.135
+_LABEL_MIN   = 8                   # px
 
 
 class RotaryDial(QWidget):
     """
-    4-preset rotary knob. Emits preset_changed(int) when value changes.
+    4-preset dial. Emits preset_changed(int) when it is tapped.
     preset is 1–4 (1 = slowest, 4 = fastest).
     """
 
     preset_changed = pyqtSignal(int)
 
-    def __init__(self, accent_colour: QColor = ACTIVE_COLOUR, parent=None):
+    def __init__(self, accent_colour: QColor = ACTIVE_COLOUR, label: str = "", parent=None):
         super().__init__(parent)
+        self._label   = label
         self._preset  = 0          # 0 = disconnected/unknown, 1-4 = active
         self._accent  = accent_colour
-        self._pressed = False
         # A floor, not a size.  72 was large enough to set the whole grid's
         # minimum height once the dials started scaling with the row, which
         # stopped a window shrinking after it had been shown on a big screen.
@@ -69,80 +70,48 @@ class RotaryDial(QWidget):
     # ------------------------------------------------------------------
 
     def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
         # Disabled (e.g. the slider dial on a mount with no slider) renders
-        # exactly like a disconnected dial: preset 0 — grey track, no fill, no
-        # indicator line, "–" in the centre.  Qt also blocks mouse events on a
-        # disabled widget, so it can't be tapped.  _preset is left untouched so
-        # the real value returns if the dial is ever re-enabled.
-        preset = 0 if not self.isEnabled() else self._preset
+        # exactly like a disconnected dial: preset 0 — grey track, no fill, "–"
+        # in the centre.  Qt also blocks mouse events on a disabled widget, so
+        # it can't be tapped.  _preset is left untouched so the real value
+        # returns if the dial is ever re-enabled.
+        preset = self._preset if self.isEnabled() else 0
 
-        w, h   = self.width(), self.height()
-        size   = min(w, h)
-        cx, cy = w / 2, h / 2
-        outer_r = size / 2 - 4
-        inner_r = outer_r * 0.62
-        track_w = outer_r - inner_r
+        side   = min(self.width(), self.height())
+        cx, cy = self.width() / 2, self.height() / 2 - side * _UP_FRAC
+        r      = side * _R_FRAC
 
-        # --- Background track arc (full span) ---
-        painter.setPen(QPen(TRACK_COLOUR, track_w, Qt.PenStyle.SolidLine,
-                            Qt.PenCapStyle.FlatCap))
-        self._draw_arc(painter, cx, cy, (inner_r + outer_r) / 2,
-                       ARC_START, ARC_SPAN)
+        self._draw_arc(p, cx, cy, r, side * _ARC_FRAC, TRACK_COLOUR, ARC_SPAN)
+        # 4 equal segments; preset=1 fills the first so it never looks zero.
+        if preset:
+            self._draw_arc(p, cx, cy, r, side * _ARC_FRAC, self._accent.lighter(125),
+                           preset * ARC_SPAN / 4)
 
-        # --- Active track arc (up to current preset) ---
-        # 4 equal segments; preset=1 fills the first segment so it never looks zero.
-        # preset=0 (disconnected / no slider) → no fill drawn.
-        active_span = preset * ARC_SPAN / 4
-        if active_span > 0:
-            painter.setPen(QPen(self._accent, track_w, Qt.PenStyle.SolidLine,
-                                Qt.PenCapStyle.FlatCap))
-            self._draw_arc(painter, cx, cy, (inner_r + outer_r) / 2,
-                           ARC_START, active_span)
-
-        # --- Detent dots (5 dots = 4 equal segments) ---
-        # No dots lit when preset=0 (disconnected / no slider).
-        for i in range(5):
-            dot_angle = ARC_START + i * ARC_SPAN / 4
-            dx, dy    = _angle_to_xy(cx, cy, outer_r + 4, dot_angle)
-            col = self._accent if (preset > 0 and i <= preset) else QColor("#555")
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(col)
-            painter.drawEllipse(int(dx - 3), int(dy - 3), 6, 6)
-
-        # --- Knob circle ---
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(KNOB_COLOUR)
-        painter.drawEllipse(int(cx - inner_r), int(cy - inner_r),
-                            int(inner_r * 2), int(inner_r * 2))
-
-        # --- Indicator line (hidden when disconnected / no slider) ---
-        if preset > 0:
-            ind_angle = ARC_START + preset * ARC_SPAN / 4
-            ix, iy    = _angle_to_xy(cx, cy, inner_r * 0.8, ind_angle)
-            painter.setPen(QPen(INDICATOR_COL, 2.5, Qt.PenStyle.SolidLine,
-                                Qt.PenCapStyle.RoundCap))
-            painter.drawLine(int(cx), int(cy), int(ix), int(iy))
-
-        # --- Preset number in centre ("–" when disconnected / no slider) ---
-        painter.setPen(self._accent if preset > 0 else QColor("#555"))
-        font = QFont()
-        font.setPointSize(10)
+        font = self.font()
         font.setBold(True)
-        painter.setFont(font)
-        label = str(preset) if preset > 0 else "–"
-        painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, label)
+        font.setPixelSize(round(side * _NUMBER_FRAC))
+        p.setFont(font)
+        p.setPen(NUMBER_COLOUR if preset else OFF_COLOUR)
+        p.drawText(QRectF(cx - r, cy - r, 2 * r, 2 * r), Qt.AlignmentFlag.AlignCenter,
+                   str(preset) if preset else "–")
 
-    def _draw_arc(self, painter: QPainter, cx: float, cy: float,
-                  r: float, start_cw12: float, span_cw: float) -> None:
-        """Draw an arc. Angles in degrees clockwise from 12 o'clock."""
-        # QPainter.drawArc uses 16ths of a degree, 0=3 o'clock, CCW positive
-        qt_start = int((90 - start_cw12) * 16)
-        qt_span  = int(-span_cw * 16)    # negative = clockwise in Qt
-        margin = int(cx - r)
-        size   = int(r * 2)
-        painter.drawArc(margin, int(cy - r), size, size, qt_start, qt_span)
+        font.setBold(False)
+        font.setPixelSize(max(_LABEL_MIN, round(side * _LABEL_FRAC)))
+        p.setFont(font)
+        p.setPen(LABEL_COLOUR if preset else OFF_COLOUR)
+        p.drawText(QRectF(0, cy + r, self.width(), self.height() - cy - r),
+                   Qt.AlignmentFlag.AlignCenter, self._label)
+
+    @staticmethod
+    def _draw_arc(p: QPainter, cx: float, cy: float, r: float, thick: float,
+                  colour: QColor, span: float) -> None:
+        """`span` degrees of it, clockwise from its start."""
+        p.setPen(QPen(colour, thick, Qt.PenStyle.SolidLine, Qt.PenCapStyle.FlatCap))
+        # Qt counts in 16ths of a degree, from 3 o'clock and anticlockwise.
+        p.drawArc(QRectF(cx - r, cy - r, 2 * r, 2 * r),
+                  round((90 - ARC_START) * 16), round(-span * 16))
 
     # ------------------------------------------------------------------
     # Interaction

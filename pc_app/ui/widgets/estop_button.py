@@ -1,9 +1,14 @@
 """
-EStopButton — large, always-visible emergency stop button.
+EStopButton — large, always-visible emergency stop button.  It grows with the screen
+like all the others: until 2026-12-25 it alone did not, and Exit beside it was taller.
 
 Sends E-STOP broadcast to all mounts immediately (bypasses send queue).
 Connect to `pressed`: a stop does not wait for the finger to come off again, and is
 not taken back if it slides away first.
+
+It stands in the corner of the screen with a little ground round it, and that ground
+belongs to it (`beyond`): a pointer thrown into the corner comes to rest there, and the
+click must not be lost.
 
 EStopGuard — keeps it working while its own window gets no clicks.
 """
@@ -12,39 +17,52 @@ from __future__ import annotations
 from PyQt6 import sip
 from PyQt6.QtWidgets import QApplication, QPushButton, QWidget
 from PyQt6.QtCore import QEvent, QObject, QPoint, QRect, Qt, QTimer
-from PyQt6.QtGui import QFont
+from PyQt6.QtGui import QColor, QFont, QPainter
+
+from ..ui_scale import px, qss
 
 _LOOK_MS = 100
 
 
 class EStopButton(QPushButton):
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, beyond: int = 0):
+        """`beyond` is how far to the right of it and below it a press counts, in pixels."""
         super().__init__("■  E-STOP", parent)
-        self.setFixedHeight(52)
-        self.setMinimumWidth(120)
+        self._beyond = beyond
+        self.setFixedHeight(px(76) + beyond)
+        self.setMinimumWidth(px(270) + beyond)
         font = QFont()
-        font.setPointSize(13)
+        font.setPixelSize(px(34))
         font.setBold(True)
         self.setFont(font)
-        self.setStyleSheet("""
+        self.setStyleSheet(qss("""
             QPushButton {
-                background: #B71C1C;
+                background: #D50000;
                 color: white;
-                border: 2px solid #FF1744;
-                border-radius: 8px;
+                border: 4px solid #FF6E6E;
+                border-radius: 16px;
             }
             QPushButton:pressed {
                 background: #7F0000;
-                border-color: #B71C1C;
+                border-color: #D50000;
             }
-        """)
+        """) + f"QPushButton {{ margin: 0 {beyond}px {beyond}px 0; }}")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def hitButton(self, pos: QPoint) -> bool:
+        return self.rect().contains(pos)          # Qt takes no press in a margin
+
+    def paintEvent(self, event) -> None:
+        # Where a window is fully transparent, Windows gives the click to the one below it.
+        # So the ground is painted too, as faintly as can be: the stand-in is a window.
+        QPainter(self).fillRect(self.rect(), QColor(0, 0, 0, 1))
+        super().paintEvent(event)
 
     def stand_in(self, owner: QWidget) -> EStopButton:
         """Another one just like it, in a window of its own that belongs to `owner`.
         Pressing it presses this one."""
-        b = EStopButton(owner)
+        b = EStopButton(owner, self._beyond)
         b.setWindowFlags(Qt.WindowType.Tool
                          | Qt.WindowType.FramelessWindowHint
                          | Qt.WindowType.NoDropShadowWindowHint

@@ -54,8 +54,8 @@ python3 main.py</code></pre>
       connected</strong> and so on</td><td>Connected, and the cameras come
       on</td></tr>
       <tr><td><strong>No hub at …, trying again</strong></td><td>No connection. The
-      cameras go grey and nothing you press is sent; the app says so at the bottom
-      left</td></tr>
+      cameras go grey and nothing you press is sent; the app says so beside the
+      E-STOP</td></tr>
       <tr><td><strong>No answer from the hub at …</strong></td><td>The connection is
       there, but the hub has said nothing for three seconds: it has lost its power, or
       it hangs</td></tr>
@@ -64,8 +64,8 @@ python3 main.py</code></pre>
     </table>
     <p>When the hub is back, the camera that was selected still is.</p>
     <div class="warn"><b>E-STOP without a hub</b> It cannot be sent, and the app says
-    <strong>E-STOP NOT SENT</strong> in large letters at the bottom left. It is not sent
-    later either: once the hub is back, press it again if you still need it.</div>
+    <strong>E-STOP NOT SENT</strong> in large red letters beside the button. It is not
+    sent later either: once the hub is back, press it again if you still need it.</div>
 
     <h2>The main window</h2>
     <p>Once connected, the cameras come alive as they report in. From here you
@@ -79,10 +79,11 @@ python3 main.py</code></pre>
       Slider</strong> and <strong>Ref 0/0</strong>
       (<a href="mounts.html#homing">Homing the axes</a>).</li>
       <li>Work the <strong>position grid</strong> — ten slots per camera with live
-      borders. Store, recall and clear shots (<a href="positions.html">Storing
+      borders. Store, recall and clear shots (<a href="positions.html#pc-app">Storing
       &amp; recalling shots</a>).</li>
-      <li>Set the <strong>active speed presets</strong> with the on-screen
-      dials.</li>
+      <li>Set the <strong>active speed presets</strong> with the two dials at the end of
+      each row, <strong>SLIDER</strong> and <strong>PAN/TILT</strong>: a click goes to the
+      next of the four, a right click back.</li>
       <li>Autofocus a camera from its row — an optional <strong>focus
       button</strong> for rigs with Blackmagic cameras
       (<a href="camera.html#grid-focus">Blackmagic camera control</a>).</li>
@@ -104,6 +105,13 @@ python3 main.py</code></pre>
     which one this PC is in. The window then shows that location's cameras, and its name
     stands at the bottom left. Both are on <a href="locations.html">On air &amp;
     locations</a>.</p>
+    <p><strong>E-STOP</strong> is the large red button in the bottom right corner. A click
+    counts right into the corner of the screen, and while any other window of the app is
+    open too. What the app has to say, such as the result of <strong>Find Limits</strong>,
+    appears beside it.</p>
+    <p><strong>To close the app</strong>, press <strong>Config</strong> and then
+    <strong>Exit the app</strong>. It asks first, and says which cameras are still moving,
+    because closing the app does not stop them.</p>
 
     <figure class="shot" data-file="pc-app.png">
       <img src="../assets/img/pc-app.png" alt="The PC app main window"
@@ -111,6 +119,12 @@ python3 main.py</code></pre>
       <figcaption>The PC app — five mounts, position grid, speed dials, live state.
       Camera 2 is on air and camera 4 on preview.</figcaption>
     </figure>
+
+    <div class="warn"><b>On a Mac, clear that corner</b> A Mac can do something of its own
+    when the pointer reaches a corner of the screen. At the bottom right it opens a Quick
+    Note unless you have changed it, and that is where the E-STOP is. Switch that off, or
+    move it to another corner, in <strong>System Settings → Desktop &amp; Dock → Hot
+    Corners</strong>.</div>
 
     <div class="note"><b>Slider-less cameras</b> If a camera doesn't have a slider,
     enable "Has slider" off in its config and the slider speed dial greys out — it

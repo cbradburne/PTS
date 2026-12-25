@@ -198,7 +198,7 @@ class _Cfg:
 
 class _Label:
     text = ""
-    def setText(self, t): self.text = t
+    def say(self, t, for_ms): self.text = t
 
 
 class _MountState:
@@ -214,7 +214,7 @@ class _Win:
     _status_label = _Label()
     _mm = _Mounts()
     _cam_btns = {1: None}                      # the cameras shown here
-    _say_limits = mw.MainWindow._say_limits
+    _say_result, RESULT_MS = mw.MainWindow._say_result, mw.MainWindow.RESULT_MS
 
 
 saved = []

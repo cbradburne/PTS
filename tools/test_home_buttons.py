@@ -64,7 +64,8 @@ from motion import joystick
 from ui import main_window, ui_scale
 from ui.widgets import home_panel
 from ui.widgets.home_panel import CamButton, HomeButtons
-from ui.widgets.position_grid import BORDER_AT, BORDER_EMPTY, BORDER_FLASH_A, BORDER_FLASH_B, BORDER_NOT_AT
+from ui.widgets.home_panel import BORDER_FAILED
+from ui.widgets.position_grid import BORDER_AT, BORDER_EMPTY, BORDER_FLASH_A, BORDER_FLASH_B
 
 ZOOM, SLIDER = Axis.ZOOM, Axis.SLIDER
 wrong = []                                                   # in a slot, where nobody else would see it
@@ -407,7 +408,7 @@ shut()
 
 # ---------------------------------------------------------------------------
 print("\n5. The borders:")
-GREY, GREEN, RED = BORDER_EMPTY.lower(), BORDER_AT.lower(), BORDER_NOT_AT.lower()
+GREY, GREEN, RED = BORDER_EMPTY.lower(), BORDER_AT.lower(), BORDER_FAILED.lower()
 YELLOW, DARK = BORDER_FLASH_A.lower(), BORDER_FLASH_B.lower()
 
 

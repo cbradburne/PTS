@@ -189,6 +189,7 @@ def stop_app():
 link = lambda: w._conn_label.text().replace(str(PORT), "PORT").replace("\n", " ")
 colour = lambda: w._conn_label.styleSheet().split("color:")[1][:7]
 status = lambda: w._status_label.text()
+status_colour = lambda: w._status_label.styleSheet().split("color:")[1][:7]
 active = lambda: [m for m in range(1, 6) if not w._cam_containers[m]._overlay.isVisibleTo(w)]
 flashing = lambda m: w._grid._target_slot[m]
 window = lambda: f"label {link()!r}, active {active()}, selected {w._active_mount}, status line {status()!r}"
@@ -221,7 +222,8 @@ hub.off()
 wait(lambda: not br.connected)
 click(slot(3, 1))                                    # at once: cam3 is not grey yet
 assert flashing(3) is None, "a recall that went nowhere flashes as if the mount moved"
-assert NOT_SENT in status() and RED in status(), window()
+assert NOT_SENT in status() and status_colour() == RED, window()
+quiet = w._status_label.font()
 wait(lambda: active() == [], say="cameras are shown as active without a hub")
 assert (link(), colour(), w._active_mount) == (AWAY, RED, 3), window()
 go_on(0.5)
@@ -329,7 +331,10 @@ assert "NOT STOPPED" in limits._status.text() and "E-STOP NOT SENT" in status(),
 limits._on_close(); limits._on_close()
 w._status_label.setText("")
 click(w._estop_btn)
-assert "E-STOP NOT SENT" in status() and "font-size:" in status(), window()
+assert "E-STOP NOT SENT" in status() and status_colour() == RED, window()
+loud = w._status_label.font()
+assert loud.bold() and not quiet.bold() and loud.pixelSize() > quiet.pixelSize(), \
+    f"an E-STOP that was not sent looks like any other message: {loud.pixelSize()} px against {quiet.pixelSize()}"
 mm.send_jog(3, 100, 0, 0, 0)
 assert "E-STOP NOT SENT" in status(), f"what the stick could not send took its place: {window()}"
 assert len(log.take("NOT SENT to cam3, no connection to the hub: JOG")) == 1, "the log leaves out the second time"

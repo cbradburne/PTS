@@ -80,7 +80,7 @@ grid.set_mount_connected(4, True)
 grid.set_has_slider(4, True)
 grid.set_look_at_mode(4, True)
 store.set_label(4, 1, "Altar")
-grid.refresh_row_labels(4)
+grid.refresh_row(4)
 assert (text(4, 1), text(4, 8), text(4, 9)) == ("Altar", "◀", "▶"), \
     (text(4, 1), text(4, 8), text(4, 9))
 grid.update_slot_masks(4, 0, 0)                      # no subject stored at "Altar"

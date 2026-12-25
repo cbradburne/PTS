@@ -16,8 +16,10 @@ logical pixels, so a Retina Mac and a 1080p PC differ here only in how many
 logical pixels they have, which is exactly the thing the layout ignored.
 
 Everything is now derived from the height the grid is actually given, in the
-proportions it was designed at, so the reference screen is unchanged and every
-other one matches it.
+proportions it was designed at, so every screen shows the same picture.  Where a
+screen is too narrow for that the buttons get narrower, and the gaps stay.
+
+2026-12-25: wider buttons and larger type, which test_main_window_look.py looks at.
 
 Run directly, or via tools/run_tests.sh with the rest.
 """
@@ -30,11 +32,13 @@ from PyQt6.QtWidgets import QApplication, QSizePolicy
 app = QApplication.instance() or QApplication([])
 
 from ui.widgets.position_grid import (PositionGrid, _BTN_H_FRAC,
-                                      _BTN_ASPECT, _DIAL_FRAC,
-                                      _ROW_MARGIN_FRAC)
+                                      _BTN_ASPECT, _DIAL_FRAC, _GAP_FRAC,
+                                      _NAME_FRAC, _ROW_MARGIN_FRAC)
 from config.position_store import PositionStore
 
-GRID = PositionGrid(PositionStore())
+STORE = PositionStore()
+STORE.set_label(1, 0, "Wide")             # short: its type is as large as it gets
+GRID = PositionGrid(STORE)
 GRID.show()
 
 # The app is full screen; the grid gets the window minus the top and bottom
@@ -42,7 +46,7 @@ GRID.show()
 # share of a small screen than a large one and the comparison below measures
 # that instead of the layout.
 def bars(h):
-    return round(h * 150 / 1080)
+    return round(h * 192 / 1080)
 
 
 def measure(w, h):
@@ -58,7 +62,7 @@ def measure(w, h):
     d = GRID._sl_dials[1]
     fill = ((d.x() + d.width() * 2) - btn.x()) / max(1, row.width())
     return dict(row_h=GRID._row_h, w=btn.width(), h=btn.height(),
-                font=GRID._font_px, radius=GRID._radius, fill=fill,
+                font=btn.type_size(), radius=GRID._radius, fill=fill,
                 dial=GRID._pt_dials[1].width(),
                 gap=GRID._row_layouts[1].spacing(),
                 border=GRID._border,
@@ -74,7 +78,8 @@ print("1. what the sizes come from:")
 src = (REPO / "pc_app/ui/widgets/position_grid.py").read_text()
 assert "def _relayout(self)" in src, "the grid has no relayout pass"
 assert "resizeEvent" in src, "nothing recomputes when the window size changes"
-assert "border-radius: {radius}px" in src and "font-size: {font_px}px" in src, \
+sheet = src.split("def _btn_stylesheet")[1].split("# ------")[0]
+assert "border-radius: {radius}px" in sheet and "font-size" not in sheet, \
     "the button stylesheet has fixed metrics again, so type and corners stay\n" \
     "    the same size while the buttons around them change"
 print("   radius, type and border all derived at runtime      OK")
@@ -85,27 +90,27 @@ assert btn.sizePolicy().horizontalPolicy() == QSizePolicy.Policy.Expanding, \
     "    nowhere to go but the gaps, which is the original complaint"
 print("   buttons share the row width rather than fixing it   OK")
 
-# ---- 2. the reference screen is untouched ----------------------------------
-# The whole point: the machine that already looked right must not change.
+# ---- 2. the reference screen ------------------------------------------------
+# The look the operator chose on 2026-12-25, on the screen it was drawn for.
 print("\n2. the screen it was designed on:")
 ref = measure(1920, 1080)
-assert abs(ref["h"] - 120) <= 3, \
-    f"button height at 1920x1080 is {ref['h']}, was 120 — the reference look moved"
-assert abs(ref["w"] - 130) <= 4, \
-    f"button WIDTH at 1920x1080 is {ref['w']}, was 130 — without an aspect cap\n" \
+assert abs(ref["h"] - 114) <= 2, \
+    f"button height at 1920x1080 is {ref['h']}, was 114 — the reference look moved"
+assert abs(ref["w"] - 148) <= 3, \
+    f"button WIDTH at 1920x1080 is {ref['w']}, was 148 — without an aspect cap\n" \
     "    the buttons absorb every spare pixel and come out stretched"
-assert ref["font"] == 24, f"font is {ref['font']}px at 1920x1080, was 24"
-assert ref["radius"] == 22, f"radius is {ref['radius']}px at 1920x1080, was 22"
-assert abs(ref["dial"] - 90) <= 8, \
-    f"the dial is {ref['dial']}px at 1920x1080, was about 90"
-assert 25 <= ref["gap"] <= 45, \
-    f"{ref['gap']}px between buttons at 1920x1080; the reference is about 30"
+assert abs(ref["font"] - 31) <= 1, f"a short name is {ref['font']}px at 1920x1080, was 31"
+assert abs(ref["radius"] - 21) <= 1, f"radius is {ref['radius']}px at 1920x1080, was 21"
+assert abs(ref["dial"] - 88) <= 3, \
+    f"the dial is {ref['dial']}px at 1920x1080, was about 88"
+assert 14 <= ref["gap"] <= 20, \
+    f"{ref['gap']}px between buttons at 1920x1080; the reference is about 17"
 assert ref["border"] == 8, \
     f"the button border is {ref['border']}px at 1920x1080, was 8"
 assert 25 <= ref["left"] <= 38, \
     f"button 1 starts {ref['left']}px into the row; the reference leaves about 30"
 print(f"   1920x1080: {ref['w']}x{ref['h']} button, {ref['gap']}px gaps, "
-      f"{ref['dial']}px dial, {ref['font']}px type — as before   OK")
+      f"{ref['dial']}px dial, {ref['font']}px type   OK")
 
 # ---- 3. and every other screen is the same shape ---------------------------
 print("\n3. the same proportions everywhere:")
@@ -126,12 +131,17 @@ for (scr, m) in rows:
         f"{scr}: the row's content spans only {m['fill']:.0%} of it. The surplus\n" \
         "    has collected somewhere instead of being spread across the gaps —\n" \
         "    a 300px hole between button 10 and the dials is how that looked."
-    assert abs(m["font"] / m["h"] - 24.0 / 120.0) < 0.02, \
+    assert abs(m["font"] / m["h"] - _NAME_FRAC) < 0.02, \
         f"{scr}: type is {m['font']}px in a {m['h']}px button — out of proportion"
-    aspect = m["w"] / m["h"]
-    assert abs(aspect - _BTN_ASPECT) < 0.06, \
-        f"{scr}: the button is {aspect:.2f} wide for its height, not " \
+    # The shape is the same on every 16:9 screen.  One that is less wide has narrower
+    # buttons, down to the least gap, and never wider ones.
+    aspect, sixteen_nine = m["w"] / m["h"], scr[0] * 9 >= scr[1] * 16 - 9
+    assert aspect <= _BTN_ASPECT + 0.02, \
+        f"{scr}: the button is {aspect:.2f} wide for its height, more than " \
         f"{_BTN_ASPECT:.2f} — it is being stretched to fill the row"
+    assert aspect >= _BTN_ASPECT - (0.02 if sixteen_nine else 0.15), \
+        f"{scr}: the button is {aspect:.2f} wide for its height, not " \
+        f"{_BTN_ASPECT:.2f} — it is being squeezed"
     # The border is what made macOS look thin-lined: it was computed and then
     # never passed to the stylesheet, so it stayed at a flat 8px while the
     # buttons around it grew.
@@ -163,7 +173,7 @@ print("   ratio, type, aspect, dials, border and insets hold  OK")
 # The surplus goes into the gaps, so those scale with the button too — even
 # spacing, the way the reference screen has always looked.
 for (scr, m) in rows:
-    assert 3 <= m["gap"] <= m["w"] * 0.36, \
+    assert round(_GAP_FRAC * m["h"]) <= m["gap"] <= m["w"] * 0.36, \
         f"{scr}: {m['gap']}px between {m['w']}px buttons is not the even spacing " \
         "the surplus is meant to become"
 print("   surplus becomes even spacing, not one hole          OK")
@@ -184,6 +194,11 @@ assert back["row_h"] < 200, \
 again = measure(1920, 1080)
 assert again == ref, "the same screen size no longer produces the same layout"
 print(f"   4K -> 1366x768 gives {back['row_h']}px rows, and 1920 returns  OK")
+narrow = measure(1500, 1080)              # only the width is another
+measure(1366, 768)
+assert narrow == measure(1500, 1080) and narrow["w"] < ref["w"], \
+    f"a window that only gets narrower keeps the {narrow['w']}px buttons it had"
+print("   a change of the width alone is laid out too         OK")
 
 # ---- 5. a small screen stays legible ---------------------------------------
 print("\n5. the floor:")
