@@ -1,5 +1,5 @@
 """
-Settings > Mounts, above the locations: every mount with the firmware of its two boards,
+Config > Mounts, above the locations: every mount with the firmware of its two boards,
 below them the hub and the satellites, and for each one button that puts on what is newer,
 without a cable.
 
