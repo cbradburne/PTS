@@ -27,7 +27,13 @@
 //     state   in answer to every hello: { hub: connected to the hub?,
 //             mounts: { cam: { pt: its pan/tilt preset 1-4, or 0 until the
 //             hub has said, presets: [[deg/s, deg/s^2] x 4] or null,
-//             heard: seconds since the hub last heard it, or null } } }
+//             heard: seconds since the hub last heard it, or null } },
+//             place: the location the hub's page is set to, { name, cams: its
+//             PTS cameras, said: the switcher says what its multiviews show
+//             (else it is the usual arrangement), views: one for each
+//             multiview, { split: its quarters, four small windows or not,
+//             cams: { field: cam }, the ATEM's 16 fields, four to a row } },
+//             or null while nobody knows }
 //     release { cam, why }: the hub let the camera go, and why, in words
 //     stop-all  its Stop all button
 //
@@ -41,19 +47,22 @@
 // Pure apart from what is handed in: tools/test_multicam_link.py runs it in
 // node with a fake opener.
 
+import { MAX_CAMERAS } from './layout.js';
+
 export const PROTOCOL = 'pts-multicam-link';
 export const VERSION = 1;
 export const BEAT_MS = 250;        // a hello this often; the hub's page answers each one
 export const SILENT_MS = 1000;     // no answer for this long: the link is gone
 export const WHY_MAX = 160;        // a release's reason, at most this long
 
+const isCam = c => Number.isInteger(c) && c >= 1 && c <= MAX_CAMERAS;
 const isPreset = p => Array.isArray(p) && p.length === 2 && p.every(v => Number.isFinite(v) && v >= 0);
 
 // The mounts as the hub's page describes them, kept only where well formed.
 function cleanMounts(m) {
   const out = {};
   if (!m || typeof m !== 'object') return out;
-  for (let cam = 1; cam <= 5; cam++) {
+  for (let cam = 1; cam <= MAX_CAMERAS; cam++) {
     const v = m[cam];
     if (!v || typeof v !== 'object') continue;
     const pt = Number.isInteger(v.pt) && v.pt >= 1 && v.pt <= 4 ? v.pt : 0;
@@ -63,6 +72,21 @@ function cleanMounts(m) {
     out[cam] = { pt, presets, heard };
   }
   return out;
+}
+
+// The location as the hub's page describes it, or null if any of it is odd: half
+// an arrangement would put a camera on somebody else's window.
+const areCams = list => list.every(isCam) && new Set(list).size === list.length;    // each once
+function cleanPlace(p) {
+  if (!p || typeof p !== 'object' || !Array.isArray(p.cams) || !areCams(p.cams)) return null;
+  if (!Array.isArray(p.views) || !p.views.length) return null;
+  const views = [];
+  for (const v of p.views) {
+    if (!v || !Array.isArray(v.split) || v.split.length !== 4 || !v.cams || typeof v.cams !== 'object') return null;
+    if (!Object.keys(v.cams).every(f => /^(\d|1[0-5])$/.test(f)) || !areCams(Object.values(v.cams))) return null;
+    views.push({ split: v.split.map(s => s === true), cams: { ...v.cams } });
+  }
+  return { name: String(p.name || '').slice(0, 40), cams: p.cams.slice(), said: p.said === true, views };
 }
 
 export class Link {
@@ -78,6 +102,7 @@ export class Link {
     this.origin = '';               // the hub's page's site, from its first answer
     this.hub = false;               // ... and whether it is connected to the hub
     this.mounts = {};
+    this.place = null;              // the location, and where its cameras are
     this.heardAt = -Infinity;
     this.wasOk = false;
     this.otherVersion = 0;          // a hub page speaking another version of this
@@ -144,6 +169,7 @@ export class Link {
       this.origin = ev.origin;
       this.hub = d.hub === true;
       this.mounts = cleanMounts(d.mounts);
+      this.place = cleanPlace(d.place) || this.place;   // as last said: the hub may be restarting
       this.heardAt = this.now();
       this._check();
       this.onChange();
@@ -151,7 +177,7 @@ export class Link {
       this.log("Stop all, from the hub's page");
       this.onStopAll();
     } else if (d.type === 'release') {
-      if (!Number.isInteger(d.cam) || d.cam < 1 || d.cam > 5) return false;
+      if (!isCam(d.cam)) return false;
       const why = typeof d.why === 'string' && d.why ? d.why.slice(0, WHY_MAX) : 'the hub let it go';
       this.onRelease(d.cam, why);
     }

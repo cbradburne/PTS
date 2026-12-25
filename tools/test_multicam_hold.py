@@ -72,7 +72,7 @@ import tempfile
 REPO = pathlib.Path(__file__).resolve().parent.parent
 SHARED = REPO / "firmware" / "shared"
 sys.path.insert(0, str(REPO / "pc_app"))
-from comms.protocol import build_packet, Cmd, encode_jog      # noqa: E402
+from comms.protocol import build_packet, Cmd, NUM_MOUNTS, encode_jog      # noqa: E402
 
 HOLD = (SHARED / "multicam_hold.h").read_text()
 PROTO = (SHARED / "protocol.h").read_text()
@@ -125,6 +125,9 @@ KEEPS = {      # leaves the camera where it is, and with the tracker
                                "CMD_SAT_HELLO", "CMD_RESCAN_BASES", "CMD_NAME_SET"],
     "a camera setting": ["CMD_CAM_CONTROL"],
     "the tracker's own": ["CMD_MC_TAKE", "CMD_MC_LET_GO", "CMD_MC_JOG", "CMD_MC_RELEASED"],
+    "a board's new firmware": ["CMD_FW_CTRL", "CMD_FW_DATA", "CMD_FW_STATE"],
+    "which camera is on air": ["CMD_ON_AIR"],
+    "where the cameras are": ["CMD_LOCATION", "CMD_MULTIVIEW"],
 }
 # Takes the camera, but by its own rule (mc_from_pc_track, section 4), handled
 # before the hold ever sees it: never a move to mc_move_why.
@@ -344,7 +347,8 @@ script = [
     (f"O 3 01 {jog_hex(0, 0, 0, 0, 2, 2, 0x03)} {P} 71", "0", "the PC's CV tracker holding (a zero): still held"),
     (f"O 3 01 {jog_hex(200, 0, 0, 0, 2, 2, 0x03)} {P} 72", "4", "the PC's CV tracker moving it: released"),
     ("T 0 b0 - 0 0 80", A["nothing"], "no camera 0"),
-    ("T 6 b2 " + MOVE + " 2 2 81", A["nothing"], "no camera 6"),
+    (f"T {NUM_MOUNTS + 1} b2 {MOVE} 2 2 81", A["nothing"], "no such camera"),
+    (f"T {NUM_MOUNTS} b0 - 0 0 81", A["taken"], "the last one there can be: taken"),
     ("T 5 b3 012c0000 0 0 82", A["nothing"], "a client sending CMD_MC_RELEASED, jog-sized: nothing"),
     ("T 5 b0 - 0 0 83", A["taken"], "PTS 5 taken"),
     ("T 5 b2 0001ff 2 2 84", A["nothing"], "a jog too short"),
@@ -432,17 +436,19 @@ for (c, want, what), g in zip(two, out):
     if want is None:
         continue
     got = g.split()[0] if c.startswith("T") else g.strip()
+    if c == "B":
+        want += " -" * (NUM_MOUNTS - 5)                      # the cameras after those: nobody's
     assert got == want, f"{what}: `{c}` gave {g!r}, not {want!r}"
 
 # Three trackers, their pages coming and going, and operators, at random.
 rng = random.Random(20261221)
 page = {w: 10 + k for k, w in enumerate((TA, TB, TC))}       # through which page each speaks now
 here, fresh = set(page.values()), 100
-script, checks, owner, now = ["RESET"], [None], [None] * 5, 0
-since = [False] * 5                                          # moved by an operator or let go since the hub started
+script, checks, owner, now = ["RESET"], [None], [None] * NUM_MOUNTS, 0
+since = [False] * NUM_MOUNTS                                          # moved by an operator or let go since the hub started
 for _ in range(12000):
     now += rng.randrange(120)
-    who, cam, r = rng.choice((TA, TB, TC)), rng.randrange(1, 6), rng.random()
+    who, cam, r = rng.choice((TA, TB, TC)), rng.choice((1, 2, 3, 6, NUM_MOUNTS)), rng.random()
     if r < 0.04:                                             # its page goes, and maybe comes back as another
         here.discard(page[who])
         continue
@@ -553,7 +559,7 @@ claim = [
     (f"C {P} 03 7910", said("nothing", 0), "one byte: nothing"),
     (f"C {P} - 7911", said("nothing", 0), "no bytes: nothing"),
     (f"{on(0)} 7912", said("nothing", 0), "camera 0: nothing"),
-    (f"{on(6)} 7913", said("nothing", 0), "camera 6: nothing"),
+    (f"{on(NUM_MOUNTS + 1)} 7913", said("nothing", 0), "a camera there cannot be: nothing"),
     ("CV 7913", "0 0 0 0 0", "none of them claimed anything"),
     (f"{on(5, byte=2)} 7920", said("cv_on", 5), "any byte but 0 is on"),
     ("RESET", None, "the hub restarts while CV Track runs"),
@@ -589,6 +595,8 @@ for (c, want, what), g in zip(claim, out):
     got = g.split()[0] if c.startswith("T") else g.strip()
     if c == "S":
         got = " ".join(g.split()[:len(want.split())])
+    if c.startswith("CV"):
+        want += " 0" * (NUM_MOUNTS - 5)                      # the cameras after those: not CV Track's
     assert got == want, f"{what}: `{c}` gave {g!r}, not {want!r}"
 print("   CV Track starting on a camera lets the tracker's hold go, said; a pick on it is\n"
       "   refused and said, every time; renewed, nothing new; stopped, or silent for\n"

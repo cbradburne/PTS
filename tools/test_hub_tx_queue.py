@@ -8,8 +8,9 @@ first: a recall ahead of the tracker's last jog, which then cancelled it.
 WHAT THIS TEST IS PROTECTING.
 
   the order                 E-STOP, then what operators and trackers send, then
-                            the polls and pings; the oldest first in each, so a
-                            mount gets its commands in the order they were given
+                            the polls and pings, then the pieces of a mount's new
+                            firmware; the oldest first in each, so a mount gets
+                            its commands in the order they were given
   a newer jog               takes the place of the last one waiting for the same
                             mount and axes, and only of that one: never of a
                             move by a stop, never past another command.  It
@@ -52,9 +53,11 @@ if not cxx:
     raise SystemExit(0)
 
 TMP = pathlib.Path(tempfile.mkdtemp(prefix="txq-"))
-DEPTH = int(re.search(r"#define ESPNOW_TX_QUEUE_DEPTH (\d+)", HUB).group(1))
+NUM_MOUNTS = int(re.search(r"#define NUM_MOUNTS\s+(\d+)", PROTO).group(1))
+DEPTH = int(re.search(r"#define ESPNOW_TX_QUEUE_DEPTH \((\d+) \* NUM_MOUNTS\)", HUB).group(1)) * NUM_MOUNTS
+assert DEPTH >= NUM_MOUNTS, "an E-STOP to every mount would push out its own frames"
 DEFER = int(re.search(r"#define ESPNOW_TX_DEFER_MS\s+(\d+)UL", HUB).group(1))
-STOP, OPERATOR, HOUSEKEEPING = 0, 1, 2
+STOP, OPERATOR, HOUSEKEEPING, BULK = 0, 1, 2, 3
 
 
 def compile_cpp(name: str, src: str) -> pathlib.Path:
@@ -111,7 +114,7 @@ int main() {
             printf("%d\n", q.push((uint8_t)idx, (uint8_t)kind, b.data(), (uint16_t)b.size(), now));
         } else if (op == "N") {             // next, passing over some mounts, and what the radio says: 1 sent, 0 refused, 2 only looking
             unsigned skip, took; std::cin >> skip >> took;
-            int i = q.next((uint8_t)skip);
+            int i = q.next(skip);
             if (i < 0) { puts("-"); continue; }
             printf("%u %u ", q.f[i].idx, q.f[i].since);
             for (unsigned k = 0; k < q.f[i].len; k++) printf("%02x", q.f[i].data[k]);
@@ -241,8 +244,23 @@ assert q.order() == [a, b, ping], "a refused command lost its place"
 q = Q().push(a).push(b).next(0, 0).next(0, 0)
 assert q.order() == [b], "a command the radio refuses for good is asked for ever, and holds up the rest"
 assert Q().push(ping, HOUSEKEEPING).next(0, 0).order() == [], "a poll is worth one try"
-print("   the oldest poll gives way, then the oldest command, a poll never pushes one out;\n"
-      "   refused, a command has one more try in its place while other mounts' go   OK")
+fw = [frame("CMD_FW_DATA", bytes([0, 1, 2, 0, 0, i]) + bytes(228)) for i in range(DEPTH)]
+q = Q()
+for f in fw:
+    q.push(f, BULK)
+q.push(ping, HOUSEKEEPING).push(spd).push(est, STOP)
+assert q.order() == [est, spd, ping] + fw[3:], "a mount's new firmware held something else up"
+assert Q().push(fw[0], BULK).next(0, 0).order() == [], "a piece of firmware is asked for again anyway"
+q = Q()
+for f in ops[:DEPTH]:
+    q.push(f)
+stops = [frame("CMD_E_STOP", mount=i + 1) for i in range(NUM_MOUNTS)]
+for f in stops:
+    q.push(f, STOP)
+assert q.order()[:NUM_MOUNTS] == stops, "an E-STOP for every mount pushed one of its own out"
+print("   a piece of new firmware gives way first, then the oldest poll, then the oldest\n"
+      "   command, and neither pushes a command out; refused, a command has one more try in\n"
+      "   its place while other mounts' go   OK")
 
 # ---- 5. against a plain model of the rules ------------------------------------------------------------
 print("\n5. random frames, against a plain model of the rules:")
@@ -288,7 +306,7 @@ script, want, m, now = [], [], Model(), 2**32 - 40000
 for step in range(30000):
     now += rng.randrange(4)
     if rng.random() < 0.52:
-        mount, r = rng.randrange(1, 6), rng.random()
+        mount, r = rng.choice((1, 2, 3, 10, NUM_MOUNTS)), rng.random()
         if r < 0.55:
             raw, kind = jog(rng.choice((0, 0, 7, -300)), rng.choice((0, 9)), rng.choice((3, 3, 12, 15)), mount), OPERATOR
         elif r < 0.68:
@@ -297,12 +315,14 @@ for step in range(30000):
             raw, kind = frame(rng.choice(("CMD_STOP_RUN", "CMD_SET_ACTIVE_PRESET", "CMD_CAM_CONTROL")), b"\1\1", mount), OPERATOR
         elif r < 0.79:
             raw, kind = frame("CMD_E_STOP", b"", mount), STOP
-        else:
+        elif r < 0.9:
             raw, kind = frame(rng.choice(("CMD_PING", "CMD_GET_CONFIG")), bytes(4), mount), HOUSEKEEPING
+        else:
+            raw, kind = frame("CMD_FW_DATA", bytes(rng.randrange(7, 235)), mount), BULK
         script.append(f"P {mount - 1} {kind} {now % 2**32} {raw.hex()}")
         want.append(str(m.push(mount - 1, kind, raw, now, step)))
     else:
-        skip, took = rng.choice((0, 0, 0, rng.randrange(32))), rng.choice((1, 1, 1, 0, 2))
+        skip, took = rng.choice((0, 0, 0, rng.randrange(1 << NUM_MOUNTS))), rng.choice((1, 1, 1, 0, 2))
         script.append(f"N {skip} {took}")
         f = m.next(skip)
         want.append(f"{f[2]} {f[4] % 2**32} {f[3].hex()}" if f else "-")
@@ -310,7 +330,7 @@ for step in range(30000):
             m.q.remove(f)
         elif f and took == 0:
             f[5] += 1
-            if f[0] == HOUSEKEEPING or f[5] >= 2:
+            if f[0] >= HOUSEKEEPING or f[5] >= 2:
                 m.q.remove(f)
 got = run(QUEUE, script)
 for i, (g, w) in enumerate(zip(got, want)):
@@ -341,6 +361,7 @@ RADIO = compile_cpp("radio", r'''
 #define ESPNOW_TX_QUEUE_DEPTH @DEPTH@
 #define ESPNOW_TX_DEFER_MS    @DEFER@UL
 #define MOUNT_PRESENT_MS      30000UL
+#define ESP_NOW_MAX_TOTAL_PEER_NUM 20     // esp_now.h
 static uint32_t g_ms = 0;
 static uint32_t millis() { return g_ms; }
 static uint32_t _mount_heard_ms[NUM_MOUNTS];
@@ -403,6 +424,10 @@ air = on_air(["T 1000 0 0", f"S 0 {ping.hex()}", f"S 0 {ping.hex()}", f"S 0 {a.h
               "T 1002 1 0", "T 1004 1 0", "T 1006 1 0"])
 assert [(t, f) for t, _, _, f in air] == [(1000, ping), (1002, a), (1004, b), (1006, ping)], \
     f"a command waited behind a ping, or two of them went out of order: {air}"
+# A mount's new firmware behind all of them.
+air = on_air(["T 1000 0 0", f"S 0 {ping.hex()}", f"S 1 {fw[0].hex()}", f"S 0 {ping.hex()}", f"S 1 {a.hex()}",
+              "T 1002 1 0", "T 1004 1 0", "T 1006 1 0"])
+assert [f for _, _, _, f in air] == [ping, a, ping, fw[0]], f"new firmware went ahead of a command or a poll: {air}"
 # E-STOP while the radio is busy: next, and the move that was waiting never goes.
 est = frame("CMD_E_STOP")
 air = on_air(["T 1000 0 0", f"S 0 {ping.hex()}", f"S 0 {spd.hex()}", f"S 0 {a.hex()}", f"S 0 {est.hex()}",
@@ -416,19 +441,21 @@ assert [(t, n) for t, _, n, _ in air] == [(1000, 0), (1000 + DEFER, 1)], \
 air = on_air(["T 1000 0 1", f"S 0 {a.hex()}", f"S 0 {b.hex()}", f"S 1 {RECALL(2).hex()}", "T 1001 1 0", "T 1002 1 0"])
 assert [(t, i, f[6]) for t, i, _, f in air] == [(1000, 1, b[6]), (1001, 0, a[6]), (1002, 0, b[6])], \
     f"refused, a command is asked again in the same pass and lost, or it lost its place: {air}"
+air = on_air([f"T 1000 0 {1 << 16}", f"S 16 {RECALL(17).hex()}", f"S 16 {jog(50, mount=17).hex()}", "T 1001 0 0", "T 1002 1 0"])
+assert [(t, i) for t, i, _, _ in air] == [(1001, 16), (1002, 16)], f"and the same for the last of twenty mounts: {air}"
 
-# Forty seconds of traffic for five mounts: sticks and trackers at 20 jogs a
+# Forty seconds of traffic for as many mounts as there can be: sticks and trackers at 20 jogs a
 # second, each ending with a stop, recalls, pings, over a radio that takes 1-3 ms
 # a frame and every ten seconds finishes with nothing for 0.7 s.
 rng, script, now = random.Random(7), [], 5000
-given = {i: [] for i in range(5)}                 # operators' commands, in the order they were given
-left = {i: 0 for i in range(5)}                   # jogs still to come from that mount's stick
+given = {i: [] for i in range(NUM_MOUNTS)}                 # operators' commands, in the order they were given
+left = {i: 0 for i in range(NUM_MOUNTS)}                   # jogs still to come from that mount's stick
 for step in range(40000):
     now += 1
     script.append(f"A {now} {int(9000 <= step % 10000 < 9700)}")
-    for i in range(5):
+    for i in range(NUM_MOUNTS):
         raw = None
-        if left[i] and step % 50 == 9 * i:
+        if left[i] and step % 50 == 2 * i:
             left[i] -= 1
             raw = jog(rng.choice((90, -40, 300)) if left[i] else 0, mount=i + 1)
         elif not left[i] and rng.random() < 0.002:
@@ -446,7 +473,7 @@ assert r.returncode == 0, r.stderr[-2000:]
 air = [(int(t), int(i), int(n), bytes.fromhex(h)) for t, i, n, h in (x.split() for x in r.stdout.splitlines())]
 deferred, dropped = map(int, r.stderr.split())
 JOG, replaced = CMD["CMD_JOG"], 0
-for i in range(5):
+for i in range(NUM_MOUNTS):
     place = {f: k for k, f in enumerate(given[i])}
     order = [place[f] for _, k, _, f in air if k == i and f in place]
     assert order == sorted(order), f"mount {i + 1} got its commands out of order"
@@ -464,7 +491,7 @@ total = sum(map(len, given.values()))
 print(f"   a quiet radio sends a command in the pass it came in; a busy one, on the next\n"
       f"   callback, before every ping; a stuck one, after {DEFER} ms; refused, once more;\n"
       f"   an E-STOP before anything, and no move after it\n"
-      f"   {total} commands to five mounts over a radio that hangs now and then: each mount's\n"
+      f"   {total} commands to {NUM_MOUNTS} mounts over a radio that hangs now and then: each mount's\n"
       f"   in order, every recall and every stop delivered, {replaced} jogs overtaken by a newer\n"
       f"   one of the same stick, and nothing lost but {dropped} polls   OK")
 

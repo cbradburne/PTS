@@ -60,7 +60,7 @@ knowing exists before concluding the radio is quiet.
 
 | From | Packet | Rate |
 |---|---|---|
-| Hub | `PING` broadcast, 4 B timestamp | **2 s** (`BASE_HEARTBEAT_MS`) |
+| Hub | `PING` broadcast, 13 B: a timestamp and [what is on air](manual/locations.html) | **2 s** (`BASE_HEARTBEAT_MS`), and one more to a mount at once when its own camera goes on or off air |
 | PC app | `PING` broadcast | **1 s** |
 | PC app | `GET_CONFIG` idle probe, per connected mount | after 3 s with no ack-tracked send |
 | PC app | `GET_SUBJECTS`, look-at mounts | ~4 s |

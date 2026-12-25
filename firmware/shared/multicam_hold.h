@@ -237,12 +237,12 @@ static inline uint8_t mc_from_tracker(McHold *h, uint8_t mount_id, uint8_t cmd,
 // holds releases it: the cameras released, bit i for mount i + 1, each to be
 // told. A move of one it does not hold is noted all the same, so a jog after a
 // hub restart cannot take back a camera someone has moved since.
-static inline uint8_t mc_from_operator(McHold *h, uint8_t mount_id, uint8_t cmd,
-                                       const uint8_t *p, uint16_t n, uint8_t src,
-                                       uint32_t now) {
+static inline uint32_t mc_from_operator(McHold *h, uint8_t mount_id, uint8_t cmd,
+                                        const uint8_t *p, uint16_t n, uint8_t src,
+                                        uint32_t now) {
     const uint8_t why = mc_move_why(cmd, p, n);
     if (!why) return 0;
-    uint8_t released = 0;
+    uint32_t released = 0;
     for (int i = 0; i < NUM_MOUNTS; i++) {
         if (mount_id != MOUNT_BROADCAST && mount_id != i + 1) continue;
         h->why[i] = why;
@@ -251,7 +251,7 @@ static inline uint8_t mc_from_operator(McHold *h, uint8_t mount_id, uint8_t cmd,
         h->held[i]    = false;
         h->told[i]    = true;     // the release says it: a jog already on its way need not
         h->told_ms[i] = now;
-        released |= (uint8_t)(1u << i);
+        released |= 1UL << i;
     }
     return released;
 }
@@ -287,12 +287,12 @@ static inline uint8_t mc_from_pc_track(McHold *h, uint8_t src, const uint8_t *p,
 
 // The cameras whose CV Track claim has lapsed: the PC app stopped renewing it
 // for MC_PC_TRACK_LEASE_MS.  Bit i for mount i + 1, each once: forgotten here.
-static inline uint8_t mc_cv_expire(McHold *h, uint32_t now) {
-    uint8_t gone = 0;
+static inline uint32_t mc_cv_expire(McHold *h, uint32_t now) {
+    uint32_t gone = 0;
     for (int i = 0; i < NUM_MOUNTS; i++)
         if (h->cv[i] && !mc_cv_has(h, i, now)) {
             h->cv[i] = false;
-            gone |= (uint8_t)(1u << i);
+            gone |= 1UL << i;
         }
     return gone;
 }

@@ -54,10 +54,14 @@
       it goes round its stored shots until you tap it again. The mount runs it,
       so it carries on with the phone locked, and the PC app shows it too
       (<a href="positions.html#run">Running through the shots</a>).</li>
-      <li><strong>Manage pairing</strong> — the <strong>Mounts</strong> page shows
-      the hub's live pairing table, forgets a retired mount, and resolves
-      same-number conflicts (Replace / Ignore) — so a hub plus a phone is a
-      complete rig (<a href="pairing.html">Pairing &amp; identity</a>).</li>
+      <li><strong>Manage pairing</strong> — <strong>Config → Mounts</strong> in the
+      Extended view shows the hub's live pairing table and forgets a retired mount.
+      Same-number conflicts (Replace / Ignore) come up on every screen — so a hub plus
+      a phone is a complete rig (<a href="pairing.html">Pairing &amp;
+      identity</a>).</li>
+      <li><strong>See what is on air</strong> — a red border round the camera on air
+      and a green one round the camera on preview, <a href="#on-air">once the hub
+      knows the video switcher</a>.</li>
       <li><strong>Name cameras and shots</strong> — tap <strong>EDIT</strong>, then
       a camera button or a position. The names are the hub's, so the PC app and every
       other phone show them too (<a href="names.html">Camera &amp; position
@@ -76,6 +80,30 @@
       joystick to the other.</figcaption>
     </figure>
 
+    <h2 id="on-air">On air, and where you are</h2>
+    <p>When the hub knows the video switcher, the camera <strong>on air</strong> has a
+    red border on its button and the one <strong>on preview</strong> a green one. In
+    portrait and landscape the whole screen has a frame as well, for the camera you
+    are controlling: red means that the audience sees every move you make.</p>
+    <p>A hub that serves more than one room asks a new phone <em>Where are you?</em>
+    and then shows the cameras of that location. The phone remembers it. To change it,
+    tap the location's name, which stands where it says <em>Connected to hub</em>
+    otherwise, or at the top of the Extended view. How to set all this up is on
+    <a href="locations.html">On air &amp; locations</a>.</p>
+
+    <div class="shotpair">
+      <figure class="shot tall" data-file="phone-on-air.png">
+        <img src="../assets/img/phone-on-air.png" alt="The web app with the chosen camera on air"
+             onerror="this.closest('figure').classList.add('missing')">
+        <figcaption>The camera being controlled is on air.</figcaption>
+      </figure>
+      <figure class="shot tall" data-file="phone-where.png">
+        <img src="../assets/img/phone-where.png" alt="The web app asks for the location"
+             onerror="this.closest('figure').classList.add('missing')">
+        <figcaption>A new phone, on a hub with two locations.</figcaption>
+      </figure>
+    </div>
+
     <h2>The extended view</h2>
     <p>Tap <strong>Extended</strong> for a wall-style layout that shows every camera's
     ten slots and speed presets at once, with zoom, slider and the pan/tilt joystick
@@ -88,10 +116,12 @@
       can recall any shot on any camera without switching first.</figcaption>
     </figure>
 
-    <p>The extended view also carries the per-camera hardware settings — the invert
-    flags, look-at mode, and the <strong>slider angle</strong> for a rail that
-    climbs. See <a href="config.html">Configuration</a> for what the angle does and
-    why it matters.</p>
+    <p>Its <strong>Config</strong> has two pages. <strong>Cameras</strong> carries the
+    per-camera hardware settings — the invert flags, look-at mode, and the
+    <strong>slider angle</strong> for a rail that climbs. See
+    <a href="config.html">Configuration</a> for what the angle does and why it
+    matters. <strong>Mounts</strong> has the pairing table and the
+    <a href="locations.html">locations</a>.</p>
 
     <div class="note"><b>When a number box sends</b> Numeric fields commit when you
     leave them — press Enter, or tap elsewhere. Typing alone changes nothing on the

@@ -55,6 +55,8 @@ void hub_ui_update_cam(uint8_t mount_id,
 void hub_ui_update_sat_names(const uint8_t *names, uint8_t len);
 void hub_ui_set_disconnected(uint8_t mount_id);
 void hub_ui_update_clients(uint8_t tcp_count, uint8_t ws_count);
+// Which cameras are on air and on preview: DISP_MSG_ON_AIR's nine bytes (on_air.h).
+void hub_ui_update_on_air(const uint8_t *marks, uint8_t len);
 void hub_ui_update_preset(uint8_t mount_id, uint8_t pt_preset, uint8_t sz_preset);
 void hub_ui_update_slots(uint8_t mount_id, uint16_t slot_occupied,
                          uint16_t slot_at, uint8_t target_slot, uint8_t state);
@@ -65,9 +67,13 @@ void hub_ui_notify_look_at_status(uint8_t mount_id, uint8_t subject_id);
 void hub_ui_update_subject_mask(uint8_t mount_id, uint8_t mask);
 
 // ---- Pairing (stage 3) ----
-// Paired-mount table push from the hub: 30 bytes = 5 × MAC(6), zero = unbound.
-void hub_ui_update_mount_table(const uint8_t *macs30);
-// Conflict prompt: cam 1-5 shows "new device claims CAM n — Replace / Ignore";
+// Part of the paired-mount table from the hub: n × MAC(6) from camera `first` on, zero =
+// unbound.
+void hub_ui_update_mount_table(uint8_t first, const uint8_t *macs, uint8_t n);
+// One of the locations there are (DISP_MSG_LOCATION, ../shared/locations.h).  Which of
+// them this display is at is chosen on its own screen, and its five cameras are that one's.
+void hub_ui_update_location(const uint8_t *p, uint8_t len);
+// Conflict prompt: a camera's number shows "new device claims CAM n — Replace / Ignore";
 // cam 0 dismisses it (claimant went quiet or was decided elsewhere).
 void hub_ui_notify_pair_conflict(uint8_t cam, const uint8_t *new_mac,
                                  const uint8_t *old_mac);

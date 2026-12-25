@@ -468,8 +468,9 @@ for k, src in SRC.items():
     assert "_cam[i].run          = run;" in upd and \
         re.search(r"if \(_cam\[i\]\.run != old_run && _detail_cam == i\) det_refresh_run\(\);",
                   upd), f"{k}: RUN does not change when the mount's report does"
-    gone = body_of(code, "void hub_ui_set_disconnected(")
-    assert "_cam[i].run = DISP_RUN_UNKNOWN;" in gone, \
+    gone = body_of(code, "static void row_clear(int i) {")
+    assert "row_clear(i);" in body_of(code, "void hub_ui_set_disconnected(") and \
+        "_cam[i].run = DISP_RUN_UNKNOWN;" in gone, \
         f"{k}: an offline mount keeps showing the run it had"
     switch = body_of(code, "static void det_switch_cam(")
     assert "det_refresh_run();" in switch, f"{k}: RUN shows the last camera's run"

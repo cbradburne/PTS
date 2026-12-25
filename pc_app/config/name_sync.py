@@ -5,8 +5,9 @@ device (2026-09-26).
 The hub holds the names (firmware/shared/names.h).  This app shows what the hub
 says, sends it every edit, and applies whatever any device changes — the hub
 sends every client each change.  Nothing here assumes this app shows every
-camera: it asks for, and applies, the cameras in `shown`, keyed by camera
-number, and keeps anything else the hub sends without drawing it.
+camera: it asks for, and applies, the cameras in `shown`, those of this PC's
+location, keyed by camera number, and keeps anything else the hub sends without
+drawing it.
 
 Three modes:
   "unknown"  just started, or the link has just come back, and the hub has not
@@ -53,7 +54,7 @@ class NameSync(QObject):
         super().__init__(parent)
         self._mm, self._bridge = mm, bridge
         self._store, self._config = store, config
-        self.shown = list(shown) if shown is not None else list(range(1, 6))
+        self.shown = list(config.cams if shown is None else shown)
         self._now = clock or time.monotonic
         self.mode = "unknown"
         self._rev = None
@@ -74,6 +75,19 @@ class NameSync(QObject):
             self._timer = QTimer(self)
             self._timer.timeout.connect(self.tick)
             self._timer.start(TICK_MS)
+
+    def show(self, cams) -> None:
+        """This PC shows these cameras now: their names, as far as they are known,
+        and a question for the rest."""
+        new = [c for c in cams if c not in self.shown]
+        self.shown = list(cams)
+        self._want &= set(cams)
+        if self.mode == "hub":
+            for cam in new:
+                if cam in self.hub_names:
+                    self._apply(cam, *self.hub_names[cam])
+        if new and self._link_up and self.mode != "local":
+            self._ask(new)
 
     # ------------------------------------------------------------------
     # Edits — the only way the rest of the app changes a name

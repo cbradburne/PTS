@@ -12,7 +12,7 @@ slot on the site fills itself in (no HTML edits needed):
 | `phone-landscape.png` | Hub — the web app on a phone |
 | `lookat-move.mp4` | Look-at — a move mid-travel (video, with `.jpg` poster) |
 | `cv-window.png` | CV tracking — the tracking window with a lock-on target |
-| `pc-app.png` | Control surfaces — PC app screenshot |
+| `pc-app.png` | Control surfaces — PC app screenshot, one camera on air and one on preview |
 | `move-panel.png` | Control surfaces — the Move panel |
 | `cad.png` | Build it — CAD model |
 | `pcb.jpg` | Build it — the mount PCB |
@@ -52,16 +52,22 @@ So far:
 | `rig-overview.jpg` | Getting started — a whole rig |
 | `mount-home.svg` | The mounts — round AMOLED status screen |
 | `mount-level.svg` | The mounts — spirit-level screen |
-| `mount-setup.svg` | The mounts + Pairing — Setup screen |
+| `mount-setup.png` | The mounts + Pairing — Setup screen |
+| `mount-number.png` | Pairing — the number pad behind Setup's camera button |
+| `mount-on-air.png` / `mount-preview.png` | On air & locations — the ring, red and green |
 | `hub-home.png` | Hub touchscreen — home screen (hero) |
 | `hub-positions.png` | Hub touchscreen — Positions screen |
 | `hub-detail.png` | Hub touchscreen — per-camera control |
 | `hub-config.png` | Hub touchscreen — Config screen |
-| `hub-pairing.png` | Hub touchscreen — Paired Mounts |
+| `hub-on-air.png` | Hub touchscreen + On air & locations — home screen in the middle of a mix |
+| `hub-pairing.png` | Hub touchscreen — Config, Mounts |
 | `hub-controller.png` | Hub touchscreen — the game controller panel |
 | `phone-portrait.png` | Web app — phone in portrait (hero) |
 | `phone-landscape.png` | Web app — phone in landscape |
+| `phone-on-air.png` | Web app — the chosen camera is on air |
+| `phone-where.png` | Web app + On air & locations — "Where are you?" |
 | `ipad-landscape.png` | Web app — extended view on a tablet |
+| `web-mounts.png` | On air & locations — Config, Mounts on a tablet |
 | `lookat-move.mp4` | Look-at — a full move, camera POV |
 | `lookat-reaim.mp4` | Look-at — re-aiming to a second subject mid-move |
 | `slider-rail.mp4` | The mounts — the head travelling its rail |
@@ -70,9 +76,11 @@ So far:
 | `slider-production.mp4` | The mounts — slider move during a live set |
 | `slider-venue.mp4` | The mounts — the same rig from the back of the hall |
 
-The mount screens are SVG recreations of the 1.75" round AMOLED rather than
-photographs — they stay crisp at any size and are far smaller than a photo of a
-panel.  The hub screens are the display's own UI, rendered on a Mac (above). Round mount screens use the `round` figure
-class so the square artwork is capped and centred. The
+The mount's home and level screens are SVG recreations of the 1.75" round AMOLED
+rather than photographs — they stay crisp at any size and are far smaller than a
+photo of a panel. Its other screens are the mount's own UI, drawn on a Mac by
+`python3 tools/amoled_host.py <folder>` (466 × 466, nothing outside the glass). The
+hub screens are the display's own UI, rendered on a Mac (above). Round mount screens
+use the `round` figure class so the square artwork is capped and centred. The
 phone/tablet web-app shots are clean screen captures, so PNG. More slots will be
 added as manual sections are written.

@@ -10,7 +10,8 @@ as "flags and tilt". That distinction is what keeps a client from levelling a
 rail it has not yet been told about:
 
   a web-app flag toggle before the first CONFIG_REPORT sends 1 byte
-  the display's Apply before the first CONFIG_REPORT sends 1 byte
+  the display's Apply to a mount too old to report its angle sends 1 byte, and
+  before any CONFIG_REPORT it sends nothing (tools/test_display_config.py)
   switching camera on the display forgets the angle until the new report
 
 Each client also commits at a different moment, and each new control matches
@@ -79,7 +80,7 @@ print("   -/0/+ step by 0.5, and zero                          OK")
 nudge = DISP[DISP.index("static void _cfg_tilt_nudge("):]
 nudge = nudge[:nudge.index("\n}")]
 assert "90.0f" in nudge and "-90.0f" in nudge, "the angle is unclamped"
-assert "_send_cb" not in nudge, \
+assert "to_cam(" not in nudge, \
     "a button press sends immediately; six taps would be six packets, and it\n" \
     "    would not match how every other control on this screen behaves"
 print("   a tap changes the value only, not the wire           OK")
@@ -95,12 +96,14 @@ assert "CMD_SET_ORIENTATION, &ori, 1" in apply, "the flags-only fallback is gone
 print("   Apply sends 3 bytes, or 1 if the angle is unknown    OK")
 
 # Switching camera must forget it — the value on screen belongs to the old one.
-sel = DISP[DISP.index("static void ev_cfg_cam_select("):]
+sel = DISP[DISP.index("static void ev_cfg_cam_select(lv_event_t *e) {"):]
 sel = sel[:sel.index("\n}\n")]
-assert "_cfg_tilt_known = false;" in sel, \
+new = DISP[DISP.index("static void cfg_next_cam(uint8_t idx) {"):]
+new = new[:new.index("\n}\n")]
+assert "_cfg_tilt_known = false;" in new and "cfg_next_cam(idx);" in sel, \
     "switching camera keeps the previous camera's angle on screen, and Apply\n" \
     "    would then write it to the new one"
-assert sel.index("ev_send_config(nullptr);") < sel.index("_cfg_tilt_known = false;"), \
+assert sel.index("cfg_save_changes();") < sel.index("cfg_next_cam(idx);"), \
     "the old camera's config is saved AFTER its angle is forgotten"
 print("   a camera switch saves, then forgets                  OK")
 

@@ -15,7 +15,7 @@ from PyQt6.QtCore import QObject, QTimer, pyqtSignal
 
 from .joystick import JoystickHandler, circ_to_sq
 from comms.mount_manager import MountManager
-from comms.protocol import MountState
+from comms.protocol import MountState, NUM_MOUNTS
 
 log = logging.getLogger(__name__)
 
@@ -27,7 +27,7 @@ class CommandDispatcher(QObject):
     """
     Connects joystick → mount commands.
 
-    active_mount_id: which mount the joystick currently drives (1-5).
+    active_mount_id: which mount the joystick currently drives, 0 for none.
     active_speed_preset: 1-4, controls the velocity scaling sent to the mount.
     """
 
@@ -44,8 +44,8 @@ class CommandDispatcher(QObject):
         self._last_zero = True     # True if last sent command was all-zero
 
         # Per-mount speed presets (1-4), initialised to 1 to match RotaryDial default
-        self._pt_presets: dict[int, int] = {m: 2 for m in range(1, 6)}
-        self._sz_presets: dict[int, int] = {m: 2 for m in range(1, 6)}
+        self._pt_presets: dict[int, int] = {m: 2 for m in range(1, NUM_MOUNTS + 1)}
+        self._sz_presets: dict[int, int] = {m: 2 for m in range(1, NUM_MOUNTS + 1)}
 
         # Mounts that currently have CV tracking active (pan/tilt owned by TrackingLoop)
         self._cv_tracking_mounts: set[int] = set()
@@ -65,7 +65,7 @@ class CommandDispatcher(QObject):
 
     @active_mount_id.setter
     def active_mount_id(self, mount_id: int) -> None:
-        if 1 <= mount_id <= 5:
+        if 0 <= mount_id <= NUM_MOUNTS:
             self._active = mount_id
 
     def set_pt_preset(self, mount_id: int, preset: int) -> None:
@@ -119,6 +119,8 @@ class CommandDispatcher(QObject):
             return
 
         changed = self._joy.poll()
+        if not self._active:
+            return              # no camera is shown here: none for the stick to move
         axes    = self._joy.axes
 
         pan, tilt, slider, zoom = axes.to_int(1000)

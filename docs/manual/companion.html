@@ -68,7 +68,7 @@
     </ol>
 
     <h2>Address reference</h2>
-    <p><code>N</code> = camera 1–5. Slots and speed presets are 1-based; subjects
+    <p><code>N</code> = camera 1–20. Slots and speed presets are 1-based; subjects
     are 0-based — matching what every screen shows.</p>
     <table>
       <tr><th style="width:36%">Address</th><th style="width:22%">Arguments</th><th>Action</th></tr>
@@ -95,6 +95,9 @@
       <tr><td><code>/pts/cam/N/tally/rear</code></td><td><code>0</code>/<code>1</code>, or <code>0.0-1.0</code></td><td>Rear lamp only (facing operator)</td></tr>
       <tr><td><code>/pts/cam/N/record</code></td><td><code>0</code> stop / <code>1</code> start</td><td>Start or stop recording on that camera</td></tr>
       <tr><td><code>/pts/cam/N/record/toggle</code></td><td>—</td><td>Start if stopped, stop if rolling — reads the camera's reported transport, not the last command</td></tr>
+      <tr><td><code>/pts/onair/program</code></td><td>input numbers, or none</td><td>Which of the switcher's inputs are <a href="#onair">on air</a></td></tr>
+      <tr><td><code>/pts/onair/preview</code></td><td>input numbers, or none</td><td>Which of them are on preview</td></tr>
+      <tr><td><code>/pts/cam/N/onair</code></td><td><code>0</code> off, <code>1</code> preview, <code>2</code> on air</td><td>The same for one camera</td></tr>
       <tr><td><code>/pts/refresh</code></td><td>—</td><td>Resend all feedback for every mount</td></tr>
       <tr><td><code>/pts/cam/N/refresh</code></td><td>—</td><td>Resend all feedback for mount N</td></tr>
     </table>
@@ -131,6 +134,23 @@
     camera moved to a different mount needs. The mount is off the air while
     pairing, so the screen leaves on its own after two minutes.</p></div>
 
+    <h2 id="onair">Telling the rig what is on air</h2>
+    <p>Every screen puts a red border round the camera on air and a green one round the
+    camera on preview (<a href="locations.html">On air &amp; locations</a>). The hub
+    asks a Blackmagic ATEM on its own network itself, and then nothing is needed here.
+    Where it cannot, as with a hub that has only its Wi-Fi, let Companion say it:</p>
+    <ul>
+      <li>In a trigger that runs whenever the program changes, send
+      <code>/pts/onair/program</code> with the switcher's input on program: one integer,
+      or several during a mix. No argument means none.</li>
+      <li>In another one, <code>/pts/onair/preview</code> in the same way.</li>
+    </ul>
+    <p>The hub knows which camera is on which input from <strong>Config →
+    Mounts</strong>. With several <a href="locations.html#locations">locations</a>,
+    put the location's number in: <code>/pts/onair/2/program</code>. Without it, the
+    first is meant. These messages count only while the location has no switcher's
+    address; otherwise the switcher is right.</p>
+
     <h2>Feedback — buttons that show the rig</h2>
     <p>The hub sends state back, so a Stream Deck can show which shot a camera is
     sitting on, whether a mount is online and what speed it is set to — without you
@@ -147,6 +167,7 @@
       <tr><td><code>/pts/cam/N/speed/sl</code></td><td>0–4</td><td>Active slider preset — <strong>0 means no rail, or the mount is not there</strong></td></tr>
       <tr><td><code>/pts/cam/N/slot/M/state</code></td><td>0–3</td><td>Slot M — see below</td></tr>
       <tr><td><code>/pts/cam/N/recording</code></td><td>0/1</td><td>That camera is <strong>rolling</strong> — the camera's own report, not an echo of the command</td></tr>
+      <tr><td><code>/pts/cam/N/onair</code></td><td>0 / 1 / 2</td><td>Off, on preview, <a href="#onair">on air</a></td></tr>
     </table>
     <div class="note"><b>A mount that is off reports nothing to act on</b> After
     16 seconds without hearing from a mount, every one of its slots reads empty

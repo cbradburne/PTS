@@ -29,16 +29,26 @@ Companion, and QLab cue stacks.
 - **10 stored positions per mount** — recall from any surface at any speed
   preset; positions live on the mounts, so controllers can come and go
 - **Zero-config pairing** — no MAC addresses, no per-unit firmware builds:
-  hold a mount's screen, tap CAM 1–5, tap your hub. The hub learns mounts on
-  first contact; conflicts resolve with one tap on the hub display
+  hold a mount's screen, tap its camera number, tap your hub. The hub learns mounts
+  on first contact; conflicts resolve with one tap on the hub display
+- **On air, on every screen** — the hub asks a Blackmagic ATEM on its network which
+  cameras are in use: a red border round the camera on air and a green one round the
+  camera on preview, on the PC app, the web app, the hub display and the mount itself
+- **More than one room** — a hall and its foyer can share a hub, each with up to
+  five cameras and a switcher of its own; every PC, phone and display shows the
+  cameras of the location it is at. Camera numbers go up to 20
 - **Self-healing** — autonomous recovery ladders on hub and mounts, idle
   maintenance restarts, watchdogs at every layer, and a motion-side dead-man:
   a mount stops within 500 ms of losing its control stream
 - **Health telemetry** — every node reports heap, loop timing, link quality
   and reset cause into the PC log; degradation is visible hours before it
   becomes a symptom
-- **Show-control** — OSC servers on both the hub and the PC app: every
-  function on Companion buttons and QLab network cues
+- **Updates without a cable** — the PC app shows which firmware version every board
+  runs and puts new ones on the hub, the satellites and the mounts' round screens
+  over the link they already have. A board that does not come up on the new one goes
+  back to the old one by itself
+- **Show-control** — an OSC server on the hub: every function on Companion
+  buttons and QLab network cues
 
 ## Architecture
 

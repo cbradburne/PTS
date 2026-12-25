@@ -68,7 +68,7 @@ python3 main.py</code></pre>
     later either: once the hub is back, press it again if you still need it.</div>
 
     <h2>The main window</h2>
-    <p>Once connected, the five cameras come alive as they report in. From here you
+    <p>Once connected, the cameras come alive as they report in. From here you
     can:</p>
     <ul>
       <li><strong>Jog</strong> with a game controller or the on-screen controls —
@@ -88,15 +88,22 @@ python3 main.py</code></pre>
       the slider and zoom (<a href="cv.html">CV tracking</a>).</li>
       <li>Name cameras and positions (<a href="names.html">Camera &amp; position
       names</a>).</li>
-      <li>Manage pairing in <strong>Config → Paired Mounts</strong> — view the
+      <li>Manage pairing in <strong>Config → Mounts</strong> — view the
       hub's table, forget a mount, and resolve same-number conflicts
       (<a href="pairing.html">Pairing &amp; identity</a>).</li>
     </ul>
+    <p>The camera that is <strong>on air</strong> has a red frame round its row, and the
+    one <strong>on preview</strong> a green one, once the hub knows the video switcher.
+    On a hub that serves more than one room, <strong>Config → Mounts</strong> also says
+    which one this PC is in. The window then shows that location's cameras, and its name
+    stands at the bottom left. Both are on <a href="locations.html">On air &amp;
+    locations</a>.</p>
 
     <figure class="shot" data-file="pc-app.png">
       <img src="../assets/img/pc-app.png" alt="The PC app main window"
            onerror="this.closest('figure').classList.add('missing')">
-      <figcaption>The PC app — five mounts, position grid, speed dials, live state.</figcaption>
+      <figcaption>The PC app — five mounts, position grid, speed dials, live state.
+      Camera 2 is on air and camera 4 on preview.</figcaption>
     </figure>
 
     <div class="note"><b>Slider-less cameras</b> If a camera doesn't have a slider,

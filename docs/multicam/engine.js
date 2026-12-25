@@ -230,10 +230,12 @@ export class Engine {
   }
 
   // Apply settings from the page and keep them. The message says which cameras
-  // a layout change left without a window. A new layout, or a camera moved to
-  // another window, lets every camera go: the window it was following someone
-  // in is no longer the same picture.
+  // a layout change left without a window. A camera whose window is another one
+  // now, or gone, is let go: it is no longer the same picture. The others carry
+  // on, as the change may come from the switcher in the middle of a show.
   setConfig(d) {
+    const places = () => new Map(this.cfg.cameraWindows(...this.size).map(([cam, w]) => [cam, `${w.x} ${w.y} ${w.w}`]));
+    const was = places();
     const old = JSON.stringify([this.cfg.split, this.cfg.toJSON().cameras]);
     const oldCams = new Set(Object.values(this.cfg.cameras));
     try {
@@ -251,9 +253,12 @@ export class Engine {
       this.log('Layout changed: ' + message);
     }
     if (relayout) {
-      for (const [c, f] of this.followers)
+      const is = places();
+      for (const [c, f] of [...this.followers]) {
+        if (was.has(c) && was.get(c) === is.get(c)) continue;
         if (f.state !== 'idle') this.log(`PTS ${c}: released — the multiview layout changed`);
-      this.followers.clear();
+        this.followers.delete(c);
+      }
       this.gen += 1;
     }
     this.log('Settings changed: ' + JSON.stringify(d));

@@ -21,8 +21,10 @@
     one is stored.</p>
 
     <p>Open <strong>Config</strong> in the PC app. It has a <strong>General</strong>
-    tab for app-wide and connection settings, and a tab per camera
-    (<strong>Camera 1–5</strong>) for that mount's hardware and speeds.</p>
+    tab for app-wide and connection settings, <strong>Mounts</strong> for pairing and
+    the locations, <strong>Firmware</strong> for what every board runs, and a tab for
+    each camera shown on this PC (<strong>Camera 1</strong> and so on) for that mount's
+    hardware and speeds.</p>
 
     <div class="note"><b>Where settings live</b> Per-camera settings (orientation,
     speeds, stall thresholds, limits) are written to the <strong>mount's own
@@ -45,7 +47,7 @@
     <h3>Other general settings</h3>
     <table>
       <tr><th style="width:30%">Setting</th><th>Meaning</th></tr>
-      <tr><td><strong>CV tracking mount</strong></td><td>Which camera (1–5)
+      <tr><td><strong>CV tracking mount</strong></td><td>Which camera
       <a href="cv.html">CV tracking</a> drives.</td></tr>
       <tr><td><strong>CV tracker</strong></td><td>Correlation tracker used between
       detections — it runs on every frame, so it dominates CPU cost.
@@ -96,14 +98,60 @@
       for <a href="lookat.html">look-at tracking</a>. No motion is commanded.</td></tr>
     </table>
 
+    <h2 id="mounts">Mounts tab</h2>
+
     <h3>Paired Mounts</h3>
     <p>The hub's live pairing table (nothing is stored on the PC). One row per
     camera showing the bound mount's address or <em>unpaired</em>, with a
-    <strong>Forget</strong> button to unbind a retired mount. A same-number
+    <strong>Forget</strong> button to unbind a retired mount. The cameras shown on this
+    PC come first, then the paired ones of other locations. A same-number
     conflict pops a Replace / Ignore prompt here (and on every other surface). See
     <a href="pairing.html">Pairing &amp; identity</a>.</p>
 
-    <h2>Per-camera tabs (Camera 1–5)</h2>
+    <h3 id="location">Location</h3>
+    <p>Which cameras are shown together, and which video switcher they are on. The hub
+    keeps this for every PC, phone and display. What it is for is on
+    <a href="locations.html">On air &amp; locations</a>. A change counts as soon as you
+    press Enter or go to the next field.</p>
+    <table>
+      <tr><th style="width:30%">Setting</th><th>Meaning</th></tr>
+      <tr><td><strong>This PC is here</strong></td><td>This PC shows the cameras of the
+      location chosen beside it.</td></tr>
+      <tr><td><strong>Add</strong>, <strong>Remove</strong></td><td>Another location, up
+      to four; or this one gone from every screen. Its cameras stay paired.</td></tr>
+      <tr><td><strong>Name</strong></td><td>What every screen calls it: "Concert
+      hall".</td></tr>
+      <tr><td><strong>Switcher's IP address</strong></td><td>Of the Blackmagic ATEM the
+      cameras are plugged into. Empty: no switcher is asked.</td></tr>
+      <tr><td><strong>Camera number</strong></td><td>The cameras from the top row down,
+      1 to 20. <em>none</em> leaves a row out.</td></tr>
+      <tr><td><strong>On input</strong></td><td>The switcher's input each camera is
+      plugged into.</td></tr>
+      <tr><td><strong>Test</strong></td><td>Each camera gets its green border and then
+      its red one, on every screen.</td></tr>
+    </table>
+    <p>The line beside Test says whether the switcher answers.</p>
+
+    <h2 id="firmware">Firmware tab</h2>
+    <p>One row per board: the hub, its display, each satellite, and each mount's round
+    screen and Teensy, with the version it runs and when that was built. The line below
+    says <em>The newest</em>, or what a later version brings.</p>
+    <table>
+      <tr><th style="width:24%">Button</th><th>Action</th></tr>
+      <tr><td><strong>Update</strong></td><td>Builds the newest firmware and puts it on
+      the board without a cable. See <a href="building.html#wireless">Updating without a
+      cable</a>.</td></tr>
+      <tr><td><strong>Send again</strong></td><td>The same for a board that has the
+      newest already.</td></tr>
+      <tr><td><strong>Restart</strong></td><td>Appears when the mount was moving all the
+      time the board wanted to restart. The new firmware is on it and waits for
+      this.</td></tr>
+      <tr><td><strong>Cancel</strong></td><td>The board stays on the version it
+      runs.</td></tr>
+    </table>
+    <p>Closing Config does not stop an update.</p>
+
+    <h2>Per-camera tabs</h2>
 
     <h3>Orientation / Hardware</h3>
     <table>
@@ -167,8 +215,8 @@
       it: press Enter, or click elsewhere. Typing alone changes nothing, so a
       half-typed number is never sent.</li>
       <li><strong>Hub display</strong> — the −/0/+ buttons only change what is on
-      screen. The value is sent when you press <strong>Apply</strong>, switch
-      camera, or leave the config screen.</li>
+      screen. The value is sent when you press <strong>Apply</strong>, or when you
+      switch camera or leave the config screen after changing something.</li>
     </ul>
     Until the mount has told a client what its angle currently is, that client will
     not send one — so toggling an unrelated switch cannot accidentally level a rail
@@ -189,7 +237,8 @@
     stop, for the slider and zoom. <strong>Higher is more sensitive</strong>: it
     stops at a lighter load. Lower it if homing stops before the end, raise it if
     the axis pushes into the stop. Used by <a href="mounts.html">homing</a> and
-    Find Limits.</p>
+    Find Limits. A mount starts with 40 for the slider and 70 for the zoom, which go
+    with the find speeds below.</p>
 
     <p><strong>Find speed</strong>, in the box beside it, is how fast the axis runs at
     its end stops: 25&nbsp;mm/s on the slider and 180&nbsp;degrees a second of the

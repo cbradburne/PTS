@@ -175,7 +175,7 @@ print("   records RAM, completions, channel, BLE; survives reboot  OK")
 # ---- 5. the health tail ----------------------------------------------------------
 print("\n5. the health tail:")
 health = body(INO, "static void send_health(")
-assert "uint8_t p[24 + HEALTH_BRIDGE_TAIL_LEN]" in health and \
+assert "uint8_t p[24 + HEALTH_BRIDGE_TAIL_LEN + HEALTH_FW_LEN]" in health and \
        "encode_health_bridge_tail(p + 24, &t)" in health and \
        "send_to_hub(CMD_HEALTH, p, sizeof(p))" in health, \
     "the bridge's health does not carry the tail after the uniform 24 bytes"

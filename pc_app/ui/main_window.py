@@ -16,9 +16,11 @@ Layout (matches reference screenshots):
   │ [⚙ Config]  [CV Track]  [Find Limits]     [status label]   [Exit]  │
   └─────────────────────────────────────────────────────────────────────┘
 
+The cameras are those of this PC's location (config/here.py), up to five.
+
 MODE — MOVE:  position buttons recall saved positions
 MODE — EDIT:  position buttons store current camera position to that slot
-              top bar shows camera selector (Cam1–5, active = coloured border)
+              top bar shows camera selector (active = coloured border)
 """
 from __future__ import annotations
 
@@ -32,7 +34,7 @@ from PyQt6.QtCore import Qt, pyqtSlot, QTimer, QPoint, QRect
 from PyQt6.QtGui import QFont, QColor, QPainter, QPaintEvent
 
 from .widgets.position_grid import (
-    PositionGrid, MODE_MOVE, MODE_LABEL_EDIT, MODE_SET, MODE_CLEAR, CAM_COLORS
+    PositionGrid, MODE_MOVE, MODE_LABEL_EDIT, MODE_SET, MODE_CLEAR, ALL_CAMS, CAM_COLORS
 )
 from .widgets.estop_button import EStopButton, EStopGuard
 from .widgets.nudge_overlay import NudgeOverlay
@@ -49,6 +51,7 @@ from comms.protocol import (TARGET_SLOT_LA_MIN, TARGET_SLOT_LA_MAX,
 from comms.protocol import MountState, MountFlag, Axis, CalibPrompt, NackError
 from comms.protocol import STATUS_RUN_POSITIONS, STATUS_RUN_LOOK_AT
 from comms.protocol import LIMIT_FIND_STOPPED
+from config.here import Here
 from config.mount_config import AppConfig, save_config
 from config.position_store import PositionStore
 from motion.joystick import JoystickHandler
@@ -295,25 +298,24 @@ class MainWindow(QMainWindow):
 
         self._dispatcher   = CommandDispatcher(joystick, mount_manager, self)
         self._dispatcher.pan_tilt_taken.connect(self._on_pan_tilt_taken)
+        # Where this PC is, and with it the cameras this window shows.
+        self._here = Here(mount_manager, config, self)
         # Camera and position names are the hub's, shared by every device.
-        # This window shows cameras 1-5; the names are keyed by camera number,
-        # so a window showing another set would pass it here.
         from config.name_sync import NameSync
-        self._names = NameSync(mount_manager, bridge, position_store, config,
-                               shown=range(1, 6), parent=self)
+        self._names = NameSync(mount_manager, bridge, position_store, config, parent=self)
         self._names.changed.connect(self._reload_names_ui)
-        self._active_mount = 1
+        self._active_mount = 0       # none: _connect_signals() selects the first
         self._picked       = False   # the operator has selected a camera
         self._mode         = MODE_MOVE
         self._edit_active  = False   # Edit button (label-edit) toggle
         self._set_armed    = False   # SET button armed (waiting for position tap)
         self._clear_mode   = False   # Clear button toggled
 
-        # Run-sequence state — one entry per mount
+        # Run-sequence state — one entry per mount, shown here or not
         self._run_mode  = False
         self._run_states: dict[int, dict] = {
             m: {'active': False, 'slots': [], 'target_idx': 0, 'goto_ignore': 0}
-            for m in range(1, 6)
+            for m in ALL_CAMS
         }
 
         # target_slot is now tracked by the Teensy and broadcast in every STATUS packet,
@@ -350,7 +352,8 @@ class MainWindow(QMainWindow):
         root.addWidget(sep)
 
         # ---- Position grid ----
-        self._grid = PositionGrid(self._store)
+        self._grid = PositionGrid(self._store, rows=())
+        self._show_rows()
         self._grid.set_focus_buttons(self._config.focus_buttons)
         root.addWidget(self._grid, stretch=1)
 
@@ -445,25 +448,38 @@ class MainWindow(QMainWindow):
         hl = QHBoxLayout(w)
         hl.setContentsMargins(_px(0), _px(0), _px(0), _px(0))
         hl.setSpacing(_px(4))
-        self._cam_btns: list[QPushButton] = []
+        # By camera number, those shown here.
+        self._cam_btns: dict[int, QPushButton] = {}
         self._cam_containers: dict[int, _CamBtnContainer] = {}
-        for mid in range(1, 6):
-            btn = QPushButton(self._config.mount_label(mid))
+        self._fill_cam_selector(hl)
+        return w
+
+    def _fill_cam_selector(self, hl) -> None:
+        """A button for each camera this PC shows, in the order of the rows."""
+        for old in self._cam_containers.values():
+            hl.removeWidget(old)
+            old.hide()
+            old.deleteLater()
+        self._cam_btns.clear()
+        self._cam_containers.clear()
+        for mid in self._config.cams:
+            btn = QPushButton()
             btn.setFixedHeight(_px(60))
             btn.setMinimumWidth(_px(150))
-            btn.setStyleSheet(_cam_btn_style(mid, mid == self._active_mount))
             btn.clicked.connect(self._make_cam_select(mid))
-            self._cam_btns.append(btn)
+            self._cam_btns[mid] = btn
             container = _CamBtnContainer(btn)
             self._cam_containers[mid] = container
             hl.addWidget(container)
-        return w
+            container.set_connected(self._mm.state(mid).connected)
+            self._update_run_cam_btn(mid)
 
     def cam_selector_rects(self) -> list[QRect]:
-        """The Cam 1-5 buttons as they sit on the screen, in order.  For a
+        """The camera buttons as they sit on the screen, in order.  For a
         dialog that repeats this row directly under it (Camera Control —
         Advanced) to take the same sizes and line itself up."""
-        return [QRect(b.mapToGlobal(QPoint(0, 0)), b.size()) for b in self._cam_btns]
+        return [QRect(b.mapToGlobal(QPoint(0, 0)), b.size())
+                for b in self._cam_btns.values()]
 
     def _build_bottom_bar(self) -> QWidget:
         # Three-column grid so Run is always perfectly centred.
@@ -493,6 +509,12 @@ class MainWindow(QMainWindow):
             btn.setStyleSheet(_action_btn_style())
             btn.clicked.connect(handler)
             left_hl.addWidget(btn)
+
+        # Where this PC is.  Empty while the hub knows of one location only.
+        self._place_label = QLabel(self._config.location_name)
+        self._place_label.setTextFormat(Qt.TextFormat.PlainText)
+        self._place_label.setStyleSheet(_qss("color:#90A4AE; font-size:20px; padding:0 8px;"))
+        left_hl.addWidget(self._place_label)
 
         # Stop Tracking — hidden until CV tracking is active
         self._stop_track_btn = QPushButton("■  Stop Tracking")
@@ -576,6 +598,8 @@ class MainWindow(QMainWindow):
         self._mm.state_report_received.connect(self._on_state_report)
         self._mm.pair_conflict.connect(self._on_pair_conflict)
         self._mm.not_sent.connect(self._on_not_sent)
+        self._mm.on_air_changed.connect(self._show_on_air)
+        self._here.changed.connect(self._on_place_changed)
 
         self._hub_trouble_said = ""          # what the label says is wrong with the hub
         self._not_sent_said = ""             # and the status line, of what was pressed
@@ -614,15 +638,15 @@ class MainWindow(QMainWindow):
         self._calib_popups: dict[int, QDialog] = {}
 
         # Active look-at subject per mount (-1 = none selected)
-        self._active_la_subject: dict[int, int] = {m: -1 for m in range(1, 6)}
+        self._active_la_subject: dict[int, int] = {m: -1 for m in ALL_CAMS}
 
         # Arrow-button visual state tracking for look-at mounts.
         # Mirrors PositionGrid._la_arrow_state so STATUS logic can read it without
         # accessing private grid members.
-        self._la_arrow: dict[int, "str | None"] = {m: None for m in range(1, 6)}
+        self._la_arrow: dict[int, "str | None"] = {m: None for m in ALL_CAMS}
 
         # Initial camera selection
-        self._select_mount(1)
+        self._select_mount(self._first_cam())
 
     # ------------------------------------------------------------------
     # Edit / SET mode logic
@@ -688,8 +712,7 @@ class MainWindow(QMainWindow):
         if self._nudge_overlay.isVisible():
             self._nudge_overlay.hide()
             self._move_btn.setStyleSheet(_move_btn_style(False))
-        else:
-            mc = self._config.mount(self._active_mount)
+        elif self._active_mount:
             self._nudge_overlay.show_for(
                 mount_id=self._active_mount,
                 pan_spd=NudgeOverlay.PAN_STEPS_PER_DEG,
@@ -712,15 +735,14 @@ class MainWindow(QMainWindow):
             if self._set_armed:         # SET and Run can't coexist
                 self._disarm_set()
             self._run_mode_btn.setStyleSheet(_run_btn_style(True))
-            for mid in range(1, 6):
-                self._cam_btns[mid - 1].setText("▶  Run")
-                self._cam_btns[mid - 1].setStyleSheet(
-                    _cam_btn_style(mid, mid == self._active_mount))
+            for mid, btn in self._cam_btns.items():
+                btn.setText("▶  Run")
+                btn.setStyleSheet(_cam_btn_style(mid, mid == self._active_mount))
         else:
             # Exit run mode — leave active runs running; restore each button
             # individually (_update_run_cam_btn shows amber "■ Stop" if still active)
             self._run_mode_btn.setStyleSheet(_run_btn_style(False))
-            for mid in range(1, 6):
+            for mid in self._cam_btns:
                 self._update_run_cam_btn(mid)
 
     def _toggle_cam_run(self, mount_id: int) -> None:
@@ -810,7 +832,9 @@ class MainWindow(QMainWindow):
 
     def _update_run_cam_btn(self, mount_id: int) -> None:
         """Refresh the camera button text/style to reflect current run state."""
-        btn = self._cam_btns[mount_id - 1]
+        btn = self._cam_btns.get(mount_id)
+        if btn is None:
+            return                                    # not shown here
         if self._run_states[mount_id]['active']:
             btn.setText("■  Stop")
             btn.setStyleSheet(_run_cam_active_style(mount_id))
@@ -854,8 +878,7 @@ class MainWindow(QMainWindow):
             # To the hub, which gives it to every device — or, with hub firmware
             # from before names, to temp.json as it always was.  See NameSync.
             self._names.set_camera_name(mount_id, text)
-            new_label = self._config.mount_label(mount_id)
-            self._cam_btns[mount_id - 1].setText(new_label)
+            self._cam_btns[mount_id].setText(self._config.mount_label(mount_id))
 
     def _on_label_edited(self, mount_id: int, slot: int, label: str) -> None:
         # A position name was edited: to the hub, as a camera rename is.
@@ -866,7 +889,7 @@ class MainWindow(QMainWindow):
         a Load here, or an edit on any other device, which the hub passes on.
         Through _update_run_cam_btn, because a name can now arrive in the middle
         of a run sequence, and must not overwrite "■ Stop" with it."""
-        for mid in range(1, 6):
+        for mid in self._cam_btns:
             self._update_run_cam_btn(mid)
             for slot in range(10):
                 self._grid.refresh_button(mid, slot)
@@ -875,9 +898,66 @@ class MainWindow(QMainWindow):
         self._active_mount         = mount_id
         self._dispatcher.active_mount_id = mount_id
         self._grid.set_active_mount(mount_id)
-        self._nudge_overlay.set_mount(mount_id)
-        for i, btn in enumerate(self._cam_btns):
-            btn.setStyleSheet(_cam_btn_style(i + 1, i + 1 == mount_id))
+        if mount_id:
+            self._nudge_overlay.set_mount(mount_id)
+        elif self._nudge_overlay.isVisible():
+            self._toggle_nudge()                      # no camera, nothing to move
+        for mid, btn in self._cam_btns.items():
+            btn.setStyleSheet(_cam_btn_style(mid, mid == mount_id))
+
+    def _first_cam(self, usable=lambda mid: True) -> int:
+        """The uppermost camera shown here that is, or 0."""
+        return next((mid for mid in self._config.cams if usable(mid)), 0)
+
+    # ------------------------------------------------------------------
+    # Where this PC is
+    # ------------------------------------------------------------------
+
+    def _on_place_changed(self) -> None:
+        """Another location, or other cameras at this one: their rows and buttons, in
+        place of the old.  SET, Clear and Run end: the next tap is on other cameras."""
+        self._place_label.setText(self._config.location_name)
+        cams = self._config.cams
+        if self._rows_shown == self._config.rows and cams:
+            return                                    # only its name
+        if self._set_armed:
+            self._disarm_set()
+        if self._clear_mode:
+            self._exit_clear_mode()
+        if self._run_mode:
+            self._toggle_run_mode()
+        for name in ("_cc_dialog", "_cv_window"):     # made for the cameras there were
+            window = getattr(self, name, None)
+            if window:
+                window.close()
+        new = [mid for mid in cams if mid not in self._cam_btns]
+        self._show_rows()
+        self._fill_cam_selector(self._cam_btns_widget.layout())
+        self._names.show(cams)
+        self._reload_names_ui()
+        if self._active_mount in cams:
+            self._select_mount(self._active_mount)    # on its new button
+        else:
+            # Not one that somebody picked for here.
+            self._picked = False
+            self._select_mount(self._first_cam(lambda mid: self._mm.state(mid).connected)
+                               or self._first_cam())
+        self._refresh_cam_links()
+        self._show_on_air()
+        if not self._hub_trouble_said:                # and nothing of a camera left behind
+            self._say_link(f"Hub: {self._hub_name()}", "#4CAF50")
+        for mid in new:
+            if self._mm.state(mid).connected:
+                self._mm.send_get_config(mid)         # as when it connects
+
+    def _show_rows(self) -> None:
+        self._rows_shown = list(self._config.rows)
+        self._grid.show_rows(self._rows_shown, (
+            "The hub has no such location any more.\n"
+            "Config > Mounts is where to say where this PC is."
+            if self._here.gone else
+            "No cameras here yet.\n"
+            "Config > Mounts is where to say which ones there are."))
 
     # ------------------------------------------------------------------
     # Clear mode
@@ -898,9 +978,9 @@ class MainWindow(QMainWindow):
             self._status_label.setText(
                 "CLEAR")
             # Switch cam buttons to orange "Clear" style
-            for mid in range(1, 6):
-                self._cam_btns[mid - 1].setText("Clear")
-                self._cam_btns[mid - 1].setStyleSheet(_clear_cam_btn_style(mid))
+            for mid, btn in self._cam_btns.items():
+                btn.setText("Clear")
+                btn.setStyleSheet(_clear_cam_btn_style(mid))
 
     def _exit_clear_mode(self) -> None:
         """Exit clear mode without executing any further deletions."""
@@ -912,7 +992,7 @@ class MainWindow(QMainWindow):
             "EDIT — tap a position button to rename it"
             if self._edit_active else "")
         # Restore cam button labels and styles
-        for mid in range(1, 6):
+        for mid in self._cam_btns:
             self._update_run_cam_btn(mid)
 
     def _clear_entire_bank(self, mount_id: int) -> None:
@@ -1040,7 +1120,7 @@ class MainWindow(QMainWindow):
         pairing can be resolved from the PC with no console.  cam 0 = the hub
         cleared the conflict (device left, or it was resolved elsewhere)."""
         cam = conflict.cam
-        if cam < 1 or cam > 5:
+        if cam not in ALL_CAMS:
             if self._pair_conflict_box is not None:
                 self._pair_conflict_box.done(0)   # dismiss the open prompt
             return
@@ -1199,7 +1279,10 @@ class MainWindow(QMainWindow):
     @pyqtSlot(int)
     def _on_mount_connected(self, mount_id: int) -> None:
         self._watch_hub()
-        self._say_link(f"Cam {mount_id} connected", _accent_hex(mount_id))
+        shown = mount_id in self._cam_btns
+        if shown:
+            self._say_link(f"Cam {mount_id} connected", _accent_hex(mount_id))
+            self._cam_containers[mount_id].set_connected(True)
         # Apply the slot masks from the STATUS packet that triggered this signal
         # *before* removing the overlay, so correct borders are visible immediately
         # rather than waiting for the next _on_status_updated call.
@@ -1207,20 +1290,19 @@ class MainWindow(QMainWindow):
         self._grid.update_slot_masks(mount_id, st.slot_occupied_mask, st.slot_at_mask)
         # Remove the inactive overlays now that the mount is online.
         self._grid.set_mount_connected(mount_id, True)
-        self._cam_containers[mount_id].set_connected(True)
+        if not shown:
+            return
         # Ask the camera for its current settings — _on_config_report will update
         # the grid and local config when the CONFIG_REPORT arrives.
         # If the camera has a slider, _on_config_report also fetches the subject list.
         self._mm.send_get_config(mount_id)
 
-        # At startup, select the lowest-numbered connected camera if the one that is
+        # At startup, select the uppermost connected camera if the one that is
         # selected has not been on yet, and nobody picked it.  Otherwise it stays
         # selected while it is away: when the hub went and came back, the first camera
         # heard was selected, and the stick then drove that one (found 2026-12-24).
         if not self._picked and self._mm.state(self._active_mount).presence_since is None:
-            first = next((m for m in range(1, 6) if self._mm.state(m).connected), None)
-            if first is not None:
-                self._select_mount(first)
+            self._select_mount(self._first_cam(lambda mid: self._mm.state(mid).connected))
 
         # Hub display preset will be updated once the STATE_REPORT arrives
         # (via _on_state_report → sync_preset_from_mount → send_preset_announce).
@@ -1228,10 +1310,12 @@ class MainWindow(QMainWindow):
     @pyqtSlot(int)
     def _on_mount_disconnected(self, mount_id: int) -> None:
         self._watch_hub()
-        # resync_presence() calls this at the start too, for all that are not on.
-        if not self._hub_trouble_said and self._mm.state(mount_id).presence_since is not None:
-            self._say_link(f"Cam {mount_id} disconnected", "#EF5350")
-        self._cam_containers[mount_id].set_connected(False)
+        if mount_id in self._cam_btns:
+            # resync_presence() calls this at the start too, for all that are not on.
+            if (not self._hub_trouble_said
+                    and self._mm.state(mount_id).presence_since is not None):
+                self._say_link(f"Cam {mount_id} disconnected", "#EF5350")
+            self._cam_containers[mount_id].set_connected(False)
         # A run this app drives cannot go on without it; one the MOUNT owns
         # goes on, and stops itself if the mount loses its base.
         if (self._run_mode and self._run_states[mount_id]['active']
@@ -1269,13 +1353,13 @@ class MainWindow(QMainWindow):
             elif axis == int(Axis.ZOOM):
                 mc.zoom_min = mc.zoom_max = None
             save_config(self._config)
-            self._status_label.setText(
-                f"Cam {mount_id} {name}: {limit_find.no_limits_short(axis, rep)}")
+            self._say_limits(mount_id, f"Cam {mount_id} {name}: "
+                                       f"{limit_find.no_limits_short(axis, rep)}")
             return
         if limit_find.result_of(rep, no_limits=False) == LIMIT_FIND_STOPPED:
             # Broken off in time: these are the limits it had.
-            self._status_label.setText(
-                f"Cam {mount_id} {name}: find stopped — the limits are as they were.")
+            self._say_limits(mount_id, f"Cam {mount_id} {name}: find stopped — "
+                                       "the limits are as they were.")
             return
         if axis == int(Axis.SLIDER):
             mc.slider_min = min_steps
@@ -1299,9 +1383,11 @@ class MainWindow(QMainWindow):
         else:
             detail = f"{min_steps} → {max_steps} steps"
         save_config(self._config)
-        self._status_label.setText(
-            f"Limits found — Cam {mount_id} "
-            f"{'Slider' if axis == int(Axis.SLIDER) else 'Zoom'}: {detail}")
+        self._say_limits(mount_id, f"Limits found — Cam {mount_id} {name}: {detail}")
+
+    def _say_limits(self, mount_id: int, text: str) -> None:
+        if mount_id in self._cam_btns:       # another location's is no news here
+            self._status_label.setText(text)
 
     # ------------------------------------------------------------------
     # Action buttons
@@ -1325,7 +1411,7 @@ class MainWindow(QMainWindow):
         self._conn_snapshot = (self._config.bridge_mode, self._config.bridge_host,
                                self._config.bridge_tcp_port, self._config.bridge_port)
         dlg = ConfigDialog(self._config, self._mm, self._bridge, self._store, self,
-                           name_sync=self._names)
+                           name_sync=self._names, here=self._here)
         self._config_dlg = dlg
         dlg.names_changed.connect(self._reload_names_ui)
         # Shown exactly like the CV window (which floats correctly over macOS
@@ -1362,14 +1448,14 @@ class MainWindow(QMainWindow):
         self._grid.set_focus_buttons(self._config.focus_buttons)
         self._nudge_overlay.set_focus_button(self._config.focus_buttons)
         self._mm.set_log_moves(self._config.log_moves)
-        for mid in range(1, 6):
+        for mid in ALL_CAMS:
             self._grid.set_has_slider(mid, self._config.mount(mid).has_slider)
             self._grid.set_look_at_mode(mid, self._config.mount(mid).look_at_mode)
             # Reset cached look-at selection so stale subjects don't persist.
             self._active_la_subject[mid] = -1
 
     def _refresh_cam_links(self) -> None:
-        for mid in range(1, 6):
+        for mid in self._cam_btns:
             ready = (self._mm.state(mid).connected
                      and self._bridge.cam_ble_link(mid) is True)
             self._grid.set_cam_ready(mid, ready)
@@ -1383,8 +1469,10 @@ class MainWindow(QMainWindow):
         top of the thing being focused.
         """
         from .dialogs.camera_control_dialog import CameraControlDialog
+        if not self._cam_btns:
+            return                                    # no camera to control
         if not getattr(self, "_cc_dialog", None):
-            ids    = [m.mount_id for m in self._mm.all_states()]
+            ids    = self._config.cams
             labels = {i: self._config.mount_label(i) for i in ids}
             self._cc_dialog = CameraControlDialog(ids, labels, self._mm,
                                                   self._bridge, self)
@@ -1397,8 +1485,12 @@ class MainWindow(QMainWindow):
         from .cv_window import CVWindow
         # Store reference — local variable would be GC'd immediately after show()
         if not hasattr(self, "_cv_window") or not self._cv_window:
-            self._cv_window = CVWindow(self._config.cv_mount_id, self._mm,
-                                       self._config, self)
+            mid = self._config.cv_mount_id
+            if mid not in self._cam_btns:
+                mid = self._first_cam()
+            if not mid:
+                return                                # no camera to track with
+            self._cv_window = CVWindow(mid, self._mm, self._config, self)
             self._cv_window.destroyed.connect(lambda: setattr(self, "_cv_window", None))
             self._cv_window.tracking_changed.connect(self._on_cv_tracking_changed)
         self._cv_window.show()
@@ -1672,6 +1764,7 @@ class MainWindow(QMainWindow):
     def _watch_hub(self) -> None:
         """Once a second, and as a mount greys: the label at the top says so when the
         hub is away.  Until 2026-12-24 it went on saying "Cam 1 connected"."""
+        self._show_on_air()                    # too old to be true is a change as well
         trouble = self._hub_trouble()
         if trouble and trouble != self._hub_trouble_said:
             self._hub_trouble_said = trouble
@@ -1680,6 +1773,11 @@ class MainWindow(QMainWindow):
                 self._unsay(self._not_sent_said)
         elif self._hub_trouble_said and not trouble:
             self._hub_is_back()
+
+    def _show_on_air(self) -> None:
+        """The red and green borders round the rows, from the switcher."""
+        for mid in self._cam_btns:
+            self._grid.set_on_air(mid, self._mm.on_air_of(mid))
 
     _HUB_IS_BACK = "The hub is back:<br>press E-STOP again if needed"
     ESTOP_AGAIN_MS = 20_000       # how long it says that
@@ -1748,8 +1846,8 @@ class MainWindow(QMainWindow):
         # Only re-query mounts that are actually present.  Querying absent mounts
         # produces GET_CONFIG commands that never ACK, which the bridge's wedge
         # detector then mistakes for a wedged link — causing an endless
-        # reconnect loop when fewer than all 5 mounts are connected.
-        present = [mid for mid in range(1, 6) if self._mm.state(mid).connected]
+        # reconnect loop when not every mount is on.
+        present = [mid for mid in self._cam_btns if self._mm.state(mid).connected]
         log.info("Bridge auto-reconnected — requesting state from connected mounts: %s",
                  present or "none")
         for mid in present:

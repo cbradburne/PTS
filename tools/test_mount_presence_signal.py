@@ -169,7 +169,7 @@ print("   called after wiring, deferred to the event loop    OK")
 print("\n4. what an offline row draws:")
 assert "if not self._connected.get(mount_id, False):" in GRID, \
     "borders are drawn regardless of connection again"
-assert "self._connected:     dict[int, bool] = {mid: False for mid in range(1, 6)}" in GRID, \
+assert "self._connected:     dict[int, bool] = {mid: False for mid in ALL_CAMS}" in GRID, \
     "mounts no longer start offline — startup would differ from a disconnect"
 assert "self._pt_preset[mount_id] = preset" in GRID, \
     "the real preset is no longer held separately from the dial"

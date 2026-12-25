@@ -67,7 +67,7 @@ tools/build.sh flash hub [port]     # the same hub firmware, for the XIAO</code>
       <strong>mounts</strong>.</li>
       <li>Power everything up.</li>
       <li><strong>Pair each mount</strong> from its own screen: hold ~1.5 s → pick
-      CAM 1–5 → pick your hub → Save. The hub needs no action — it learns mounts on
+      its camera number → pick your hub → Save. The hub needs no action — it learns mounts on
       first contact (<a href="pairing.html">Pairing &amp; identity</a>).</li>
     </ol>
 
@@ -90,17 +90,47 @@ copy firmware\shared\ap_secret.h.example firmware\shared\ap_secret.h</code></pre
     <code>rmdir /s /q ".build\hubeth"</code>. For a one-off build,
     <code>AP_PASSWORD=... tools/build.sh</code> overrides the header (sh only —
     <code>build.bat</code> cannot pass a quoted string through cmd).
-    Nothing on the rig itself needs this password: a mount <em>scans</em> for the
+    The rig keeps running whatever you set it to: a mount <em>scans</em> for the
     AP and takes its BSSID as the ESP-NOW address without ever joining, and a
-    satellite reaches the hub over Ethernet. It gates the phone, tablet or laptop
-    you use for the web UI — so the rig keeps running whatever you set it to, and
-    using one value across the hub and every satellite is convenience rather than
-    a requirement. It must be <strong>at least 8 characters</strong> and contain
+    satellite reaches the hub over Ethernet. But use <b>one password for
+    everything</b>, in the same file on every computer that flashes a board or runs
+    the PC app: a board takes an <a href="#wireless">update without a cable</a> only
+    if it is signed with the password the board was flashed with. It must be <strong>at least 8 characters</strong> and contain
     no spaces or quotes — <code>build.sh</code> checks all three, because WPA2
     silently rejects a short password and <code>softAP()</code> then brings the
     access point up <strong>open</strong> rather than failing. The
     <strong>SSID</strong> is set separately: the hub's from its own web page,
     a satellite's with <code>SAT_NAME</code>.</div>
+
+    <h2 id="wireless">Updating without a cable</h2>
+    <p>Every board says which version of its firmware it runs. The PC app lists them
+    under <strong>Config → Firmware</strong>, says what is new in a later one, and
+    puts it on the hub, the satellites and the mounts' round screens over the link
+    they already have.</p>
+    <ol class="steps">
+      <li>Bring the project up to date on the computer that runs the PC app
+      (<code>git pull</code>), and restart the app.</li>
+      <li>Open <strong>Config → Firmware</strong> and press <strong>Update</strong>
+      beside a board, or <strong>Update all</strong>. The app builds the firmware
+      first, so this computer needs <code>arduino-cli</code>.</li>
+      <li>The board goes on working meanwhile. At the end it restarts, never in the
+      middle of a move, and is out of reach for some seconds.</li>
+    </ol>
+    <p><strong>If it goes wrong, nothing is lost.</strong> The new firmware is
+    written beside the one that runs, checked, and only then started. It is on trial
+    until the app has heard from the board again. A board that does not come up on it,
+    or cannot reach its hub, goes back to the one before by itself within three
+    minutes.</p>
+    <p><strong>The hub is updated last</strong>, and the app asks first: for about ten
+    seconds no camera can be controlled from anywhere.</p>
+    <p>Three things still need a cable: the <strong>first</strong> firmware that can
+    do this, on each board; the <strong>Teensy</strong>; and the 7″
+    <strong>hub display</strong>. The Firmware page shows their versions too, with the
+    command that flashes them.</p>
+    <div class="note"><b>"It was flashed on a computer with another Wi-Fi password"</b>
+    The one in this computer's <code>ap_secret.h</code> is not the one the board was
+    flashed with. Copy the file from the computer that flashed it, or flash the board
+    once more by cable from this one.</div>
 
     <h2>Running the PC app</h2>
     <pre><code>cd pc_app

@@ -16,6 +16,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
+from comms.locations import CAM_MAX, CAMS
+from comms.protocol import STALL_THRESHOLD_SLIDER_DEFAULT, STALL_THRESHOLD_ZOOM_DEFAULT
+
 log = logging.getLogger(__name__)
 
 CONFIG_FILE = Path(__file__).parent.parent / "data" / "config.json"
@@ -77,8 +80,8 @@ class MountConfig:
     pan_tilt_presets: AxisGroupPresets = field(default_factory=_DEFAULT_PT_PRESETS)
     slider_presets:   AxisGroupPresets = field(default_factory=_DEFAULT_SL_PRESETS)
     zoom_preset:      SpeedPreset      = field(default_factory=_DEFAULT_ZM_PRESET)
-    stall_threshold_slider: int = 80
-    stall_threshold_zoom:   int = 80
+    stall_threshold_slider: int = STALL_THRESHOLD_SLIDER_DEFAULT
+    stall_threshold_zoom:   int = STALL_THRESHOLD_ZOOM_DEFAULT
     # How fast a find and a homing run at the end stops: slider mm/s, zoom motor
     # degrees/s.  0 = the mount has not said, or its firmware has no such setting.
     find_speed_slider: int = 0
@@ -123,6 +126,17 @@ class AppConfig:
     # (comms/position_log.py).  For checking how the mounts move, and off
     # otherwise: each answer is radio traffic nothing else needs.
     log_moves: bool = False
+    # Where this PC is (config/here.py): the number of its location, from 0, and
+    # what the hub last said of it: the camera on each of its five rows, 0 for
+    # none, and its name.
+    location: int = 0
+    rows: list[int] = field(default_factory=lambda: [1, 2, 3, 4, 5])
+    location_name: str = ""
+
+    @property
+    def cams(self) -> list[int]:
+        """The numbers of the cameras this PC shows, from the top."""
+        return [c for c in self.rows if c]
 
     def mount(self, mount_id: int) -> MountConfig:
         if mount_id not in self.mounts:
@@ -150,6 +164,12 @@ def _agp_from_dict(d: dict) -> AxisGroupPresets:
         preset_4=_sp_from_dict(d["preset_4"]),
     )
 
+def _rows_from(value) -> list[int]:
+    """The rows as saved, if they are any: up to five cameras, each once."""
+    rows = [c if type(c) is int and 0 <= c <= CAM_MAX else 0 for c in value][:CAMS]
+    return [0 if c in rows[:i] else c for i, c in enumerate(rows)]
+
+
 def _mount_from_dict(d: dict) -> MountConfig:
     mc = MountConfig(mount_id=d["mount_id"])
     mc.label         = d.get("label",          "")
@@ -172,8 +192,8 @@ def _mount_from_dict(d: dict) -> MountConfig:
         mc.slider_presets = _agp_from_dict(d["slider_zoom_presets"])
     if "zoom_preset" in d:
         mc.zoom_preset = _sp_from_dict(d["zoom_preset"])
-    mc.stall_threshold_slider = d.get("stall_threshold_slider", 80)
-    mc.stall_threshold_zoom   = d.get("stall_threshold_zoom",   80)
+    mc.stall_threshold_slider = d.get("stall_threshold_slider", STALL_THRESHOLD_SLIDER_DEFAULT)
+    mc.stall_threshold_zoom   = d.get("stall_threshold_zoom",   STALL_THRESHOLD_ZOOM_DEFAULT)
     mc.slider_min = d.get("slider_min")
     mc.slider_max = d.get("slider_max")
     mc.zoom_min   = d.get("zoom_min")
@@ -190,9 +210,9 @@ def load_config() -> AppConfig:
     app-level connection settings are persisted here.
     """
     CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
-    # Ensure all 5 mount slots exist with defaults
+    # Every camera there can be, with defaults
     cfg = AppConfig()
-    for i in range(1, 6):
+    for i in range(1, CAM_MAX + 1):
         cfg.mounts[i] = MountConfig(mount_id=i)
 
     if not CONFIG_FILE.exists():
@@ -213,6 +233,9 @@ def load_config() -> AppConfig:
         cfg.numeric_keypad    = data.get("numeric_keypad", True)
         cfg.focus_buttons     = data.get("focus_buttons", False)
         cfg.log_moves         = data.get("log_moves", False)
+        cfg.location          = int(data.get("location", 0))
+        cfg.rows              = _rows_from(data.get("rows", cfg.rows))
+        cfg.location_name     = str(data.get("location_name", ""))
         # Load only the display label for each mount — everything else is in EEPROM
         for mid_str, md in data.get("mounts", {}).items():
             mid = int(mid_str)
@@ -246,10 +269,14 @@ def save_config(cfg: AppConfig) -> None:
             "numeric_keypad":    cfg.numeric_keypad,
             "focus_buttons":     cfg.focus_buttons,
             "log_moves":         cfg.log_moves,
+            "location":          cfg.location,
+            "rows":              cfg.rows,
+            "location_name":     cfg.location_name,
             # Only the display label is app-specific; all other mount settings are in EEPROM
             "mounts": {
                 str(mid): {"mount_id": mc.mount_id, "label": mc.label}
                 for mid, mc in cfg.mounts.items()
+                if mc.label or mid <= CAMS
             }
         }
         with open(CONFIG_FILE, "w") as f:

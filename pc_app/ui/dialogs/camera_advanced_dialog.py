@@ -51,7 +51,7 @@ from PyQt6.QtWidgets import (
 )
 
 from comms.mount_manager import MountManager
-from comms.protocol import NUM_MOUNTS, ISO_STEPS
+from comms.protocol import ISO_STEPS
 from ui.widgets.colour_wheel import LabelledWheel
 # The one palette both this dialog and the main window read, so the picker
 # cannot drift out of step with the buttons behind it.
@@ -310,7 +310,7 @@ class CameraAdvancedDialog(QDialog):
         root.setContentsMargins(14, 12, 14, 14)
         root.setSpacing(10)
 
-        # Camera picker, centred, in the same colours as the Cam 1-5 buttons on
+        # Camera picker, centred, in the same colours as the camera buttons on
         # the main window directly behind this dialog.  A QTabBar cannot carry
         # a per-tab background — stylesheets have no way to address one tab —
         # so these are buttons wearing the main window's own palette.
@@ -324,7 +324,7 @@ class CameraAdvancedDialog(QDialog):
         self._picker = QHBoxLayout()
         self._picker.setSpacing(px(4) + 2 * px(0))
         self._picker.addStretch(1)
-        for i in range(1, NUM_MOUNTS + 1):
+        for i in CAM_COLORS:
             b = QPushButton(f"Cam {i}")
             b.setFixedHeight(px(60))
             b.setMinimumWidth(px(150))
@@ -786,7 +786,7 @@ class CameraAdvancedDialog(QDialog):
         QTimer.singleShot(0, self._line_up_with_main_row)
 
     def _main_cam_rects(self):
-        """The main window's Cam 1-5 buttons on screen, from whichever window
+        """The main window's camera buttons on screen, from whichever window
         up the chain is the main one (the parent is Camera Control); None
         when there is none — a test, or the dialog opened on its own."""
         w = self.parentWidget()
@@ -812,7 +812,7 @@ class CameraAdvancedDialog(QDialog):
         and it is never pushed off the screen to do it.
         """
         rects = self._main_cam_rects()
-        btns = [self._cam_btns[m] for m in sorted(self._cam_btns)]
+        btns = list(self._cam_btns.values())
         if not rects or len(rects) != len(btns):
             return
         for b, r in zip(btns, rects):

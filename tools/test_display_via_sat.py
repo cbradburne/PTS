@@ -86,10 +86,10 @@ print("\n4. both screens:")
 tile = DISP[DISP.index("    if (rssi_changed) {"):]
 tile = tile[:tile.index("lv_label_set_text(_tile_rssi[i], rssi_buf);")]
 assert "sat_suffix" in tile, "the mount cell does not show the route"
-panel = DISP[DISP.index("static void mounts_panel_refresh()"):]
+panel = DISP[DISP.index("static void mounts_page_refresh() {"):]
 panel = panel[:panel.index("\n}")]
-assert "sat_suffix" in panel, "the PAIRED MOUNTS panel does not show the route"
-print("   mount cell and PAIRED MOUNTS panel both            OK")
+assert "sat_suffix" in panel, "Config's Mounts page does not show the route"
+print("   mount cell and Config's Mounts page both           OK")
 
 # A mount roaming between satellites changes the line without changing the dBm,
 # and the tile only redraws on a change — so the gate has to include the route.
@@ -113,7 +113,7 @@ assert 'via SAT %u' in ss, \
     "    all rather than its slot number"
 print("   sat 0 adds nothing; an unnamed slot reads SAT n    OK")
 
-# The tile is ~128px at montserrat_10 and the panel is 620px, so they clip
+# The tile is ~128px at montserrat_10 and the Mounts page has 260px, so they clip
 # differently. If both passed the same length the tile would overflow.
 tile_call = re.search(r"sat_suffix\(sat, via, sizeof\(via\), (\d+)\)", DISP)
 panel_call = re.search(r"sat_suffix\(_cam\[i\]\.sat, via, sizeof\(via\), ([^)]+)\)", DISP)
@@ -121,6 +121,6 @@ assert tile_call and panel_call, "could not find both sat_suffix call sites"
 assert int(tile_call.group(1)) < nlen - 1, \
     f"the tile passes the full name length ({tile_call.group(1)}); at " \
     f"montserrat_10 a 12-character name overflows a 128px cell"
-print(f"   tile clips at {tile_call.group(1)}, panel at {panel_call.group(1).strip()}          OK")
+print(f"   tile clips at {tile_call.group(1)}, page at {panel_call.group(1).strip()}           OK")
 
 print("\nALL CHECKS PASSED")

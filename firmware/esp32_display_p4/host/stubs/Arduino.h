@@ -46,8 +46,10 @@ static inline uint32_t esp_get_minimum_free_heap_size() { return 300 * 1024; }
 static inline int esp_reset_reason() { return 1; }
 static inline int64_t esp_timer_get_time() { return (int64_t)millis() * 1000; }
 
-// FreeRTOS: the harness is one thread, so a mutex always succeeds.
-typedef void *SemaphoreHandle_t;
+// FreeRTOS: the harness is one thread.  Taking a mutex twice would stand still for good
+// on the board; a test can have the other task hold it (mutex_busy).
+struct HostMutex { bool held = false; };
+typedef HostMutex *SemaphoreHandle_t;
 typedef void *TaskHandle_t;
 typedef uint32_t StackType_t;
 typedef struct { int unused; } StaticTask_t;
@@ -57,9 +59,15 @@ typedef uint32_t TickType_t;
 #define pdTRUE 1
 #define pdFALSE 0
 #define pdMS_TO_TICKS(ms) (ms)
-static inline SemaphoreHandle_t xSemaphoreCreateMutex() { return (void *)1; }
-static inline int xSemaphoreTake(SemaphoreHandle_t, TickType_t) { return 1; }
-static inline int xSemaphoreGive(SemaphoreHandle_t) { return 1; }
+inline bool &mutex_busy() { static bool b = false; return b; }
+static inline SemaphoreHandle_t xSemaphoreCreateMutex() { return new HostMutex; }
+static inline int xSemaphoreTake(SemaphoreHandle_t m, TickType_t ticks) {
+    if (mutex_busy() && ticks != portMAX_DELAY) return 0;
+    if (m->held) { printf("FAIL a mutex taken twice\n"); exit(1); }
+    m->held = true;
+    return 1;
+}
+static inline int xSemaphoreGive(SemaphoreHandle_t m) { m->held = false; return 1; }
 void vTaskDelay(TickType_t ms);   // the harness's: it moves the fake clock on
 static inline TaskHandle_t xTaskCreateStaticPinnedToCore(void (*)(void *), const char *, uint32_t,
                                                          void *, int, StackType_t *, StaticTask_t *, int) {

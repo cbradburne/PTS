@@ -49,8 +49,19 @@
 #include "../shared/pos_run.h"      // cycling stored positions — the mount's own run
 #include "../shared/crash_report.h"
 #include "../shared/cam_cmd_queue.h" // camera commands: one write out, newest value wins
+#include "../shared/fw_esp_update.h" // which firmware this is, and taking a new one
+#include "../shared/on_air.h"       // which cameras are on air, in the hub's own ping
+// What a wireless update must be signed with.  Not needed for anything else here:
+// see shared/ap_secret.h.example.
+#if __has_include("../shared/ap_secret.h")
+#include "../shared/ap_secret.h"
+#endif
+#ifndef AP_PASSWORD
+#define AP_PASSWORD  "changeme123"
+#endif
 #include "ble_camera.h"   // Blackmagic camera control over BLE
 #include "ui_types.h"   // ArcStrip struct — must be included before Arduino auto-prototypes
+#include "status_ring.h"
 
 // ---------------------------------------------------------------------------
 // Configuration — RUNTIME, set from the on-screen SETUP (no per-unit flashing)
@@ -58,8 +69,8 @@
 // Mount ID and the paired hub(s) live in NVS; one binary serves every mount.
 //
 //   Enter setup : touch & hold the screen ~1.5 s (auto-entered when unpaired)
-//   Flow        : tap CAM 1-5  →  scan lists hubs (SSID/MAC/signal)  →  tap
-//                 your hub  →  SAVE  →  mount restarts paired.
+//   Flow        : tap the camera's number (1-20)  →  scan lists hubs (SSID/MAC/
+//                 signal)  →  tap your hub  →  SAVE  →  mount restarts paired.
 //
 // The hub needs no action: it learns this mount's MAC from the first packet
 // (pairing rules in esp32_hub.ino).  Multiple hubs (e.g. home + work) can be
@@ -99,7 +110,7 @@ struct KnownHub {
 
 struct MountCfg {
     uint8_t  magic;       // CFG_MAGIC when valid
-    uint8_t  mount_id;    // 1-5
+    uint8_t  mount_id;    // 1 to NUM_MOUNTS
     uint8_t  n_hubs;      // entries used in hubs[]
     uint8_t  last_hub;    // index of the hub currently in use
     KnownHub hubs[MAX_KNOWN_HUBS];
@@ -185,7 +196,7 @@ static void cfg_load() {
     const size_t slots_in = (n > hdr) ? (n - hdr) / sizeof(KnownHub) : 0;
     _cfg_valid = (n >= hdr + sizeof(KnownHub) && n <= sizeof(_cfg) &&
                   _cfg.magic == CFG_MAGIC &&
-                  _cfg.mount_id >= 1 && _cfg.mount_id <= 5 &&
+                  _cfg.mount_id >= 1 && _cfg.mount_id <= NUM_MOUNTS &&
                   _cfg.n_hubs >= 1 && _cfg.n_hubs <= MAX_KNOWN_HUBS &&
                   // don't trust an n_hubs claiming more entries than were read
                   _cfg.n_hubs <= slots_in &&
@@ -545,6 +556,7 @@ static void cfg_save_poll() {
 static PacketParser _espnow_parser;
 static PacketParser _teensy_parser;
 
+static OnAirHeard _on_air;                   // which cameras are on air, as the hub said last
 static uint16_t _tx_seq              = 0;
 static uint32_t _last_hub_rx_ms      = 0;
 // Last ESP-NOW send to the hub that the radio ACKed.  If this stays fresh while
@@ -1035,9 +1047,10 @@ static uint16_t _health_loop_max_ms = 0;
 //
 // What it did find, on its first day on all five mounts: 'lvgl' at ~218 ms
 // around jogs — 12 of 13 health windows holding a jog, 31 of ~15,000 without.
-// That fits the status ring: one 460 px object whose border colour follows the
-// jog state, so each change redraws its whole bounding box, which is most of
-// the screen (UI_PROFILE above found the same cost). No wedge followed any.
+// That fits the status ring as it was: one 460 px object whose border colour
+// followed the jog state, so each change redrew its whole bounding box, which is
+// most of the screen (UI_PROFILE above found the same cost). No wedge followed
+// any. The ring goes on in pieces since version 1 (status_ring.h).
 //
 // The hub and the satellite both time their sections and name the worst one,
 // and on the hub that found the OSC cost in a single query. The mount never
@@ -1098,7 +1111,7 @@ static inline void hb_note_sent(bool stale) {
 // ---------------------------------------------------------------------------
 
 // Per-mount accent colours — matched to the PC app's btn_text hues (bright
-// variants suit the black AMOLED background).  Index = MOUNT_ID - 1.
+// variants suit the black AMOLED background).  Mount 6 has mount 1's, and so on.
 static const uint32_t MOUNT_ACCENT_HEX[5] = {
     0xA5D6A7,   // mount 1 — green
     0x90CAF9,   // mount 2 — blue
@@ -1106,6 +1119,10 @@ static const uint32_t MOUNT_ACCENT_HEX[5] = {
     0x80CBC4,   // mount 4 — teal
     0xCE93D8,   // mount 5 — purple
 };
+// Grey without a number.
+static lv_color_t mount_accent(uint8_t id) {
+    return lv_color_hex(id ? MOUNT_ACCENT_HEX[(id - 1) % 5] : 0x9E9E9E);
+}
 
 // COL_ACCENT is a runtime variable so all existing code picks up the right
 // mount colour without any per-site changes.
@@ -1118,13 +1135,17 @@ static lv_color_t _col_accent;
 #define COL_TRACK       lv_color_hex(0x2A2A2A)
 #define COL_DOT_OFF     lv_color_hex(0x444444)
 
-// Status ring colours
-#define COL_RING_DISC   lv_color_hex(0x555555)   // disconnected — grey
-#define COL_RING_IDLE   lv_color_hex(0x2E7D32)   // idle — green
-#define COL_RING_JOG    lv_color_hex(0x0077CC)   // jogging — blue
-#define COL_RING_MOVE   lv_color_hex(0xF57C00)   // moving — amber
-#define COL_RING_HOME   lv_color_hex(0xE65100)   // homing — orange
-#define COL_RING_ERR    lv_color_hex(0xC62828)   // error — red
+// Status ring: a colour and a width
+#define RING_DISC       RingLook{ 0x555555,  8 }   // disconnected — grey
+#define RING_IDLE       RingLook{ 0x2E7D32,  8 }   // idle — green
+#define RING_JOG        RingLook{ 0x0077CC,  8 }   // jogging — blue
+#define RING_MOVE       RingLook{ 0xF57C00,  8 }   // moving — amber
+#define RING_HOME       RingLook{ 0xE65100,  8 }   // homing — orange
+#define RING_ERR        RingLook{ 0xC62828,  8 }   // error — red
+#define RING_TRACK      RingLook{ 0x00838F,  8 }   // a look-at move — teal
+#define RING_CALIB      RingLook{ 0x7B1FA2,  8 }   // calibrating a subject — purple
+#define RING_PREVIEW    RingLook{ 0x00E05A, 13 }   // on preview — bright green
+#define RING_PROGRAM    RingLook{ 0xFF1A1A, 22 }   // on air — bright red
 
 // Slot colours
 #define COL_SLOT_EMPTY  lv_color_hex(0x1A1A1A)
@@ -1137,7 +1158,7 @@ static lv_color_t _col_accent;
 // ---------------------------------------------------------------------------
 
 static lv_obj_t *_main_scr     = nullptr;
-static lv_obj_t *_ring         = nullptr;   // status ring
+static StatusRing _ring;                    // round the edge
 static lv_obj_t *_lbl_num      = nullptr;   // "1"–"5" in 48pt
 static lv_obj_t *_lbl_state    = nullptr;
 static lv_obj_t *_lbl_rssi     = nullptr;
@@ -1872,6 +1893,26 @@ static void send_to_hub(CmdType cmd, const uint8_t *payload, uint8_t plen) {
     espnow_tx(_tx_buf, n);
 }
 
+// ---------------------------------------------------------------------------
+// New firmware for this board, over the air (shared/fw_update.h)
+// ---------------------------------------------------------------------------
+static uint8_t fw_why_not_begin() {
+    return (_setup_active || _pair_active) ? FW_WHY_NOT_NOW : FW_WHY_OK;
+}
+
+// The Teensy keeps its positions through a restart of this board, but nothing
+// reaches it for some seconds: not in the middle of a move, or between two of a run.
+static uint8_t fw_why_not_go() {
+    if (_setup_active || _pair_active) return FW_WHY_NOT_NOW;
+    const bool still = _ms.state == STATE_IDLE || _ms.state == STATE_ERROR;
+    return still && !_run_active && !_prun.active ? FW_WHY_OK : FW_WHY_MOVING;
+}
+
+static FwEsp    _fw_esp(fw_why_not_begin, fw_why_not_go, [](const uint8_t *p, uint8_t n) {
+    send_to_hub(CMD_FW_STATE, p, n);
+});
+static FwUpdate _fw_update(_fw_esp, FW_KIND_AMOLED, AP_PASSWORD, "PTSFW1|amoled|");
+
 // Drain the RF window and report it, then start a fresh one.  Swapped under the
 // same lock the callback writes with: a min taken from this window against a
 // max from the next would read as a burst that never happened.
@@ -2034,7 +2075,7 @@ static void send_health(bool anomaly) {
                       ((reinit_sat & 0x0FUL) << 4) |
                       ((uint32_t)worst_sec & 0x0FUL);
 #endif
-    uint8_t p[24 + HEALTH_BRIDGE_TAIL_LEN];
+    uint8_t p[24 + HEALTH_BRIDGE_TAIL_LEN + HEALTH_FW_LEN];
     encode_health_payload(p, &h);
     // The bridge tail: internal RAM, which free_heap above cannot show because
     // it counts the PSRAM, and NO_MEM runs that ended on their own.  Readers
@@ -2074,6 +2115,9 @@ static void send_health(bool anomaly) {
     ble_cam_take_cmd_window(&t.cam_sent, &t.cam_replaced, &t.cam_failed,
                             &t.cam_fail_code, &t.cam_slowest_ms);
     encode_health_bridge_tail(p + 24, &t);
+    const FwInfo fw = fw_info_now(FW_KIND_AMOLED, FW_VERSION_AMOLED, FW_BUILT,
+                                  _fw_esp.flags(_fw_update.on_trial()));
+    encode_fw_info(p + 24 + HEALTH_BRIDGE_TAIL_LEN, &fw);
     send_to_hub(CMD_HEALTH, p, sizeof(p));   // no-op while unpaired (send_to_hub guards)
     _health_last_ms     = millis();
     _health_loop_max_ms = 0;
@@ -2374,6 +2418,17 @@ static void handle_hub_packet(const ParsedPacket &pkt) {
     _last_hub_rx_ms = millis();
     if (pkt.cmd == CMD_JOG) _last_jog_fwd_ms = _last_hub_rx_ms;  // health-send deferral
     if (pkt.cmd == CMD_GET_POSITION) _last_getpos_ms = _last_hub_rx_ms;
+    // New firmware for this board.  Not ACKed: hundreds of pieces a second, and the
+    // CMD_FW_STATE that answers them says more than an ACK would.
+    if (pkt.cmd == CMD_FW_CTRL || pkt.cmd == CMD_FW_DATA) {
+        if (pkt.mount_id != _mount_id) return;
+        if (pkt.cmd == CMD_FW_CTRL) _fw_update.on_ctrl(pkt.payload, pkt.payload_len, millis());
+        else                        _fw_update.on_data(pkt.payload, pkt.payload_len, millis());
+        return;
+    }
+    // The hub's own ping says which cameras are on air, behind the time.
+    if (pkt.cmd == CMD_PING && pkt.payload_len >= PING_MARKS_LEN)
+        _on_air.hear(pkt.payload + 4, pkt.payload_len - 4, millis());
     // Everything gets an ACK except JOG.
     //
     // Jog runs at 20 Hz to the active mount, and this replied to every frame —
@@ -2393,9 +2448,9 @@ static void handle_hub_packet(const ParsedPacket &pkt) {
     // "A satellite just came up — look again."  One scan, not a schedule.
     //
     // Staggered by mount id, because a scan takes the radio off-channel for a
-    // second or two and five mounts doing that together would blind the whole
-    // rig at once.  ~700 ms apart spreads it while still finishing inside four
-    // seconds.  hub_reacquire_poll()'s safe_to_scan already refuses to scan a
+    // second or two and all mounts doing that together would blind the whole
+    // rig at once.  ~700 ms apart spreads it: cameras 1-5 have begun after four
+    // seconds, camera 20 after fourteen.  hub_reacquire_poll()'s safe_to_scan already refuses to scan a
     // mount that is MOVING, so a show in progress is not interrupted — it just
     // rescans at the next idle moment.
     if (pkt.cmd == CMD_RESCAN_BASES) {
@@ -2749,19 +2804,24 @@ static void update_arc_strip(ArcStrip *s, uint8_t preset) {
 }
 
 // ---------------------------------------------------------------------------
-// UI — ring colour from state
+// UI — the ring, from the state and from what is on air
 // ---------------------------------------------------------------------------
 
-static lv_color_t ring_color() {
-    if (!_ms.hub_connected) return COL_RING_DISC;
+// On air and on preview come before the state, which the word in the middle says too.
+static RingLook ring_look() {
+    if (!_ms.hub_connected) return RING_DISC;
+    switch (_on_air.of(_mount_id, millis())) {
+        case ONAIR_PROGRAM:              return RING_PROGRAM;
+        case ONAIR_PREVIEW:              return RING_PREVIEW;
+    }
     switch (_ms.state) {
-        case STATE_JOGGING:              return COL_RING_JOG;
-        case STATE_MOVING_TO_POS:        return COL_RING_MOVE;
-        case STATE_FINDING_LIMITS:       return COL_RING_HOME;
-        case STATE_LOOK_AT_MOVE:         return lv_color_hex(0x00838F);  // teal — tracking
-        case STATE_CALIBRATING_SUBJECT:  return lv_color_hex(0x7B1FA2);  // purple — calibrating
-        case STATE_ERROR:                return COL_RING_ERR;
-        default:                         return COL_RING_IDLE;
+        case STATE_JOGGING:              return RING_JOG;
+        case STATE_MOVING_TO_POS:        return RING_MOVE;
+        case STATE_FINDING_LIMITS:       return RING_HOME;
+        case STATE_LOOK_AT_MOVE:         return RING_TRACK;
+        case STATE_CALIBRATING_SUBJECT:  return RING_CALIB;
+        case STATE_ERROR:                return RING_ERR;
+        default:                         return RING_IDLE;
     }
 }
 
@@ -2914,22 +2974,26 @@ static void update_level_screen() {
 // SETUP screen — pairing without recompiling
 // ---------------------------------------------------------------------------
 // Entered by touch & hold (~1.5 s) on any screen, or automatically at boot
-// when unpaired.  Flow: tap CAM 1-5 → a scan lists hubs (SSID + MAC + signal)
-// → tap a hub (auto-selected when only one is found) → SAVE → restart paired.
+// when unpaired.  Flow: tap the camera's number on the pad (1-20) → a scan lists
+// hubs (SSID + MAC + signal) → tap a hub (auto-selected when only one is found)
+// → SAVE → restart paired.
 // The scan starts by itself, except on a mount that is in touch with its hub:
 // there SCAN starts it.
 // The WiFi scan gives everything ESP-NOW needs: the hub's AP BSSID is its
 // ESP-NOW address and the scan result carries the channel.
 
 static lv_obj_t *_setup_scr        = nullptr;
-static lv_obj_t *_setup_id_btn[5]  = {};
+static lv_obj_t *_setup_cam_btn    = nullptr;   // which camera: opens the number pad
+static lv_obj_t *_setup_cam_lbl    = nullptr;
+static lv_obj_t *_num_scr          = nullptr;   // the number pad
+static lv_obj_t *_num_keys         = nullptr;
 static lv_obj_t *_setup_hub_btn[MAX_SCAN_ROWS] = {};
 static lv_obj_t *_setup_hub_lbl[MAX_SCAN_ROWS] = {};
 static lv_obj_t *_setup_scan_lbl   = nullptr;   // label inside the scan button
 static lv_obj_t *_setup_save_btn   = nullptr;
 static lv_obj_t *_setup_save_lbl   = nullptr;
 static lv_obj_t *_setup_status     = nullptr;   // current pairing / result line
-static uint8_t   _setup_sel_id     = 0;         // 1-5; 0 = not chosen yet
+static uint8_t   _setup_sel_id     = 0;         // the camera's number; 0 = not chosen yet
 static int8_t    _setup_sel_hub    = -1;        // index into _scan_hub[]
 static bool      _scan_running     = false;
 static uint8_t   _scan_n           = 0;
@@ -2949,11 +3013,12 @@ static bool setup_can_save() {
 }
 
 static void setup_refresh_widgets() {
-    // Mount-ID buttons: selected one filled with accent-green
-    for (int i = 0; i < 5; i++) {
-        lv_obj_set_style_bg_color(_setup_id_btn[i],
-            (_setup_sel_id == i + 1) ? COL_SETUP_SEL : COL_SETUP_BTN, 0);
-    }
+    // The camera's number, in its colour
+    char cam[24] = "WHICH CAMERA?";
+    if (_setup_sel_id) snprintf(cam, sizeof(cam), "CAMERA %d", _setup_sel_id);
+    strcat(cam, "  " LV_SYMBOL_KEYBOARD);
+    lv_label_set_text(_setup_cam_lbl, cam);
+    lv_obj_set_style_border_color(_setup_cam_btn, mount_accent(_setup_sel_id), 0);
     // Hub rows: selected row green border
     for (int i = 0; i < MAX_SCAN_ROWS; i++) {
         if (i < _scan_n) {
@@ -2976,6 +3041,14 @@ static void setup_refresh_widgets() {
         ready ? COL_SETUP_SEL : COL_SETUP_BTN, 0);
     lv_obj_set_style_text_color(_setup_save_lbl,
         ready ? COL_TEXT : COL_DIM, 0);
+}
+
+// The number pad: a tap on a number and it is chosen, back in SETUP.
+static void num_enter() {
+    lv_buttonmatrix_clear_button_ctrl_all(_num_keys, LV_BUTTONMATRIX_CTRL_CHECKED);
+    if (_setup_sel_id)
+        lv_buttonmatrix_set_button_ctrl(_num_keys, _setup_sel_id - 1, LV_BUTTONMATRIX_CTRL_CHECKED);
+    lv_scr_load(_num_scr);
 }
 
 // Keep on-screen text ASCII-only.  LVGL's built-in Montserrat fonts cover
@@ -3141,7 +3214,7 @@ static void setup_enter() {
                  _mount_id, _cfg.hubs[_cfg.last_hub].ssid,
                  _hub_mac[4], _hub_mac[5]);
     else
-        snprintf(cur, sizeof(cur), "UNPAIRED - pick ID, then a hub");
+        snprintf(cur, sizeof(cur), "UNPAIRED - pick the camera, then a hub");
     lv_scr_load(_setup_scr);
     setup_show_status(cur);
     lv_label_set_text(_setup_scan_lbl, _scan_running ? "SCANNING..." : "SCAN");
@@ -3151,6 +3224,7 @@ static void setup_enter() {
     // channel, in which it can be neither driven nor stopped: only when SCAN is
     // pressed.
     if (!in_touch) setup_start_scan(MOUNT_SCAN_SETUP);
+    if (!_setup_sel_id) num_enter();         // no number yet: that first
 }
 
 static void setup_exit() {
@@ -3757,6 +3831,58 @@ static void campair_build() {
         [](lv_event_t *) { if (_pair_n == 6) campair_key('#'); });
 }
 
+static void num_build() {
+    _num_scr = lv_obj_create(NULL);
+    lv_obj_set_style_bg_color(_num_scr, COL_BG, 0);
+    lv_obj_set_style_bg_opa(_num_scr, LV_OPA_COVER, 0);
+    lv_obj_remove_flag(_num_scr, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *t = lv_label_create(_num_scr);
+    lv_label_set_text(t, "WHICH CAMERA IS THIS?");
+    lv_obj_set_style_text_font(t, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_color(t, COL_TEXT, 0);
+    lv_obj_align(t, LV_ALIGN_TOP_MID, 0, 46);
+
+    // One object draws all the keys.  A button and a label for each, as on the
+    // camera's pairing screen, would be forty, and LVGL's memory is short here:
+    // 64 KB in all, and the mount hangs when that is full.
+    static const char *const KEYS[] = {
+        "1",  "2",  "3",  "4",  "5",  "\n",
+        "6",  "7",  "8",  "9",  "10", "\n",
+        "11", "12", "13", "14", "15", "\n",
+        "16", "17", "18", "19", "20", "\n",
+        " ", "BACK", " ", "" };
+    static_assert(NUM_MOUNTS == 20, "the pad's keys are the camera numbers there are");
+    // 64 x 58 px a key, 7 apart.  The corners of 1 and 5 are 230 px from the
+    // middle, and the glass ends at 233.
+    lv_obj_t *k = _num_keys = lv_buttonmatrix_create(_num_scr);
+    lv_obj_set_size(k, 5 * 64 + 4 * 7, 5 * 58 + 4 * 7);
+    lv_obj_set_pos(k, 59, 82);
+    lv_obj_set_style_bg_opa(k, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(k, 0, 0);
+    lv_obj_set_style_pad_all(k, 0, 0);
+    lv_obj_set_style_pad_gap(k, 7, 0);
+    lv_obj_set_style_radius(k, 8, LV_PART_ITEMS);
+    lv_obj_set_style_bg_color(k, COL_SETUP_BTN, LV_PART_ITEMS);
+    lv_obj_set_style_bg_color(k, COL_SETUP_SEL, LV_PART_ITEMS | LV_STATE_CHECKED);
+    lv_obj_set_style_border_color(k, lv_color_hex(0x555555), LV_PART_ITEMS);
+    lv_obj_set_style_border_width(k, 1, LV_PART_ITEMS);
+    lv_obj_set_style_text_font(k, &lv_font_montserrat_24, LV_PART_ITEMS);
+    lv_obj_set_style_text_color(k, COL_TEXT, LV_PART_ITEMS);
+    lv_buttonmatrix_set_map(k, KEYS);
+    // At the lift of the finger, so one that landed on the wrong key can slide off.
+    lv_buttonmatrix_set_button_ctrl_all(k, (lv_buttonmatrix_ctrl_t)
+        (LV_BUTTONMATRIX_CTRL_CLICK_TRIG | LV_BUTTONMATRIX_CTRL_NO_REPEAT));
+    lv_buttonmatrix_set_button_ctrl(k, NUM_MOUNTS,     LV_BUTTONMATRIX_CTRL_HIDDEN);
+    lv_buttonmatrix_set_button_ctrl(k, NUM_MOUNTS + 2, LV_BUTTONMATRIX_CTRL_HIDDEN);
+    lv_obj_add_event_cb(k, [](lv_event_t *) {
+        uint32_t key = lv_buttonmatrix_get_selected_button(_num_keys);
+        if (key < NUM_MOUNTS) _setup_sel_id = (uint8_t)(key + 1);
+        setup_refresh_widgets();
+        lv_scr_load(_setup_scr);
+    }, LV_EVENT_VALUE_CHANGED, nullptr);
+}
+
 static void setup_build() {
     _setup_scr = lv_obj_create(NULL);
     lv_obj_set_style_bg_color(_setup_scr, COL_BG, 0);
@@ -3780,36 +3906,23 @@ static void setup_build() {
     lv_obj_set_style_text_color(own, COL_DIM, 0);
     lv_obj_align(own, LV_ALIGN_TOP_MID, 0, 58);
 
-    // ── Mount-ID row: five 56 px round buttons ──────────────────────────
-    lv_obj_t *idlbl = lv_label_create(_setup_scr);
-    lv_label_set_text(idlbl, "CAMERA");
-    lv_obj_set_style_text_font(idlbl, &lv_font_montserrat_12, 0);
-    lv_obj_set_style_text_color(idlbl, COL_DIM, 0);
-    lv_obj_set_pos(idlbl, 60, 86);
-    for (int i = 0; i < 5; i++) {
-        lv_obj_t *b = lv_obj_create(_setup_scr);
-        lv_obj_set_size(b, 56, 56);
-        lv_obj_set_pos(b, 60 + i * 70, 104);
-        lv_obj_set_style_radius(b, LV_RADIUS_CIRCLE, 0);
-        lv_obj_set_style_bg_color(b, COL_SETUP_BTN, 0);
-        lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
-        lv_obj_set_style_border_color(b, lv_color_hex(MOUNT_ACCENT_HEX[i]), 0);
-        lv_obj_set_style_border_width(b, 2, 0);
-        lv_obj_set_style_pad_all(b, 0, 0);
-        lv_obj_remove_flag(b, LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_add_flag(b, LV_OBJ_FLAG_CLICKABLE);
-        char nb[2] = { (char)('1' + i), 0 };
-        lv_obj_t *nl = lv_label_create(b);
-        lv_label_set_text(nl, nb);
-        lv_obj_set_style_text_font(nl, &lv_font_montserrat_16, 0);
-        lv_obj_set_style_text_color(nl, COL_TEXT, 0);
-        lv_obj_center(nl);
-        lv_obj_add_event_cb(b, [](lv_event_t *e) {
-            _setup_sel_id = (uint8_t)(uintptr_t)lv_event_get_user_data(e);
-            setup_refresh_widgets();
-        }, LV_EVENT_CLICKED, (void *)(uintptr_t)(i + 1));
-        _setup_id_btn[i] = b;
-    }
+    // ── Which camera ────────────────────────────────────────────────────
+    _setup_cam_btn = lv_obj_create(_setup_scr);
+    lv_obj_set_size(_setup_cam_btn, 320, 60);
+    lv_obj_set_pos(_setup_cam_btn, 73, 96);
+    lv_obj_set_style_radius(_setup_cam_btn, 10, 0);
+    lv_obj_set_style_bg_color(_setup_cam_btn, COL_SETUP_BTN, 0);
+    lv_obj_set_style_bg_opa(_setup_cam_btn, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(_setup_cam_btn, 2, 0);
+    lv_obj_set_style_pad_all(_setup_cam_btn, 0, 0);
+    lv_obj_remove_flag(_setup_cam_btn, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(_setup_cam_btn, LV_OBJ_FLAG_CLICKABLE);
+    _setup_cam_lbl = lv_label_create(_setup_cam_btn);
+    lv_label_set_text(_setup_cam_lbl, "");
+    lv_obj_set_style_text_font(_setup_cam_lbl, &lv_font_montserrat_24, 0);
+    lv_obj_set_style_text_color(_setup_cam_lbl, COL_TEXT, 0);
+    lv_obj_center(_setup_cam_lbl);
+    lv_obj_add_event_cb(_setup_cam_btn, [](lv_event_t *) { num_enter(); }, LV_EVENT_CLICKED, nullptr);
 
     // ── Hub result rows ──────────────────────────────────────────────────
     for (int i = 0; i < MAX_SCAN_ROWS; i++) {
@@ -3891,17 +4004,8 @@ static void ui_build() {
     lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
 
     /* ── Status ring ─────────────────────────────────────────────────────── */
-    // Full-circle border (3px inset so border falls inside the visible circle)
-    _ring = lv_obj_create(scr);
-    lv_obj_set_size(_ring, 460, 460);
-    lv_obj_set_pos(_ring, 3, 3);
-    lv_obj_set_style_radius(_ring, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_opa(_ring, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_border_color(_ring, COL_RING_DISC, 0);
-    lv_obj_set_style_border_width(_ring, 8, 0);
-    lv_obj_set_style_border_opa(_ring, LV_OPA_COVER, 0);
-    lv_obj_set_style_pad_all(_ring, 0, 0);
-    lv_obj_remove_flag(_ring, (lv_obj_flag_t)(LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE));
+    // 3 px in from the edge of the glass; the arcs' dots begin 35 px further in.
+    _ring.build(scr, SCR_W / 2, SCR_H / 2, 230, RING_DISC);
 
     /* ── SL arc (left, 270°→348°, 45 min→58 min) ────────────────────────── */
     build_arc_strip(&_sl_strip, scr, 180, false);
@@ -3913,7 +4017,7 @@ static void ui_build() {
 
     // Large mount number — 48pt scaled 2× via transform (effective ~96pt)
     // Fixed-size box ensures the pivot is always at the label's visual centre
-    // regardless of which digit (1-5) is displayed.
+    // regardless of which number is displayed.
     _lbl_num = lv_label_create(scr);
     char num[3];
     if (_mount_id >= 1) snprintf(num, sizeof(num), "%d", _mount_id);
@@ -3922,9 +4026,10 @@ static void ui_build() {
     lv_obj_set_style_text_font(_lbl_num, &lv_font_montserrat_48, 0);
     lv_obj_set_style_text_color(_lbl_num, COL_ACCENT, 0);
     lv_obj_set_style_text_align(_lbl_num, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_size(_lbl_num, 44, 58);   // wider than any single digit at 48pt
+    const lv_coord_t num_w = _mount_id < 10 ? 44 : 66;       // wider than any number at 48pt
+    lv_obj_set_size(_lbl_num, num_w, 58);
     lv_obj_set_style_transform_scale(_lbl_num, 768, 0);      // 3× (LV_SCALE_NONE=256)
-    lv_obj_set_style_transform_pivot_x(_lbl_num, 22, 0);     // centre of 44px box
+    lv_obj_set_style_transform_pivot_x(_lbl_num, num_w / 2, 0);   // centre of the box
     lv_obj_set_style_transform_pivot_y(_lbl_num, 29, 0);     // centre of 58px box
     lv_obj_align(_lbl_num, LV_ALIGN_CENTER, 0, -20);
 
@@ -3997,6 +4102,7 @@ static void ui_build() {
 
     build_level_screen();
     setup_build();
+    num_build();
     campair_build();
 }
 
@@ -4013,24 +4119,15 @@ static void ui_build() {
 // The cause is that every lv_obj_set_style_*() marks its object dirty whether
 // the value differs or not, and ui_update() ran on EVERY status change with a
 // STATUS packet arriving many times a second during a move.  The first line was
-// the worst of it: _ring is a full-circle border, so its bounding box is the
+// the worst of it: the ring was a full-circle border, so its bounding box was the
 // entire 466x466 panel and recolouring it to the colour it already was cost a
-// whole screen.
+// whole screen.  (It is drawn in pieces since, from loop(): status_ring.h.)
 //
 // Two earlier guesses at this missed — the QSPI flush (a quarter of the cost)
 // and PSRAM draw buffers (no measurable difference, and confirmed to have been
 // in internal RAM when it did not help). The area counter is what found it.
 static void ui_update() {
-    if (!_ring) return;
-
-    /* Status ring — full-screen bounding box, so this guard is the big one */
-    static lv_color_t s_ring;
-    static bool       s_ring_valid = false;
-    lv_color_t rc = ring_color();
-    if (!s_ring_valid || !lv_color_eq(rc, s_ring)) {
-        lv_obj_set_style_border_color(_ring, rc, 0);
-        s_ring = rc; s_ring_valid = true;
-    }
+    if (!_lbl_state) return;
 
     /* State label */
     static const char *s_state_txt = nullptr;
@@ -4123,6 +4220,7 @@ void setup() {
     // protocol desynchronises either way.
     Serial.setTxTimeoutMs(0);
     delay(200);
+    Serial.println(FW_MARK("amoled", FW_VERSION_AMOLED));
     crash_report_print();   // report the previous panic, if any
 
     // Validate the isolation-restart quota before anything can read it.
@@ -4167,8 +4265,7 @@ void setup() {
     // UI calls.  Unpaired units get neutral grey and boot into SETUP.
     cfg_load();
     wedge_count_load();
-    _col_accent = lv_color_hex(_cfg_valid ? MOUNT_ACCENT_HEX[_mount_id - 1]
-                                          : 0x9E9E9E);
+    _col_accent = mount_accent(_mount_id);
     if (_cfg_valid)
         Serial.printf("\n=== esp_mount_amoled175  CAM %d (NVS) ===\n", _mount_id);
     else
@@ -4345,6 +4442,8 @@ void setup() {
     esp_task_wdt_reconfigure(&twdt_cfg);
     esp_task_wdt_add(NULL);
 
+    _fw_update.start(_fw_esp.first_run(), millis());
+
     delay(100);
     send_status_heartbeat();
     _last_touch_ms = millis();   // start the 60 s dim countdown from here
@@ -4421,6 +4520,7 @@ void loop() {
     _ui_flush_accum_us = 0;
     uint32_t _ui_t0 = micros();
 #endif
+    _ring.show(ring_look());
     lv_timer_handler();
 #if UI_PROFILE
     {
@@ -4451,8 +4551,13 @@ void loop() {
     // rig, not something an operator needs to find.
     if (_press_started_ms && (millis() - _press_started_ms >= SETUP_HOLD_MS)) {
         _press_started_ms = 0;
-        if (!_setup_active && !_pair_active)      setup_enter();
-        else if (_setup_active && !_pair_active)  campair_enter();
+        const bool in_setup = lv_screen_active() == _setup_scr;       // and not on its number pad
+        if (in_setup || !(_setup_active || _pair_active)) {
+            // The lift of this finger is no tap on what it was held on: SAVE, SCAN,
+            // BACK and the camera's number would all act under the screen it opened.
+            lv_indev_wait_release(lv_indev_get_next(nullptr));
+            if (in_setup) campair_enter(); else setup_enter();
+        }
     }
 
     // ── SETUP scan poller + hub reacquire ────────────────────────────────
@@ -4658,6 +4763,7 @@ void loop() {
     MARK(MSEC_WEDGE);
     // ── Hub connection state ─────────────────────────────────────────────
     bool hub_ok = !clock_silent(millis(), _last_hub_rx_ms, HUB_TIMEOUT_MS - 1);
+    _fw_update.poll(millis(), hub_ok);
     // Contact restored — hand back the full quota, so a mount that recovers
     // and is later isolated again gets to retry rather than staying passive
     // because of an outage hours ago.
@@ -4861,7 +4967,16 @@ void loop() {
     // ── RSSI label refresh (every 2 s) ───────────────────────────────────
     if (_lbl_rssi && (now - _last_rssi_update_ms >= 2000)) {
         _last_rssi_update_ms = now;
-        if (_ms.hub_connected) {
+        const uint8_t fwst = _fw_update.state();
+        if (fwst != FW_ST_IDLE) {
+            // The same line, for as long as an update is under way.
+            char b[28];
+            if (fwst == FW_ST_TAKING) snprintf(b, sizeof(b), "UPDATE %d%%", _fw_update.percent());
+            lv_label_set_text(_lbl_rssi, fwst == FW_ST_TAKING   ? b
+                                       : fwst == FW_ST_ON_TRIAL ? "NEW VERSION"
+                                                                : "UPDATE READY");
+            lv_obj_set_style_text_color(_lbl_rssi, COL_ACCENT, 0);
+        } else if (_ms.hub_connected) {
             // Camera state rides on the RSSI line rather than a line of its
             // own: the gap between here and the first row of slot circles is
             // ~19 px, too tight for another label, and there is 450 px of width

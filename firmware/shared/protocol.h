@@ -35,7 +35,8 @@
 #define PKT_START_2         0x55
 #define MOUNT_BROADCAST     0x00
 #define HUB_SENTINEL        0xFE   // mount_id of a packet to or from the hub itself
-#define NUM_MOUNTS          5
+#define NUM_MOUNTS          20     // camera numbers run from 1 to this.  A screen shows up
+                                   // to five of them: its location's (locations.h)
 #define NUM_POSITIONS       10
 #define PACKET_MIN_SIZE     9
 #define PACKET_MAX_PAYLOAD  256   // raised: CMD_SUBJECT_LIST needs 232 bytes
@@ -112,6 +113,11 @@
 #define FIND_SPEED_ZOOM_DEFAULT    180
 #define FIND_SPEED_ZOOM_MIN        90
 #define FIND_SPEED_ZOOM_MAX        900
+// And the StallGuard threshold that goes with each of those two speeds, tried out on
+// a mount with a 1.3 m rail and a 12-40 mm lens (2026-12-23).  The load readings rise
+// with the speed, so a threshold belongs to its speed: change both, or neither.
+#define STALL_THRESHOLD_SLIDER_DEFAULT  40
+#define STALL_THRESHOLD_ZOOM_DEFAULT    70
 
 // How far the usable rail is held back from EACH stall, in whole millimetres.
 //
@@ -127,9 +133,12 @@
 #define SLIDER_END_MARGIN_MM_MAX     200
 
 // Pairing management payload sizes (mirror the disp_uart.h DISP_MSG_* messages)
-#define MOUNT_TABLE_PAYLOAD_LEN    30   // 5 × MAC(6); an all-zero slot = unbound
+// The first and the last of these had five entries on a hub from before there were
+// camera numbers above 5: a client takes as many as come, and one from then reads
+// the five it knows.
+#define MOUNT_TABLE_PAYLOAD_LEN    (NUM_MOUNTS * 6)   // MAC(6) each; an all-zero slot = unbound
 #define PAIR_CONFLICT_PAYLOAD_LEN  13   // cam(1) + new_mac(6) + old_mac(6)
-#define MOUNT_ROUTE_PAYLOAD_LEN     5   // one byte per cam: 0 = direct, N = via satellite N
+#define MOUNT_ROUTE_PAYLOAD_LEN    NUM_MOUNTS   // one byte per cam: 0 = direct, N = via satellite N
 // Satellite location names, so a client can say "via Foyer" instead of "via
 // SAT 2".  The slot number is an artefact of TCP accept order and means nothing
 // to anyone standing in the building; the name is the thing an operator can act
@@ -218,11 +227,11 @@
 // Camera and position names, held by the hub so every PC app and phone shows
 // the same ones (CMD_NAMES_GET / NAME_SET / NAMES / NAMES_REV).
 //
-// Sized for more cameras than this rig has.  Everything about names is keyed
-// by CAMERA NUMBER, never by a row on somebody's screen: one device may show
-// cameras 1-5 and another 6-10, and each asks for, and edits, its own.
+// Everything about names is keyed by CAMERA NUMBER, never by a row on somebody's
+// screen: one device may show cameras 1-5 and another 6-10, and each asks for,
+// and edits, its own.
 // NAMES_MAX_CAMS is what the hub keeps — not NUM_MOUNTS, which is what it
-// drives today — and it is 32 because the hub tracks cameras in 32-bit masks.
+// drives — and it is 32 because the hub tracks cameras in 32-bit masks.
 #define NAMES_MAX_CAMS             32
 #define NAMES_SLOTS                10   // position names per camera (NUM_POSITIONS)
 // UTF-8 BYTES, not characters.  Real names run to a word or two ("Balcony",
@@ -590,6 +599,9 @@ typedef enum : uint8_t {
     CMD_SET_ORIENTATION  = 0x07,
     CMD_E_STOP           = 0x08,
     CMD_GET_STATUS       = 0x09,
+    // 4 bytes: the sender's millis(), which the Teensy sends back in its PONG.  The
+    // hub's own, every 2 s, goes on with what is on air (PING_MARKS_LEN, on_air.h) for
+    // the mount's round screen.
     CMD_PING             = 0x0A,
     CMD_GET_STATE        = 0x0B,   // request full state dump (slots + presets + limits)
     CMD_STORE_POS        = 0x0C,   // store current position in slot N (1 byte: slot 0-9)
@@ -703,7 +715,7 @@ typedef enum : uint8_t {
                                    // HEALTH_INTERVAL_MS (10 s), deferred briefly around jog
                                    // traffic, plus an immediate anomaly-flagged send on: first
                                    // report after boot, low heap, loop stall, or a TX-fail jump.
-                                   // Sender identity: packet mount_id 1-5 = that mount (byte[0]
+                                   // Sender identity: packet mount_id 1-20 = that mount (byte[0]
                                    // says bridge vs teensy), 0xFE = hub, 0xFD = hub display.
 
     // ── Pairing management: hub mount-table access for ALL clients ──────────
@@ -907,6 +919,24 @@ typedef enum : uint8_t {
     // A claim not renewed for MC_PC_TRACK_LEASE_MS is forgotten, so a PC app
     // that stops without a word cannot keep the camera from the tracker.
     CMD_MC_PC_TRACK       = 0xB4,
+    // A board's new firmware without a cable (shared/fw_update.h, which has the
+    // layouts).  To one board: a mount's round screen by its mount_id, the hub
+    // 0xFE, a satellite SAT_ADDR_BASE + slot.  Only to a board whose health says
+    // FW_FLAG_WIRELESS: an older round screen would pass these to its Teensy.
+    // None is ACKed; CMD_FW_STATE is the answer.
+    CMD_FW_CTRL           = 0xB5,  // client → board: ask, begin, poll, go, confirm, cancel
+    CMD_FW_DATA           = 0xB6,  // client → board: one piece of the new firmware
+    CMD_FW_STATE          = 0xB7,  // board → clients, 20B: how far it is, and what it wants
+    // Which cameras are on air and which on preview (shared/on_air.h, which has the
+    // layouts): the red and green borders on every screen.  The hub says it at each
+    // change and every 5 s; not heard for 15 s, a screen shows none.
+    CMD_ON_AIR            = 0xB8,  // hub → clients, 9B: who says so, program(4), preview(4)
+    // The locations: a name, a switcher, up to five cameras and the input each is on
+    // (shared/locations.h, which has the layouts).  client → hub: LOC_OP_, to ask, set,
+    // remove or test.  hub → clients: one for each location, when asked and when
+    // anything about it changes, whether its switcher answers included.
+    CMD_LOCATION          = 0xB9,
+    CMD_MULTIVIEW         = 0xBA,  // hub → clients, 36B: what is where in one multiview
 
 
                                    //   0        = direct, on the hub's own ESP-NOW radio
@@ -934,7 +964,7 @@ typedef enum : uint8_t {
 #define HEALTH_NODE_SATELLITE 4  // relay box; see SAT_ADDR_BASE for who it is
 
 // A satellite's health packet is addressed SAT_ADDR_BASE + slot (1-based), so
-// slots 1-6 occupy 0xF1-0xF6 — clear of mounts (1-5), the hub (0xFE) and the
+// slots 1-6 occupy 0xF1-0xF6 — clear of mounts (1-20), the hub (0xFE) and the
 // display (0xFD).  The satellite cannot fill this in itself: the slot is the
 // hub's TCP accept order and is only known at the far end, so the satellite
 // sends with mount_id 0 and the hub stamps it on the way past, exactly as it
@@ -1218,6 +1248,12 @@ typedef struct __attribute__((packed)) {
     uint32_t node_u32;        // node-specific: hub=ghost_rx_drops, bridge=reinit count
 } PayloadHealth;              // wire: 24 bytes, all multi-byte fields big-endian
                               // (build_health() is with the other builders below)
+
+// ...and then which firmware the board runs, HEALTH_FW_LEN bytes: shared/fw_info.h.
+// Straight after the 24 from every board but a mount's bridge, whose tail below
+// comes in between.  Those two places are fixed: anything a board adds later goes
+// after the record.
+#define HEALTH_FW_LEN           12
 
 // A bridge's CMD_HEALTH carries this tail after the uniform 24 bytes.  Every
 // reader takes the first 24 after a length >= 24 check — decode_health() in the

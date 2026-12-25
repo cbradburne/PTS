@@ -60,10 +60,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "pc_app"))
 from comms.protocol import (  # noqa: E402
     Cmd, MountState, MountFlag, NackError, CalibPrompt, AxisGroup,
-    PacketReader, build_packet, NUM_MOUNTS, MAX_SUBJECTS, SUBJECT_NAME_LEN,
-    SUBJECT_RECORD_LEN, SUBJECT_LIST_PAYLOAD_LEN,
+    PacketReader, build_packet, MOUNT_BROADCAST, NUM_MOUNTS, MAX_SUBJECTS,
+    SUBJECT_NAME_LEN, SUBJECT_RECORD_LEN, SUBJECT_LIST_PAYLOAD_LEN,
 )
 
+MOUNTS           = 5                # that it plays; there can be NUM_MOUNTS
 STATUS_HZ        = 50
 LA_STATUS_HZ     = 20
 JOG_WATCHDOG_S   = 0.5
@@ -261,7 +262,7 @@ class HubSim:
     def __init__(self, port: int, verbose: bool = True):
         self.port     = port
         self.verbose  = verbose
-        self.mounts   = {i: SimMount(i) for i in range(1, NUM_MOUNTS + 1)}
+        self.mounts   = {i: SimMount(i) for i in range(1, MOUNTS + 1)}
         self.clients: list[socket.socket] = []
         self.clk      = threading.Lock()
         self.seq      = 0
@@ -276,10 +277,11 @@ class HubSim:
         # give every mount slider+look-at so all UI paths are exercisable
         for m in self.mounts.values():
             m.has_slider = True
-        # Paired-mount table (5 × 6-byte MAC; all-zero slot = unbound).  Seeded
-        # bound for all 5, matching the alive mounts — the hub owns this table;
-        # clients (web/PC/display) view and set/clear it over the protocol.
-        self.mount_table = [bytes([0x02, 0, 0, 0, 0, i]) for i in range(1, NUM_MOUNTS + 1)]
+        # Paired-mount table (a 6-byte MAC per camera number; all-zero = unbound).
+        # Seeded bound for the ones it plays — the hub owns this table; clients
+        # (web/PC/display) view and set/clear it over the protocol.
+        self.mount_table = [bytes([0x02, 0, 0, 0, 0, i]) if i in self.mounts else bytes(6)
+                            for i in range(1, NUM_MOUNTS + 1)]
 
     # ── output ───────────────────────────────────────────────────────────
     def log(self, msg: str):
@@ -409,13 +411,9 @@ class HubSim:
         if self.wedged:
             return                      # hub→mount path dead; STATUS keeps flowing
 
-        targets = ([pkt.mount_id] if 1 <= pkt.mount_id <= NUM_MOUNTS
-                   else list(self.mounts))
-        for mid in targets:
-            m = self.mounts[mid]
-            if not m.alive:
-                continue
-            self.dispatch(m, pkt)
+        for mid, m in self.mounts.items():
+            if m.alive and pkt.mount_id in (mid, MOUNT_BROADCAST):
+                self.dispatch(m, pkt)
 
     def ack(self, m: SimMount, pkt):
         self.emit(m.id, Cmd.ACK, struct.pack(">H", pkt.seq))
@@ -719,11 +717,11 @@ def selftest() -> int:
     print("[selftest]")
     pump(0.3)
     check("STATUS flowing from 5 mounts",
-          len({p.mount_id for p in seen.get(Cmd.STATUS, [])}) == NUM_MOUNTS)
+          len({p.mount_id for p in seen.get(Cmd.STATUS, [])}) == MOUNTS)
 
     pump(1.1)   # idle POSITION cadence is 1 Hz — allow one full interval
     check("POSITION flowing from 5 mounts",
-          len({p.mount_id for p in seen.get(Cmd.POSITION, [])}) == NUM_MOUNTS)
+          len({p.mount_id for p in seen.get(Cmd.POSITION, [])}) == MOUNTS)
 
     s.sendall(pkt_jog(2, 500, 0, 0, 0)); pump(0.2)
     st = [p for p in seen[Cmd.STATUS] if p.mount_id == 2][-1]
@@ -780,14 +778,15 @@ def selftest() -> int:
 
     seen.clear(); s.sendall(pkt_e_stop(0)); pump(0.4)
     check("broadcast E-STOP ACKed by all mounts",
-          len({p.mount_id for p in seen.get(Cmd.ACK, [])}) == NUM_MOUNTS)
+          len({p.mount_id for p in seen.get(Cmd.ACK, [])}) == MOUNTS)
 
     # ── Pairing management: view / clear / set the hub's mount table ──────────
     seen.clear(); s.sendall(build_packet(0xFE, Cmd.GET_MOUNT_TABLE, b"")); pump(0.3)
     mt = seen.get(Cmd.MOUNT_TABLE, [])
-    check("GET_MOUNT_TABLE → 30-byte MOUNT_TABLE, 5 slots bound",
-          bool(mt) and len(mt[-1].payload) == 30 and
-          all(any(mt[-1].payload[i*6:i*6+6]) for i in range(NUM_MOUNTS)))
+    check("GET_MOUNT_TABLE → a MAC per camera number, 5 slots bound",
+          bool(mt) and len(mt[-1].payload) == 6 * NUM_MOUNTS and
+          [any(mt[-1].payload[i*6:i*6+6]) for i in range(NUM_MOUNTS)] ==
+          [i < MOUNTS for i in range(NUM_MOUNTS)])
 
     seen.clear(); s.sendall(build_packet(0xFE, Cmd.PAIR_FORGET, bytes([3]))); pump(0.3)
     mt = seen.get(Cmd.MOUNT_TABLE, [])

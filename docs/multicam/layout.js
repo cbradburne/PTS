@@ -1,9 +1,10 @@
 // Where each PTS camera's window is in the ATEM multiview, and the tracker's
 // settings.
 //
-// A "camera" here is a PTS camera, a mount (PTS 1-5), never the ATEM's own
-// input numbering, which is not in the same order. Which window shows which
-// PTS camera is set on the page. A window with no PTS camera is not looked at.
+// A "camera" here is a PTS camera, a mount, never the ATEM's own input
+// numbering, which is not in the same order. Which window shows which PTS
+// camera comes from the hub (link.js), until somebody sets it on the page:
+// then it stays as set (by_hand). A window with no PTS camera is not looked at.
 //
 // An ATEM multiview is four quadrants, and each quadrant is either ONE large
 // window or FOUR small ones. The Constellation's 4, 7, 10, 13 and 16-view
@@ -13,8 +14,9 @@
 //
 // Windows are numbered in reading order: by their top edge, then their left.
 // The page draws the numbers on the multiview, so nobody needs to know the
-// rule. Splitting or joining a quadrant renumbers the windows after it, so a
-// camera is carried by its place IN ITS QUADRANT instead (remapCameras):
+// rule. (The ATEM counts otherwise, in fields: fieldOf below.) Splitting or
+// joining a quadrant renumbers the windows after it, so a camera is carried by
+// its place IN ITS QUADRANT instead (remapCameras):
 //   - the quadrants that did not change keep their cameras where they were;
 //   - a camera on a quadrant's large window goes to its top-left small one
 //     when it is split, and back when it is joined;
@@ -28,7 +30,9 @@
 //
 // Pure: no page, no browser. tools/test_multicam_layout.py runs it in node.
 
-export const MAX_CAMERAS = 5;            // the rig's mounts: PTS 1-5
+export const MAX_CAMERAS = 20;           // the highest PTS number (NUM_MOUNTS, shared/protocol.h)
+export const FIRST_CAMERAS = [1, 2, 3, 4, 5];   // the ones offered until the hub says which are here
+export const MAX_VIEWS = 4;              // multiviews of one switcher
 
 // The rig's multiview (the operator's screenshot, 2026-12-18), the default:
 //   - Preview and Program large across the top: never tracked, each repeats
@@ -69,6 +73,20 @@ export function windows(frameW, frameH, split) {
   });
   rects.sort((a, b) => a.y - b.y || a.x - b.x);
   return rects.map((r, index) => ({ index, ...r }));
+}
+
+// The ATEM's own number for a window: its field, four to a row from the top left
+// (firmware/shared/atem_tally.h); a large one has the first of its four.
+export const fieldOf = w => 4 * (2 * (w.quadrant >> 1) + (w.slot >> 1)) + 2 * (w.quadrant & 1) + (w.slot & 1);
+
+// { field: camera } as { window index: camera }.
+export function fromFields(split, byField) {
+  const out = {};
+  for (const w of windows(1920, 1080, split)) {
+    const cam = byField[fieldOf(w)];
+    if (cam) out[w.index] = cam;
+  }
+  return out;
 }
 
 // The cameras' windows after a layout change, each kept at its place in its
@@ -126,6 +144,8 @@ export class Config {
     // window index -> PTS camera, in this layout (see remapCameras for what a
     // layout change does to it). A window not in it is not looked at.
     this.cameras = { ...DEFAULT_CAMERAS };
+    this.by_hand = false;                // set here, and not to be changed from the hub
+    this.view = 0;                       // which of the switcher's multiviews is the picture
     this.inset_px = DEFAULT_INSET_PX;
     this.label_strip = 0;
     this.head_height = DEFAULT_HEAD_HEIGHT;
@@ -140,6 +160,8 @@ export class Config {
     return {
       split: this.split.map(Boolean),
       cameras: cams,
+      by_hand: this.by_hand,
+      view: this.view,
       inset_px: this.inset_px,
       label_strip: this.label_strip,
       head_height: this.head_height,
@@ -187,6 +209,12 @@ export class Config {
         cams[win] = cam;
       }
       this.cameras = cams;
+    }
+    if ('by_hand' in d) this.by_hand = d.by_hand === true;
+    if ('view' in d) {
+      const v = wholeNumber(d.view);
+      if (!(v >= 0 && v < MAX_VIEWS)) throw new Error(`no multiview ${d.view}`);
+      this.view = v;
     }
     for (const [key, lo, hi] of LIMITS) {
       if (!(key in d)) continue;

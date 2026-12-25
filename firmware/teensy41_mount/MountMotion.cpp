@@ -228,8 +228,8 @@ static constexpr float LIMIT_FIND_CURRENT_SCALE[4] = { 0.75f, 0.75f, 0.75f, 0.9f
 //
 //   Slider: SG_RESULT spans 0-500+ during motion → chip range 0-255 usable → divisor 1.
 //   Zoom:   divisor 5, and _applyStallThreshold() rounds, so the threshold
-//           only changes in steps of 5 — 78 to 82 all give the chip 16:
-//             user   80 → chip 16 → stall at SG <=  32   (the default)
+//           only changes in steps of 5 — 68 to 72 all give the chip 14:
+//             user   70 → chip 14 → stall at SG <=  28   (the default)
 //             user  250 → chip 50 → stall at SG <= 100   (most sensitive)
 //           This used to describe a divisor of 25 at 540 mA; neither was true.
 //   Tune SGTHRS_DIVISOR[3] if the effective chip range turns out wider or narrower.

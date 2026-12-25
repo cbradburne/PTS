@@ -406,7 +406,7 @@ assert "case CMD_NAMES_GET:" in act[:act.index("\n}\n")], \
     "a names request would count as client activity and hold off the quiet restart"
 assert "localStorage.setItem(lblKey" not in WEB and "function lblKey" not in WEB, \
     "the web app still keeps its own position names"
-assert "askNames(SHOWN_CAMS)" in WEB, "the web app no longer asks for its own cameras"
+assert "askNames(shownCams())" in WEB, "the web app no longer asks for its own cameras"
 print("\n4. hub: names handled before any mount; client AND display clears take the name;")
 print("   loaded at boot, ticked in the loop, and a request is not activity.")
 print("   web app: no names of its own; asks the hub for the cameras it shows")

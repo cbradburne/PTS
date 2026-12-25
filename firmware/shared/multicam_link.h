@@ -17,6 +17,14 @@
  * that camera releases it (multicam_hold.h): this page tells the tracker so,
  * and why.
  *
+ * And it tells the tracker where the cameras are in the multiview, so that nobody
+ * has to say it twice: the hub knows each camera's input at the switcher
+ * (locations.h), and the switcher says which input each window shows. What a
+ * switcher said last is kept in this browser, by its address: a hub that has just
+ * restarted has not heard from it yet, and a guess for those seconds would let go
+ * of everyone the tracker follows. Which location this computer is at is asked
+ * once and kept where the web app keeps it.
+ *
  * Each command says which page it comes from, by a number the page picks when
  * it opens. With two of these pages open, each with its own tracker, a camera
  * belongs to the one that took it, and one closing leaves the other's alone.
@@ -69,14 +77,15 @@ section{background:var(--surf);border:1px solid var(--border);border-radius:8px;
 .pill.bad{border-color:var(--red-lit);color:var(--red-lit);}
 .pill.warn{border-color:var(--yellow);color:var(--yellow);}
 .pill.go{background:var(--amber);border-color:var(--amber);color:#1a1200;}
-input{flex:1;min-width:0;font:13px var(--mono);color:var(--text);background:var(--bg);
+input,select{flex:1;min-width:0;font:13px var(--mono);color:var(--text);background:var(--bg);
   border:1px solid var(--border);border-radius:4px;padding:7px 8px;}
+select{flex:0 1 260px;font:inherit;}
 button{font:inherit;color:var(--text);background:var(--surf2);border:1px solid var(--border);
   border-radius:6px;padding:7px 14px;cursor:pointer;}
 button.primary{background:var(--blue);border-color:var(--blue-lit);color:#fff;}
 button.stop{background:var(--red);border-color:var(--red-lit);color:#fff;font-weight:700;
   letter-spacing:.06em;text-transform:uppercase;padding:12px 18px;width:100%;}
-button:focus-visible,input:focus-visible{outline:2px solid var(--blue-lit);outline-offset:2px;}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--blue-lit);outline-offset:2px;}
 .hint{color:var(--dim);font-size:12px;margin:8px 0 0;}
 .err{color:var(--red-lit);font-size:13px;margin:8px 0 0;}
 table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;}
@@ -111,6 +120,12 @@ ol li:first-child{border-top:0;}
     <p class="hint">The address of the tracker page: your own copy of it (docs/multicam/README.md in the PTS repository says how to host one). This browser keeps it. Keep this page open, in a window of its own: it carries the tracker's moves to the hub.</p>
   </section>
 
+  <section id="where" hidden>
+    <h2>Location</h2>
+    <div class="row"><select id="loc" aria-label="The location this computer is at"></select></div>
+    <p class="hint" id="where-says"></p>
+  </section>
+
   <section>
     <h2>Mounts</h2>
     <table>
@@ -130,15 +145,22 @@ ol li:first-child{border-top:0;}
 <script>
 'use strict';
 const PROTOCOL = 'pts-multicam-link', VERSION = 1;   // docs/multicam/link.js
-const NUM_MOUNTS = 5;
-const CMD_GET_CONFIG = 0x12, CMD_STATUS = 0x80, CMD_CONFIG_REPORT = 0x86;   // shared/protocol.h
+const NUM_MOUNTS = 20, HUB_SENTINEL = 0xFE;         // shared/protocol.h
+const CMD_GET_CONFIG = 0x12, CMD_STATUS = 0x80, CMD_CONFIG_REPORT = 0x86;
 const CMD_MC_TAKE = 0xB0, CMD_MC_LET_GO = 0xB1, CMD_MC_JOG = 0xB2, CMD_MC_RELEASED = 0xB3;
+const CMD_LOCATION = 0xB9, CMD_MULTIVIEW = 0xBA;
+const LOC_ASK = 0, LOC_MULTIVIEWS = 4, LOC_MAX = 4, LOC_FIXED = 19, ATEM_CONNECTED = 3;   // shared/locations.h
 const STOP_WORTH_MS = 750;         // after its last moving jog, a mount has stopped by itself
 const LATE_MS = 250;               // a jog this old when it gets here is out of date: dropped
 const TRACKER_SILENT_MS = 1000;    // no hello for this long: the tracker has gone
 const RECONNECT_MS = 1000;
 const BACKED_UP = 2048;            // bytes waiting in the socket: drop a jog, never queue it
+const WHERE_MS = 5000;             // the locations and multiviews are asked for this often
+const VIEWS_LATE_MS = 3000;        // a connected switcher's multiviews not heard for this long: it has none
+const VIEWS_KEPT = 8;              // switchers whose multiviews this browser keeps
 const KEY_ADDR = 'pts.multicam.trackerAddress';
+const KEY_PLACE = 'pts.location';           // the web app's own: a browser is at one location
+const KEY_VIEWS = 'pts.multicam.views';     // a switcher's address -> what its multiviews showed last
 const WINDOW_NAME = 'pts-multicam-tracker';
 
 function crc16(buf, s, e) {        // CRC-16/CCITT-FALSE, as shared/protocol.h
@@ -203,6 +225,55 @@ function packets(buf) {
   return out;
 }
 
+// A location, from CMD_LOCATION, or null.
+function readLocation(p) {
+  const a = 6 + p[5];                       // its settings, behind the switcher's name
+  if (p.length < 6 || p.length < a + LOC_FIXED || p[0] >= LOC_MAX) return null;
+  const words = (from, to) => new TextDecoder().decode(p.subarray(from, to));
+  const bytes = (from, n) => Array.from(p.subarray(from, from + n)), ip = bytes(a, 4);
+  return { no: p[0], there: p[1], saved: p[2] !== 0, state: p[3], switcher: words(6, a),
+           ip: ip.some(b => b) ? ip.join('.') : '', cams: bytes(a + 4, 5),
+           inputs: [9, 11, 13, 15, 17].map(k => (p[a + k] << 8) | p[a + k + 1]),
+           name: words(a + LOC_FIXED) || 'Location ' + (p[0] + 1) };
+}
+
+// One of the multiviews of a location's switcher, from CMD_MULTIVIEW, or null.
+// shows: the input in each of its 16 fields, four to a row; a large window's is
+// in the first of its four fields. layout: its quarters, bit 0 top left, 1 top
+// right, 2 and 3 below; a set bit is four small windows.
+function readMultiview(p) {
+  if (p.length < 36 || p[0] >= LOC_MAX || p[1] >= p[2]) return null;
+  const shows = [];
+  for (let f = 0; f < 16; f++) shows.push((p[4 + 2 * f] << 8) | p[5 + 2 * f]);
+  return { no: p[0], view: p[1], of: p[2], layout: p[3], shows };
+}
+
+// What a multiview usually shows, for as long as the switcher has not said:
+// preview and program large at the top, inputs 1 to 8 in two rows below them.
+const USUAL = { layout: 0x0C, shows: [0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8] };
+
+// A multiview as the tracker takes it: which quarters have four small windows,
+// and the field each camera of the location is in. An input in two windows
+// counts in the large one: there is more of the picture in it.
+function camsIn(view, loc) {
+  const split = [0, 1, 2, 3].map(q => (view.layout >> q & 1) === 1), cams = {};
+  const small = f => split[2 * (f >> 3) + (f >> 1 & 1)];
+  loc.cams.forEach((cam, i) => {
+    if (!cam || !loc.inputs[i]) return;
+    const fields = view.shows.map((input, f) => f).filter(f => view.shows[f] === loc.inputs[i]);
+    fields.sort((a, b) => small(a) - small(b) || a - b);
+    if (fields.length) cams[fields[0]] = cam;
+  });
+  return { split, cams };
+}
+
+// What this browser kept, or {}: it may be damaged, and the page must open anyway.
+function readKept(text) { try { return JSON.parse(text) || {}; } catch (e) { return {}; } }
+function readKeptViews(text) {
+  const whole = m => m && Number.isInteger(m.layout) && Array.isArray(m.shows) && m.shows.length === 16 && m.shows.every(Number.isInteger);
+  return Object.fromEntries(Object.entries(readKept(text)).filter(([, v]) => Array.isArray(v) && v.length && v.every(whole)));
+}
+
 // The tracker's site, from its address, or '' if the address cannot be the
 // tracker's: it must be https, or this computer's own address.
 function trackerOrigin(addr) {
@@ -228,7 +299,8 @@ function createLink({ openSocket, openWindow, store, now, wall = () => Date.now(
   const mounts = {};
   for (let i = 1; i <= NUM_MOUNTS; i++)
     mounts[i] = { pt: 0, sl: 0, heardAt: null, presets: null, asked: false, movedAt: null,
-                  jogs: 0, dropped: 0, late: 0, lateSaidAt: -Infinity, released: '' };
+                  jogs: 0, dropped: 0, late: 0, lateSaidAt: -Infinity, released: '', taken: false };
+  const at = readKept(store.get(KEY_PLACE)).at;
   const L = {
     mounts, id,
     ws: null, wsOpen: false, lastTry: -Infinity, seq: 0,
@@ -237,6 +309,11 @@ function createLink({ openSocket, openWindow, store, now, wall = () => Date.now(
     helloAt: -Infinity,     // its last hello
     trackerSaid: {},        // ... and what it said
     gone: true,             // no tracker answering
+    locations: {},          // number -> as the hub last said it
+    at: Number.isInteger(at) ? at : null,       // the location this computer is at
+    views: readKeptViews(store.get(KEY_VIEWS)), // address -> [{ layout, shows }], the newest last
+    arriving: { no: -1, views: [] },            // a switcher's multiviews, until the last of them is here
+    whereAskedAt: -Infinity, viewsOf: null, viewsSince: 0,
   };
   L.origin = trackerOrigin(L.address);
 
@@ -253,6 +330,8 @@ function createLink({ openSocket, openWindow, store, now, wall = () => Date.now(
       L.wsOpen = true;
       for (const m of Object.values(mounts)) m.asked = false;
       log('Connected to the hub');
+      L.viewsOf = null;
+      L.askWhere();
       changed();
     };
     ws.onclose = () => {
@@ -274,6 +353,8 @@ function createLink({ openSocket, openWindow, store, now, wall = () => Date.now(
 
   L.frame = buf => {
     for (const p of packets(buf)) {
+      if (p.cmd === CMD_LOCATION) L.heardLocation(readLocation(p.payload));
+      if (p.cmd === CMD_MULTIVIEW) L.heardMultiview(readMultiview(p.payload));
       const m = mounts[p.mount];
       if (!m) continue;
       if (p.cmd === CMD_STATUS && p.payload.length >= 4) {
@@ -298,10 +379,91 @@ function createLink({ openSocket, openWindow, store, now, wall = () => Date.now(
         if (m.released !== why) log(`PTS ${p.mount} released: ${why}`);
         m.released = why;
         m.movedAt = null;
+        m.taken = false;
         L.post({ pts: PROTOCOL, v: VERSION, type: 'release', cam: p.mount, why });
       }
     }
     changed();
+  };
+
+  // ---- where the cameras are ------------------------------------------------
+  // The location this computer is at; null if there are several and nobody has
+  // said, or the hub has not said them all yet.
+  L.location = () => {
+    const all = Object.values(L.locations);
+    if (!all.length || all.reduce((bits, l) => bits | 1 << l.no, 0) !== all[0].there) return null;
+    return L.locations[L.at] || (all.length === 1 ? all[0] : null);
+  };
+
+  L.choose = no => {
+    if (!L.locations[no]) return;
+    L.at = no;
+    store.set(KEY_PLACE, JSON.stringify({ at: no, cams: L.locations[no].cams }));
+    log('This computer is at: ' + L.locations[no].name);
+    L.askViews();
+    changed();
+  };
+
+  const askHub = (...op) => L.sendBytes(buildPkt(nextSeq(), HUB_SENTINEL, CMD_LOCATION, new Uint8Array(op)));
+  L.askWhere = () => {
+    L.whereAskedAt = now();
+    askHub(LOC_ASK);
+    L.askViews();
+  };
+  L.askViews = () => {
+    const loc = L.location();
+    if (!loc) return;
+    if (L.viewsOf !== loc.no) L.viewsSince = now();
+    L.viewsOf = loc.no;
+    askHub(LOC_MULTIVIEWS, loc.no);
+  };
+
+  L.heardLocation = l => {
+    if (!l) return;
+    L.locations[l.no] = l;
+    for (const no in L.locations) if (!(l.there >> no & 1)) delete L.locations[no];
+    for (const other of Object.values(L.locations)) other.there = l.there;
+    const loc = L.location();
+    if (loc && loc.no !== L.viewsOf) L.askViews();
+  };
+
+  // Kept only when all of a switcher's multiviews are here.
+  L.heardMultiview = v => {
+    const loc = v && L.locations[v.no];
+    if (!loc || !loc.ip) return;
+    if (v.view === 0 || L.arriving.no !== v.no) L.arriving = { no: v.no, views: [] };
+    const all = L.arriving.views;
+    all[v.view] = { layout: v.layout, shows: v.shows };
+    if (v.view !== v.of - 1 || all.filter(Boolean).length !== v.of) return;
+    L.arriving = { no: -1, views: [] };
+    if (JSON.stringify(L.views[loc.ip]) === JSON.stringify(all)) return;
+    delete L.views[loc.ip];
+    L.views[loc.ip] = all;
+    L.views = Object.fromEntries(Object.entries(L.views).slice(-VIEWS_KEPT));
+    store.set(KEY_VIEWS, JSON.stringify(L.views));
+    log(`${loc.name}: what the switcher's multiview${v.of === 1 ? ' shows' : 's show'} is here`);
+  };
+
+  // For the tracker: the cameras here, and where each is in the picture, one of
+  // views for each multiview. said: by the switcher, not the usual arrangement.
+  // null: nobody knows yet, and the tracker keeps the windows it has.
+  L.place = () => {
+    const loc = L.location();
+    if (!loc || !loc.saved) return null;
+    const said = loc.ip ? L.views[loc.ip] : null;
+    if (!said && loc.state === ATEM_CONNECTED && now() - L.viewsSince < VIEWS_LATE_MS) return null;
+    return { name: loc.name, cams: loc.cams.filter(c => c), said: !!said,
+             views: (said || [USUAL]).map(v => camsIn(v, loc)) };
+  };
+
+  L.whereText = () => {
+    const loc = L.location();
+    if (!loc) return 'At which location is this computer? The tracker takes that one\'s cameras.';
+    if (!loc.saved) return 'Nobody has said yet which camera is on which input of the switcher: Config, Mounts, in the PC app or the web app. Until then the windows set on the tracker\'s own page count.';
+    const from = L.views[loc.ip] ? 'what the multiviews of ' + (loc.switcher || loc.ip) + ' show'
+      : 'the usual multiview, inputs 1 to 8 in two rows along the bottom, ' +
+        (loc.ip ? 'until ' + loc.ip + ' has said what its own show' : 'as no switcher\'s address is set');
+    return 'The tracker knows its windows from here: each camera\'s input, and ' + from + '. Any window can be given to any camera by hand on its own page, under Layout.';
   };
 
   // ---- the tracker ----------------------------------------------------------
@@ -331,8 +493,8 @@ function createLink({ openSocket, openWindow, store, now, wall = () => Date.now(
   L.state = () => {
     const t = now(), out = {};
     for (const [cam, m] of Object.entries(mounts))
-      out[cam] = { pt: m.pt, presets: m.presets, heard: m.heardAt === null ? null : Math.round(t - m.heardAt) / 1000 };
-    return { pts: PROTOCOL, v: VERSION, type: 'state', hub: L.wsOpen, mounts: out };
+      if (m.heardAt !== null) out[cam] = { pt: m.pt, presets: m.presets, heard: Math.round(t - m.heardAt) / 1000 };
+    return { pts: PROTOCOL, v: VERSION, type: 'state', hub: L.wsOpen, mounts: out, place: L.place() };
   };
 
   L.post = msg => {
@@ -421,6 +583,7 @@ function createLink({ openSocket, openWindow, store, now, wall = () => Date.now(
     if (!isCam(cam)) return 'no such camera';
     if (!L.sendBytes(buildPkt(nextSeq(), cam, CMD_MC_TAKE, mcIdPayload(id)))) return 'the hub is not connected';
     mounts[cam].released = '';
+    mounts[cam].taken = true;
     log(`PTS ${cam}: taken by the tracker`);
     return '';
   };
@@ -428,15 +591,16 @@ function createLink({ openSocket, openWindow, store, now, wall = () => Date.now(
   L.letGo = cam => {
     if (!isCam(cam)) return 'no such camera';
     if (!L.sendBytes(buildPkt(nextSeq(), cam, CMD_MC_LET_GO, mcIdPayload(id)))) return 'the hub is not connected';
+    mounts[cam].taken = false;
     log(`PTS ${cam}: let go by the tracker`);
     return '';
   };
 
   // Every camera this page's tracker has, back to the hub (it has closed, or
-  // Stop all). Asked for all five: the hub lets go only of this page's own.
+  // Stop all).
   L.letGoAll = () => {
-    for (const cam of Object.keys(mounts))
-      L.sendBytes(buildPkt(nextSeq(), +cam, CMD_MC_LET_GO, mcIdPayload(id)));
+    for (const [cam, m] of Object.entries(mounts))
+      if (m.taken && L.sendBytes(buildPkt(nextSeq(), +cam, CMD_MC_LET_GO, mcIdPayload(id)))) m.taken = false;
   };
 
   // Stops for every mount the tracker set moving and that may be moving still.
@@ -477,6 +641,7 @@ function createLink({ openSocket, openWindow, store, now, wall = () => Date.now(
       else if (now() - L.helloAt > TRACKER_SILENT_MS) L.trackerGone('the tracker stopped answering', false);
     }
     if (!L.wsOpen && now() - L.lastTry >= RECONNECT_MS) L.connect();
+    if (L.wsOpen && now() - L.whereAskedAt >= WHERE_MS) L.askWhere();
     changed();
   };
 
@@ -523,10 +688,15 @@ function boot() {
     if (L.gone) { trk.textContent = L.tracker && !L.tracker.closed ? 'Tracker not answering' : 'Tracker not open'; trk.className = 'pill' + (L.tracker && !L.tracker.closed ? ' warn' : ''); }
     else if (said.armed) { trk.textContent = 'Tracker moving mounts'; trk.className = 'pill go'; }
     else { trk.textContent = 'Tracker linked · mounts still'; trk.className = 'pill ok'; }
+    drawWhere();
+    // This location's cameras, and any other one the tracker has something to say of.
+    const loc = L.location(), here = loc ? loc.cams.filter(c => c) : [1, 2, 3, 4, 5];
+    const cams = L.gone || !said.cams ? {} : said.cams;
+    const others = Object.keys(cams).map(Number).filter(c => L.mounts[c] && !here.includes(c));
     const t = performance.now(), body = $('mounts');
     body.textContent = '';
-    for (let i = 1; i <= NUM_MOUNTS; i++) {
-      const m = L.mounts[i], c = (!L.gone && said.cams && said.cams[i]) || null;
+    for (const i of here.concat(others)) {
+      const m = L.mounts[i], c = cams[i] || null;
       const tr = document.createElement('tr');
       const cam = document.createElement('td');
       cam.className = 'cam';
@@ -548,6 +718,22 @@ function boot() {
     for (const e of events) { const li = document.createElement('li'); li.textContent = e; ol.appendChild(li); }
   }
 
+  function drawWhere() {
+    const all = Object.values(L.locations), loc = L.location(), sel = $('loc');
+    $('where').hidden = !all.length;
+    sel.hidden = all.length < 2;
+    const key = JSON.stringify([all.map(l => [l.no, l.name]), loc && loc.no]);
+    if (sel.key !== key && document.activeElement !== sel) {
+      sel.key = key;
+      sel.textContent = '';
+      if (!loc) sel.add(new Option('Choose…', ''));
+      for (const l of all) sel.add(new Option(l.name, l.no));
+      sel.value = loc ? String(loc.no) : '';
+    }
+    $('where-says').textContent = L.whereText();
+  }
+
+  $('loc').addEventListener('change', () => { const no = $('loc').value; $('loc').blur(); if (no !== '') L.choose(+no); });
   $('addr').value = L.address;
   const showErr = msg => { $('addr-err').textContent = msg; $('addr-err').hidden = !msg; };
   $('addr').addEventListener('change', () => showErr(L.setAddress($('addr').value)));

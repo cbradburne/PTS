@@ -103,7 +103,7 @@
   <div class="wrap">
     <h2>The hub &amp; its console</h2>
     <p class="lead">A single ESP32-S3 hub runs the camera network: its own WiFi
-    access point, an ESP-NOW star to the five mounts, and simultaneous servers
+    access point, an ESP-NOW star to the mounts, and simultaneous servers
     for every kind of controller — TCP for the PC app, WebSocket for phones,
     OSC for show control, USB serial, and a UART link to a 7&Prime; touchscreen
     console.</p>
@@ -311,7 +311,7 @@
         <p>PyQt6 dark-theme controller: game-pad jogging with expo curves,
         position grid with live borders, look-at calibration wizard, computer-vision
         tracking (optical flow or YOLO) that drives pan/tilt while you ride the
-        slider, connection health diagnostics, and an OSC server of its own.</p></div>
+        slider, and connection health diagnostics.</p></div>
       <div class="card"><h4>Web app</h4>
         <p>Served from the hub's flash — join the hub's <code>PTS-</code> WiFi and
         it's just there. Full position recall, jog, speeds and look-at on any
@@ -331,8 +331,17 @@
     <figure class="shot" data-file="pc-app.png">
       <img src="assets/img/pc-app.png" alt="PC app screenshot"
            onerror="this.closest('figure').classList.add('missing')">
-      <figcaption>The PC app — five mounts, position grid, live state.</figcaption>
+      <figcaption>The PC app — five mounts, position grid, live state. Camera 2 is on
+      air, camera 4 on preview.</figcaption>
     </figure>
+
+    <h3>On air, on every screen</h3>
+    <p>The hub asks a Blackmagic ATEM on its network which cameras are in use, and every
+    screen shows it: a red border round the camera on air, a green one round the camera
+    on preview, and a red or green ring on the mount itself. A hall and its foyer can
+    share one hub, each with its own cameras and switcher; every PC, phone and display
+    shows the ones where it is.
+    <a href="manual/locations.html">On air &amp; locations</a></p>
   </div>
 </section>
 
@@ -387,11 +396,10 @@
 <section id="osc">
   <div class="wrap">
     <h2>OSC reference</h2>
-    <p class="lead">Two identical servers — one on the hub
-    (<code>192.168.4.1:9700</code>, no PC required), one in the PC app — accept
-    the same address space. Point Companion's <b>Generic:&nbsp;OSC</b> connection
-    at either. <code>N</code>&nbsp;= camera 1–5; slots and speeds are 1-based,
-    subjects 0-based.</p>
+    <p class="lead">The hub is the server (<code>192.168.4.1:9700</code>, no PC
+    required). Point Companion's <b>Generic:&nbsp;OSC</b> connection at it.
+    <code>N</code>&nbsp;= camera 1–20; slots and speeds are 1-based, subjects
+    0-based.</p>
 
     <table>
       <tr><th style="width:30%">Address</th><th style="width:22%">Arguments</th><th>Action</th></tr>
@@ -406,6 +414,7 @@
       <tr><td class="addr">/pts/cam/N/speed/sl</td><td>1–4</td><td>Active slider speed preset</td></tr>
       <tr><td class="addr">/pts/cam/N/subject</td><td>0–7</td><td>Select look-at subject — switches live during a move</td></tr>
       <tr><td class="addr">/pts/cam/N/lookat</td><td>0 | 1</td><td>Look-at slider move to min (0) or max (1) with the selected subject</td></tr>
+      <tr><td class="addr">/pts/onair/program</td><td>switcher inputs</td><td>What is on air, when the hub cannot ask the switcher itself; <code>/pts/onair/preview</code> likewise</td></tr>
     </table>
 
     <p style="color:var(--dim);font-size:14px">Hold-to-jog uses Companion's
@@ -432,8 +441,8 @@ cd pc_app && python3 -m pip install -r requirements.txt && python3 main.py
 <span class="c"># develop with zero hardware</span>
 python3 tools/mount_sim.py</pre>
 
-    <p>First bring-up is two taps per mount: hold its screen, pick
-    <b>CAM 1–5</b>, tap your hub, save. The hub learns each mount on first
+    <p>First bring-up is a few taps per mount: hold its screen, pick its
+    camera number, tap your hub, save. The hub learns each mount on first
     contact.</p>
 
     <h3>Hardware</h3>

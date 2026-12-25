@@ -1,23 +1,22 @@
 """
-Position label store — 5 mounts × 10 positions = 50 labels.
+Position label store — 10 labels for each camera number.
 
 Labels are in-memory only and reset to numeric defaults ("1"–"10") on every
 app launch.  They are not persisted to disk.
 """
 from __future__ import annotations
 
-NUM_MOUNTS    = 5
-NUM_POSITIONS = 10
+from comms.protocol import NUM_MOUNTS, NUM_POSITIONS
 
 
 class PositionStore:
     """
-    Holds per-slot labels for all 5 mounts (in-memory, session only).
+    Holds per-slot labels for every camera (in-memory, session only).
 
     Slot occupancy / coordinates live on the Teensy and are accessed via
     MountManager.state(mount_id).slot_occupied_mask and .slots[].
 
-    Access: store.get_label(mount_id, slot)  (mount_id: 1-5, slot: 0-9)
+    Access: store.get_label(mount_id, slot)  (mount_id: from 1, slot: 0-9)
     """
 
     def __init__(self):

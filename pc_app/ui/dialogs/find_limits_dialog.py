@@ -68,7 +68,7 @@ def _h_rule() -> QFrame:
 class FindLimitsDialog(QDialog):
 
     def __init__(self, mount_id: int, mount_manager: MountManager,
-                 axis: Axis, stall_threshold: int = 80, parent=None,
+                 axis: Axis, stall_threshold: int, parent=None,
                  find_speed: int | None = None):
         """`find_speed` in the Config tab's unit; None leaves the mount its own."""
         super().__init__(parent)

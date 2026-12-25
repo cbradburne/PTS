@@ -500,9 +500,9 @@ class CVWindow(QWidget):
         ctrl.addWidget(QLabel("Camera:"))
         self._mount_combo = QComboBox()
         self._mount_combo.setFixedWidth(150)
-        for mid in range(1, 6):
+        for mid in self._config.cams:
             self._mount_combo.addItem(self._config.mount_label(mid), mid)
-        self._mount_combo.setCurrentIndex(self._mount_id - 1)
+        self._mount_combo.setCurrentIndex(self._mount_combo.findData(self._mount_id))
         self._mount_combo.currentIndexChanged.connect(self._on_mount_changed)
         ctrl.addWidget(self._mount_combo)
 

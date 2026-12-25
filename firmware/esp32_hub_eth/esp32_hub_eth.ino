@@ -109,6 +109,7 @@
 #include "../shared/tx_queue.h"        // the frames waiting for our own radio, and their order
 #include "../shared/hub_types.h"
 #include "../shared/names.h"      // camera and position names, shared by every client
+#include "../shared/on_air.h"     // the locations, their switchers, the red and green borders
 #include <ESPmDNS.h>
 // sat_link.h first: it owns the hostname, and board_eth.h needs it to have been
 // defined by the time it is included.
@@ -135,6 +136,7 @@
 #include "../shared/net_rx_count.h"   // what arrives over the wire, for CMD_HUB_NET
 #include "../shared/ws_status_gate.h"  // STATUS to the web app: rate-limited, never lost
 #include "../shared/usb_tx_guard.h"    // the USB port starts sending again by itself
+#include "../shared/fw_esp_update.h"          // which firmware this is, for the health report
 #if ARDUINO_USB_MODE                   // hardware CDC: the port usb_tx_guard.h is about
 #pragma GCC diagnostic ignored "-Wvolatile"      // as the board library includes it
 #include "hal/usb_serial_jtag_ll.h"
@@ -275,6 +277,16 @@ static const IPAddress AP_SUBNET (255, 255, 255, 0);
 
 #include <Preferences.h>
 
+// Which of the two hubs this is, as tools/build.sh names them.  One source, so
+// one version number.
+#if HUB_WIRED
+#define HUB_FW_KIND  FW_KIND_HUBETH
+#define HUB_FW_NAME  "hubeth"
+#else
+#define HUB_FW_KIND  FW_KIND_HUB
+#define HUB_FW_NAME  "hub"
+#endif
+
 static uint8_t     _mount_mac[NUM_MOUNTS][6] = {};   // all-zero = unbound
 static Preferences _prefs;
 
@@ -294,22 +306,38 @@ static int8_t mount_table_find(const uint8_t mac[6]) {
     return -1;
 }
 
+// Cameras 1 to 5 are kept as every hub so far has kept them, and the rest under a
+// key of their own.  In one longer entry the pairings would be lost twice: here,
+// where the length is what says an entry is whole, and again in an older firmware
+// this hub may go back to.
+#define MOUNT_TABLE_FIRST  5
+
 static void mount_table_save() {
 #if DEMO_MODE
     return;   // demo builds must never persist their fake mounts (see DEMO_MODE)
 #else
     _prefs.begin("mounts", false);
-    _prefs.putBytes("table", _mount_mac, sizeof(_mount_mac));
+    _prefs.putBytes("table", _mount_mac, MOUNT_TABLE_FIRST * 6);
+    _prefs.putBytes("table6", _mount_mac[MOUNT_TABLE_FIRST],
+                    sizeof(_mount_mac) - MOUNT_TABLE_FIRST * 6);
     _prefs.end();
 #endif
 }
 
 static void mount_table_load() {
+    const size_t first = MOUNT_TABLE_FIRST * 6, rest = sizeof(_mount_mac) - first;
+    uint8_t     *more  = _mount_mac[MOUNT_TABLE_FIRST];
     _prefs.begin("mounts", false);   // r/w so a missing namespace is created quietly
-    size_t n = _prefs.getBytes("table", _mount_mac, sizeof(_mount_mac));
+    if (_prefs.getBytes("table", _mount_mac, first) != first)
+        memset(_mount_mac, 0, first);          // absent/short — start unbound
+    if (_prefs.getBytes("table6", more, rest) != rest)
+        memset(more, 0, rest);
     _prefs.end();
-    if (n != sizeof(_mount_mac))
-        memset(_mount_mac, 0, sizeof(_mount_mac));   // absent/short — start unbound
+    // Numbered again under an older firmware, a mount can be in both: the older
+    // one could only write the first.
+    for (int i = MOUNT_TABLE_FIRST; i < NUM_MOUNTS; i++)
+        if (mount_mac_valid(i) && mount_table_find(_mount_mac[i]) != i)
+            memset(_mount_mac[i], 0, 6);
 }
 
 // ---------------------------------------------------------------------------
@@ -412,18 +440,23 @@ static void bcast_mount_table();
 static void bcast_pair_conflict(uint8_t cam, const uint8_t *new_mac,
                                 const uint8_t *old_mac);
 
-// Push the paired-mount table (5 × MAC, zero = unbound) to the display board.
+// Push the paired-mount table (a MAC each, zero = unbound) to the display board.
 // Sent at boot, on every table change, and on DISP_MSG_GET_MOUNT_TABLE.
 static void disp_send_mount_table() {
-    uint8_t buf[NUM_MOUNTS * 6];
-    memcpy(buf, _mount_mac, sizeof(buf));
     disp_lock();
-    disp_uart_send(Serial1, DISP_MSG_MOUNT_TABLE, buf, sizeof(buf));
+    disp_uart_send(Serial1, DISP_MSG_MOUNT_TABLE, _mount_mac[0], DISP_MOUNT_TABLE_CAMS * 6);
+    for (int i = DISP_MOUNT_TABLE_CAMS; i < NUM_MOUNTS; i += DISP_MORE_MOUNTS_MAX) {
+        const int n = NUM_MOUNTS - i < DISP_MORE_MOUNTS_MAX ? NUM_MOUNTS - i : DISP_MORE_MOUNTS_MAX;
+        uint8_t   buf[1 + DISP_MORE_MOUNTS_MAX * 6];
+        buf[0] = (uint8_t)(i + 1);
+        memcpy(buf + 1, _mount_mac[i], (size_t)n * 6);
+        disp_uart_send(Serial1, DISP_MSG_MORE_MOUNTS, buf, (uint8_t)(1 + n * 6));
+    }
     disp_unlock();
     bcast_mount_table();                        // ...and to TCP / WS / USB clients
 }
 
-// Show (cam 1-5) or dismiss (cam 0) the pairing-conflict prompt on the display.
+// Show (cam from 1) or dismiss (cam 0) the pairing-conflict prompt on the display.
 static void disp_send_pair_conflict(uint8_t cam, const uint8_t *new_mac,
                                     const uint8_t *old_mac) {
     uint8_t buf[13] = {};
@@ -545,7 +578,7 @@ static volatile uint8_t  _espnow_fail_run[NUM_MOUNTS] = {};
 static volatile uint32_t _espnow_fail_total = 0;
 // Per-mount cumulative send failures.  health_check() sums only the mounts it
 // can currently hear: a mount that isn't powered fails every send forever, and
-// counting that as a fault flags a rig running fewer than five mounts unhealthy
+// counting that as a fault flags a rig with a mount switched off unhealthy
 // for as long as it runs.
 static volatile uint32_t _espnow_fail_cum[NUM_MOUNTS] = {};
 
@@ -624,8 +657,10 @@ static inline uint32_t espnow_in_flight() {
 #ifndef ESPNOW_TX_INFLIGHT_CAP
 #define ESPNOW_TX_INFLIGHT_CAP 1       // 0 restores the old behaviour exactly
 #endif
-// Deep enough for a broadcast to all five plus a burst behind it.
-#define ESPNOW_TX_QUEUE_DEPTH 16
+// Deep enough for two frames to every mount at once: a client that connects asks
+// for each one's state so.  Never fewer than one each, or an E-STOP to all of them
+// would push out its own.
+#define ESPNOW_TX_QUEUE_DEPTH (2 * NUM_MOUNTS)
 // The escape matters more than the bound. A frame held indefinitely is an
 // outage that starts now, traded for a leak that takes hours — so past this,
 // it goes regardless of how many are outstanding.
@@ -636,8 +671,9 @@ static inline uint32_t espnow_in_flight() {
 static TxQueue<ESPNOW_TX_QUEUE_DEPTH, PKT_BUF_SIZE + 4> _entx;
 // The mounts the radio refused a frame for in this pass, a bit each.  Asked
 // again microseconds later it says the same, so their frames wait for the next.
-static_assert(NUM_MOUNTS <= 8, "_entx_refused is a uint8_t bitmask");
-static uint8_t  _entx_refused  = 0;
+static_assert(NUM_MOUNTS <= 32, "_entx_refused and the multicam masks are uint32_t");
+static_assert(NUM_MOUNTS <= ESP_NOW_MAX_TOTAL_PEER_NUM, "the radio knows no more partners at a time");
+static uint32_t _entx_refused  = 0;
 static uint32_t _entx_deferred = 0;   // housekeeping held back THIS health window (see send_own_health)
 static uint32_t _entx_dropped  = 0;   // lost because the queue was full
 
@@ -780,7 +816,7 @@ static uint16_t _usb_diag_seq = 0;
 
 // Last known look-at move direction per mount (-1=none, 0=min/◀, 1=max/▶).
 // Set when any client sends CMD_START_LOOK_AT_MOVE; broadcast to all clients.
-static int8_t    _la_dir[NUM_MOUNTS];   // initialised to -1 in setup()
+static int8_t    _la_dir[NUM_MOUNTS];   // -1 in mount_unheard()
 static uint16_t  _la_dir_seq = 0;       // sequence counter for hub-injected CMD_LA_MOVE_DIR packets
 #define MOUNT_TIMEOUT_MS  MOUNT_PRESENCE_TIMEOUT_MS   // see shared/protocol.h
 
@@ -957,14 +993,15 @@ static inline bool mount_has_slider(int i) {
 static bool     _restart_block_logged = false;  // rate-limits the streak-exceeded log line
 
 // Per-mount live context cached from STATUS — consumed by the OSC server.
-static uint8_t  _mount_pt_preset[NUM_MOUNTS]  = {2, 2, 2, 2, 2};
-static uint8_t  _mount_sl_preset[NUM_MOUNTS]  = {2, 2, 2, 2, 2};
-static uint8_t  _mount_la_subject[NUM_MOUNTS] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+// What each is before a mount has said: mount_unheard().
+static uint8_t  _mount_pt_preset[NUM_MOUNTS];
+static uint8_t  _mount_sl_preset[NUM_MOUNTS];
+static uint8_t  _mount_la_subject[NUM_MOUNTS];
 // Slot state, cached for the OSC feedback.  It was previously forwarded
 // straight to the display and not retained — nothing else needed it.
 static uint16_t _mount_slot_occ[NUM_MOUNTS] = {};
 static uint16_t _mount_slot_at[NUM_MOUNTS]  = {};
-static uint8_t  _mount_target[NUM_MOUNTS]   = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+static uint8_t  _mount_target[NUM_MOUNTS];
 // Which mounts may be on their way to a position (shared/recall_guard.h).
 static RecallGuard _recall;
 
@@ -1419,7 +1456,7 @@ static void espnow_tx_pump(uint32_t now) {
         if (espnow_send_now(f.idx, f.data, f.len)) {
             _entx.sent(i);
         } else {
-            _entx_refused |= (uint8_t)(1u << f.idx);
+            _entx_refused |= 1UL << f.idx;
             _entx.refused(i);
         }
     }
@@ -1460,6 +1497,7 @@ static void espnow_send_if_present(int idx, const uint8_t *raw, uint16_t len) {
     // the jog cancelled it (2026-12-21).  tx_queue.h keeps them in order.
     const uint8_t cmd  = txq_cmd(raw);
     const uint8_t kind = cmd == CMD_E_STOP           ? TXQ_STOP
+                       : cmd == CMD_FW_DATA          ? TXQ_BULK
                        : cmd_is_client_activity(cmd) ? TXQ_OPERATOR
                                                      : TXQ_HOUSEKEEPING;
     if (kind == TXQ_HOUSEKEEPING && (espnow_tx_saturated() || _entx.next() >= 0))
@@ -2000,7 +2038,7 @@ static void send_net_report() {
     broadcast_to_all(raw, n);
 }
 
-// Called every loop.  Cheap: five compares.
+// Called every loop.  Cheap: a compare for each mount.
 static void mount_outage_poll(uint32_t now) {
     for (int i = 0; i < NUM_MOUNTS; i++) {
         uint32_t seen = _mount_last_seen[i];
@@ -2194,6 +2232,228 @@ static bool handle_names_cmd(const ParsedPacket &pkt) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// The locations (shared/locations.h), and the red and green borders on every screen
+// (shared/on_air.h)
+// ---------------------------------------------------------------------------
+// Each location's switcher is asked over the network, all of them through one socket:
+// what comes in counts for the switcher whose address it came from.  Where there is no
+// address, OSC says what is on air (osc_dispatch()).
+//
+// A mount hears it in the CMD_PING it gets every two seconds anyway, behind the time:
+// firmware from before this reads the time and stops, and so does its Teensy.  One
+// whose border changes gets a CMD_PING of its own at once.
+static int      _atem_fd      = -1;
+static uint32_t _atem_open_ms = 0;
+static uint8_t  _atem_ip[LOC_MAX][4] = {};       // whom each one talks to, all zero: nobody
+
+static void atem_send(uint8_t who, const uint8_t *p, uint16_t n) {
+    if (_atem_fd < 0) return;
+    struct sockaddr_in to = {};
+    to.sin_family = AF_INET;
+    to.sin_port   = htons(ATEM_PORT);
+    memcpy(&to.sin_addr.s_addr, _atem_ip[who], 4);
+    ::sendto(_atem_fd, p, n, MSG_DONTWAIT, (struct sockaddr *)&to, sizeof(to));
+}
+static AtemTally _atem[LOC_MAX] = { { 0, atem_send }, { 1, atem_send },
+                                    { 2, atem_send }, { 3, atem_send } };
+static OnAir _on_air;
+
+static void locations_load() {
+    char    key[] = "loc0";
+    uint8_t b[LOC_SETTINGS_MAX];
+    _prefs.begin("locations", false);    // r/w so a missing namespace is created quietly
+    const uint8_t there = _prefs.getUChar("there", 1);
+    for (uint8_t i = 0; i < LOC_MAX; i++, key[3]++) {
+        Location    &l = _on_air.loc[i];
+        const size_t n = _prefs.getBytesLength(key);
+        if (!(there & (1u << i))) l = Location();
+        else if (!n || n > sizeof(b) || _prefs.getBytes(key, b, n) != n
+                 || !l.unpack(b, (uint16_t)n)) l.first();
+    }
+    _prefs.end();
+}
+
+static void location_save(uint8_t i) {
+    char    key[] = "loc0";
+    uint8_t b[LOC_SETTINGS_MAX];
+    key[3] = (char)(key[3] + i);
+    _prefs.begin("locations", false);
+    _prefs.putUChar("there", _on_air.there());
+    if (_on_air.is(i)) _prefs.putBytes(key, b, _on_air.loc[i].pack(b));
+    else               _prefs.remove(key);
+    _prefs.end();
+}
+
+// To every location's switcher.  After a change too: one whose address is what it was
+// goes on undisturbed.
+static void switchers_open(uint32_t now) {
+    static const uint8_t NONE[4] = {};
+    for (uint8_t i = 0; i < LOC_MAX; i++) {
+        const bool     want = _on_air.is(i) && _on_air.loc[i].has_switcher() && _on_air.asks(i) == i;
+        const uint8_t *ip   = want ? _on_air.loc[i].ip : NONE;
+        if (want && _atem_fd < 0) {
+            _atem_open_ms = now;
+            _atem_fd      = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);   // on_air_poll() tries again
+            if (_atem_fd < 0) Serial.printf("[ONAIR] no socket for the switchers (errno %d)\n", errno);
+        }
+        if (memcmp(_atem_ip[i], ip, 4) == 0) continue;
+        memcpy(_atem_ip[i], ip, 4);
+        if (want) _atem[i].start(now, (uint16_t)esp_random());
+        else      _atem[i].stop();
+    }
+}
+
+// What came in over OSC.  Refused, it says so once, not at every cut.
+static void on_air_osc(bool taken) {
+    static bool said = false;
+    if (!taken && !said)
+        Serial.println("[OSC] on air: not taken, the hub asks the switcher itself");
+    said = !taken;
+}
+
+static void on_air_send(CmdType cmd, const uint8_t *p, uint8_t n) {
+    static uint16_t seq = 0;
+    uint8_t  b[PKT_BUF_SIZE + 4];
+    uint16_t len = build_packet(b, HUB_SENTINEL, ++seq, cmd, p, n);
+    broadcast_to_all(b, len);            // USB + TCP
+    _ws.binaryAll(b, (size_t)len);       // phones
+}
+
+// One location's settings, and whether its switcher answers.
+static void location_tell(uint8_t i) {
+    uint8_t p[LOC_REPORT_HEAD + ATEM_NAME_LEN + LOC_SETTINGS_MAX];
+    on_air_send(CMD_LOCATION, p, (uint8_t)_on_air.report(i, _atem, p));
+}
+
+static void locations_tell() {
+    for (uint8_t i = 0; i < LOC_MAX; i++) if (_on_air.is(i)) location_tell(i);
+}
+
+static void disp_send_locations() {
+    for (uint8_t i = 0; i < LOC_MAX; i++) {
+        if (!_on_air.is(i)) continue;
+        const Location &l = _on_air.loc[i];
+        uint8_t         p[2 + LOC_CAMS + LOC_NAME_LEN];
+        const uint8_t   n = (uint8_t)strlen(l.name);
+        p[0] = i;
+        p[1] = _on_air.there();
+        memcpy(p + 2, l.cam, LOC_CAMS);
+        memcpy(p + 2 + LOC_CAMS, l.name, n);
+        disp_lock();
+        disp_uart_send(Serial1, DISP_MSG_LOCATION, p, (uint8_t)(2 + LOC_CAMS + n));
+        disp_unlock();
+    }
+}
+
+// What location i's multiviews show and where, for the multicam tracker.
+static void multiviews_tell(uint8_t i) {
+    if (!_on_air.is(i) || !_on_air.loc[i].has_switcher()) return;
+    const AtemTally &a = _atem[_on_air.asks(i)];
+    for (uint8_t v = 0; v < a.multiviews(); v++) {
+        uint16_t shows[ATEM_FIELDS];
+        uint8_t  p[MULTIVIEW_LEN] = { i, v, a.multiviews(), a.multiview(v, shows) };
+        for (int f = 0; f < ATEM_FIELDS; f++) {
+            p[4 + 2 * f] = (uint8_t)(shows[f] >> 8);
+            p[5 + 2 * f] = (uint8_t)shows[f];
+        }
+        on_air_send(CMD_MULTIVIEW, p, sizeof(p));
+    }
+}
+
+static void ping_payload(uint8_t p[PING_MARKS_LEN]) {
+    write_be32(p, millis());
+    _on_air.marks.pack(p + 4);
+}
+
+// What a switcher says without being asked goes on at once: that it answers, or has
+// stopped answering, because the PC app's log is where that is looked for afterwards;
+// and, once it has finished saying it, what its multiviews show.
+static void switcher_news(uint8_t i, uint32_t now) {
+    static uint8_t  told_state[LOC_MAX] = {};    // ATEM_OFF
+    static bool     told_name[LOC_MAX]  = {};
+    static uint16_t told_views[LOC_MAX] = {}, seen_views[LOC_MAX] = {};
+    static uint32_t views_ms[LOC_MAX]   = {};
+    const AtemTally &a     = _atem[i];
+    const bool       name  = a.name()[0] != 0;
+    const uint16_t   views = a.multiview_news();
+    if (a.state() != told_state[i] || name != told_name[i]) {
+        told_state[i] = a.state();
+        told_name[i]  = name;
+        for (uint8_t k = i; k < LOC_MAX; k++)
+            if (_on_air.is(k) && _on_air.asks(k) == i) location_tell(k);
+    }
+    if (views != seen_views[i]) { seen_views[i] = views; views_ms[i] = now; }
+    if (views != told_views[i] && now - views_ms[i] >= 200UL) {
+        told_views[i] = views;
+        for (uint8_t k = i; k < LOC_MAX; k++)
+            if (_on_air.is(k) && _on_air.asks(k) == i) multiviews_tell(k);
+    }
+}
+
+// Every pass of the loop.
+static void on_air_poll(uint32_t now) {
+    if (_atem_fd >= 0) {
+        static uint8_t b[ATEM_PACKET_MAX];
+        for (int k = 0; k < 12; k++) {
+            struct sockaddr_in from = {};
+            socklen_t          size = sizeof(from);
+            const int n = ::recvfrom(_atem_fd, b, sizeof(b), MSG_DONTWAIT,
+                                     (struct sockaddr *)&from, &size);
+            if (n <= 0) break;
+            if (from.sin_port != htons(ATEM_PORT)) continue;
+            for (uint8_t i = 0; i < LOC_MAX; i++)
+                if (memcmp(_atem_ip[i], &from.sin_addr.s_addr, 4) == 0)
+                    _atem[i].on_packet(b, (uint16_t)n, now);
+        }
+    } else if (now - _atem_open_ms >= 10000UL) {
+        switchers_open(now);             // there was no socket free, if one is wanted
+    }
+    for (uint8_t i = 0; i < LOC_MAX; i++) {
+        _atem[i].poll(now);
+        switcher_news(i, now);
+    }
+
+    const OnAirMarks before = _on_air.marks;
+    if (!_on_air.step(now, _atem)) return;
+    uint8_t p[ONAIR_MARKS_LEN];
+    _on_air.marks.pack(p);
+    on_air_send(CMD_ON_AIR, p, sizeof(p));
+    disp_lock();
+    disp_uart_send(Serial1, DISP_MSG_ON_AIR, p, sizeof(p));
+    disp_unlock();
+    if (_on_air.marks.same(before)) return;
+    _last_client_cmd_ms = now;           // a show is on: no maintenance restart now
+    uint8_t ping[PING_MARKS_LEN];
+    ping_payload(ping);
+    for (int i = 0; i < NUM_MOUNTS; i++)
+        if (mount_is_active(i, now) && _on_air.marks.of(i + 1) != before.of(i + 1))
+            ui_send_to_mount(i + 1, CMD_PING, ping, sizeof(ping));
+}
+
+// Commands from any client.  Returns true if consumed.
+static bool handle_location_cmd(const ParsedPacket &pkt) {
+    if (pkt.cmd == CMD_ON_AIR || pkt.cmd == CMD_MULTIVIEW) return true;     // for the hub to say
+    if (pkt.cmd != CMD_LOCATION) return false;
+    const uint8_t op = pkt.payload_len     ? pkt.payload[0] : LOC_OP_ASK;
+    const uint8_t i  = pkt.payload_len > 1 ? pkt.payload[1] : 0;
+    if (op == LOC_OP_MULTIVIEWS) { multiviews_tell(i); return true; }
+    bool changed = false;
+    if (op == LOC_OP_SET && pkt.payload_len > 2)
+        changed = _on_air.set(i, pkt.payload + 2, (uint16_t)(pkt.payload_len - 2));
+    else if (op == LOC_OP_REMOVE)
+        changed = _on_air.remove(i);
+    else if (op == LOC_OP_TEST)
+        _on_air.test(i, millis());
+    if (changed) {
+        location_save(i);
+        switchers_open(millis());
+        disp_send_locations();
+    }
+    locations_tell();
+    return true;
+}
+
 // Hub-scoped pairing commands from any client (TCP / WebSocket / USB).  The hub
 // owns the mount table; these view / set / clear it and must NOT reach a mount.
 // Returns true if consumed (the caller then stops — does not forward).
@@ -2264,7 +2524,8 @@ struct DemoCam {
     uint8_t  subject;     // active look-at subject 0-7, 0xFF = none
     bool     at_max;      // look-at: slider parked at max (▶) end vs min (◀)
 };
-static DemoCam  _demo[NUM_MOUNTS];
+#define DEMO_MOUNTS 5
+static DemoCam  _demo[DEMO_MOUNTS];
 static uint32_t _demo_status_ms = 0;
 static uint16_t _demo_seq       = 0;
 
@@ -2273,7 +2534,7 @@ static void demo_init() {
     // rather than synthetic.  Bit 0 = slot 1.
     // Bit 0 = slot 1.  On the look-at camera these bits are stored SUBJECTS
     // (1-8) instead of positions, because that is what the row shows.
-    static const uint16_t MASKS[NUM_MOUNTS] = {
+    static const uint16_t MASKS[DEMO_MOUNTS] = {
         0x001F,   // cam 1: slots 1-5            (5)
         0x000F,   // cam 2: LOOK-AT — subjects 1-4 calibrated
         0x003F,   // cam 3: slots 1-6            (6)
@@ -2282,15 +2543,15 @@ static void demo_init() {
     };
     // Cam 2 runs in look-at mode: its row becomes 8 subject buttons plus ◀/▶,
     // so the look-at UI can be photographed too.  Needs a slider by definition.
-    static const bool LOOKAT[NUM_MOUNTS] = { false, true, false, false, false };
+    static const bool LOOKAT[DEMO_MOUNTS] = { false, true, false, false, false };
     // Mixed speeds — five identical dials look obviously synthetic in a photo.
     // Tapping a dial on any surface cycles these for real (CMD_SET_ACTIVE_PRESET).
-    static const uint8_t PT[NUM_MOUNTS] = { 2, 3, 1, 4, 2 };
-    static const uint8_t SL[NUM_MOUNTS] = { 3, 1, 2, 1, 4 };
+    static const uint8_t PT[DEMO_MOUNTS] = { 2, 3, 1, 4, 2 };
+    static const uint8_t SL[DEMO_MOUNTS] = { 3, 1, 2, 1, 4 };
     // Cam 4 has no slider, so its slider dial shows dormant on every surface —
     // a realistic mixed rig, and it lets that state be photographed.
-    static const bool HAS_SL[NUM_MOUNTS] = { true, true, true, false, true };
-    for (int i = 0; i < NUM_MOUNTS; i++) {
+    static const bool HAS_SL[DEMO_MOUNTS] = { true, true, true, false, true };
+    for (int i = 0; i < DEMO_MOUNTS; i++) {
         _demo[i].occupied   = MASKS[i];
         _demo[i].state      = STATE_IDLE;
         _demo[i].target     = 0xFF;
@@ -2316,9 +2577,9 @@ static void demo_init() {
 // the caller must not try to send it over ESP-NOW (there is nothing out there).
 static bool demo_consume_cmd(uint8_t mount_id, uint8_t cmd,
                              const uint8_t *payload, uint8_t plen) {
-    int lo = 0, hi = NUM_MOUNTS - 1;
-    if (mount_id >= 1 && mount_id <= NUM_MOUNTS) lo = hi = mount_id - 1;
-    else if (mount_id != MOUNT_BROADCAST)        return false;
+    int lo = 0, hi = DEMO_MOUNTS - 1;
+    if (mount_id >= 1 && mount_id <= DEMO_MOUNTS) lo = hi = mount_id - 1;
+    else if (mount_id != MOUNT_BROADCAST)         return false;
 
     for (int i = lo; i <= hi; i++) {
         DemoCam &d = _demo[i];
@@ -2395,7 +2656,7 @@ static bool demo_consume_cmd(uint8_t mount_id, uint8_t cmd,
 static void demo_tick() {
     uint32_t now = millis();
 
-    for (int i = 0; i < NUM_MOUNTS; i++) {
+    for (int i = 0; i < DEMO_MOUNTS; i++) {
         DemoCam &d = _demo[i];
         if (d.state == STATE_MOVING_TO_POS && (int32_t)(now - d.arrive_ms) >= 0) {
             d.at     = (uint16_t)(1u << d.target);   // arrived — UIs turn it green
@@ -2411,7 +2672,7 @@ static void demo_tick() {
     if (now - _demo_status_ms < 100) return;         // STATUS at 10 Hz
     _demo_status_ms = now;
 
-    for (int i = 0; i < NUM_MOUNTS; i++) {
+    for (int i = 0; i < DEMO_MOUNTS; i++) {
         DemoCam &d = _demo[i];
         uint8_t p[10] = {
             d.state,
@@ -2456,6 +2717,7 @@ static inline bool cmd_is_client_activity(uint8_t cmd) {
         case CMD_GET_SUBJECTS:
         case CMD_PING:
         case CMD_NAMES_GET:
+        case CMD_LOCATION:
             return false;      // polling, not activity
         default:
             return true;
@@ -2488,9 +2750,9 @@ static void mc_tell(uint8_t mount_id, uint8_t why, uint8_t src, uint16_t tracker
 
 static void multicam_note_cmd(uint8_t mount_id, uint8_t cmd, const uint8_t *payload,
                               uint8_t plen, uint8_t src) {
-    uint8_t gone = mc_from_operator(&_mc, mount_id, cmd, payload, plen, src, millis());
-    for (int i = 0; i < NUM_MOUNTS; i++) {
-        if (!(gone & (1u << i))) continue;
+    const uint32_t gone = mc_from_operator(&_mc, mount_id, cmd, payload, plen, src, millis());
+    for (int i = 0; gone && i < NUM_MOUNTS; i++) {
+        if (!(gone & (1UL << i))) continue;
         Serial.printf("[MULTICAM] PTS %d released: %s from %s\n", i + 1,
                       mc_why_text(_mc.why[i]), mc_src_text(src));
         mc_tell((uint8_t)(i + 1), _mc.why[i], _mc.src[i]);
@@ -2560,12 +2822,58 @@ static bool handle_multicam_cmd(const ParsedPacket &pkt, uint8_t src, uint32_t c
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// New firmware without a cable (shared/fw_update.h): for the hub itself, or on its
+// way to a mount's round screen or a satellite
+// ---------------------------------------------------------------------------
+static bool any_mount_moving() {
+    for (int i = 0; i < NUM_MOUNTS; i++)
+        if (mount_is_active(i, millis()) && _mount_last_state[i] != STATE_IDLE &&
+                _mount_last_state[i] != STATE_ERROR) return true;
+    return false;
+}
+
+static FwEsp _fw_esp([]() -> uint8_t { return FW_WHY_OK; },
+                     []() -> uint8_t { return any_mount_moving() ? FW_WHY_MOVING : FW_WHY_OK; },
+                     [](const uint8_t *p, uint8_t n) {
+    static uint16_t seq = 0;
+    uint8_t  b[PKT_BUF_SIZE + 4];
+    broadcast_to_all(b, build_packet(b, HUB_SENTINEL, ++seq, CMD_FW_STATE, p, n));
+});
+static FwUpdate _fw_update(_fw_esp, HUB_FW_KIND, AP_PASSWORD, "PTSFW1|" HUB_FW_NAME "|");
+
+// When a PC app was last heard, over USB or the network: whoever would send this hub
+// its next update.  Without it a new hub firmware goes back to the one before.
+static uint32_t _pc_heard_ms = 0;
+
+static void fw_route(const ParsedPacket &pkt) {
+    if (pkt.mount_id == HUB_SENTINEL) {
+        if (pkt.cmd == CMD_FW_CTRL) _fw_update.on_ctrl(pkt.payload, pkt.payload_len, millis());
+        else                        _fw_update.on_data(pkt.payload, pkt.payload_len, millis());
+        return;
+    }
+    uint8_t  raw[PKT_BUF_SIZE + 4];
+    uint16_t len = build_packet(raw, pkt.mount_id, pkt.seq, pkt.cmd, pkt.payload, pkt.payload_len);
+    if (pkt.mount_id >= 1 && pkt.mount_id <= NUM_MOUNTS) {
+        send_to_mount_routed(pkt.mount_id - 1, raw, len);
+        return;
+    }
+    // A satellite, by its place here.  Down its own link only: it cannot know which
+    // place it has.
+    const int i = (int)pkt.mount_id - SAT_ADDR_BASE - 1;
+    if (i < 0 || i >= MAX_SATELLITES || !_sat[i].active || !_sat[i].client.connected()) return;
+    const int fd = _sat[i].client.fd();
+    if (fd >= 0) ::send(fd, raw, len, MSG_DONTWAIT);
+}
+
 // src: where it came from, MC_SRC_ (shared/multicam_hold.h); ws_client: which
 // WebSocket client, 0 for none.
 static void forward_to_mounts(const ParsedPacket &pkt, uint8_t src, uint32_t ws_client) {
     if (cmd_is_client_activity(pkt.cmd)) _last_client_cmd_ms = millis();
+    if (pkt.cmd == CMD_FW_CTRL || pkt.cmd == CMD_FW_DATA) { fw_route(pkt); return; }
     if (handle_pairing_cmd(pkt)) return;   // hub-scoped pairing — handled here, not sent to mounts
     if (handle_names_cmd(pkt)) return;     // hub-scoped names — likewise
+    if (handle_location_cmd(pkt)) return;  // the locations and their switchers — likewise
     if (handle_multicam_cmd(pkt, src, ws_client)) return;  // the multicam tracker's own — likewise
     multicam_note_cmd(pkt.mount_id, pkt.cmd, pkt.payload, pkt.payload_len, src);
     rg_command(&_recall, pkt.mount_id, pkt.cmd, pkt.payload, pkt.payload_len, millis());
@@ -2852,15 +3160,21 @@ static void dispatch_disp_msg(uint8_t type, uint8_t len, const uint8_t *d) {
         // a screen that booted after the satellites would show "SAT 2" until
         // one of them happened to reconnect.
         disp_send_sat_names();
+        // ...how many are connected, which it is otherwise told only when that changes...
+        disp_update_clients(_tcp_count, _ws_count);
+        disp_send_locations();              // ...and the locations
         return;
     }
     if (type == DISP_MSG_HEALTH && len >= 24) {
         // Display's health record — wrap into a CMD_HEALTH packet (sender
-        // sentinel 0xFD) and forward to the PC over Serial only.
+        // sentinel 0xFD), whole: which firmware it runs comes after the 24.
+        // To the PC app however it is connected.  This went out over USB only,
+        // so on the network, where the wired hub's PC is, the display had no
+        // line in the log at all.
         uint8_t buf[PKT_BUF_SIZE + 4];
         uint16_t n = build_packet(buf, 0xFD /*display sentinel*/, ++_usb_diag_seq,
-                                  CMD_HEALTH, d, 24);
-        serial_write_frame(buf, n);
+                                  CMD_HEALTH, d, len);
+        broadcast_to_all(buf, n);
         return;
     }
 
@@ -3160,8 +3474,10 @@ static void send_own_health(bool anomaly) {
                       ((uint32_t)(_entx_dropped  > 255 ? 255 : _entx_dropped)  << 16) |
                       ((uint32_t)(lk > 255 ? 255 : lk) << 8) |
                       (_ghost_rx_drops > 255 ? 255UL : (uint32_t)_ghost_rx_drops);
+    const FwInfo fw = fw_info_now(HUB_FW_KIND, FW_VERSION_HUB, FW_BUILT,
+                                  _fw_esp.flags(_fw_update.on_trial()));
     uint8_t buf[PKT_BUF_SIZE + 4];
-    uint16_t n = build_health(buf, 0xFE /*hub sentinel*/, ++_usb_diag_seq, &h);
+    uint16_t n = build_health_fw(buf, 0xFE /*hub sentinel*/, ++_usb_diag_seq, &h, &fw);
     // To all clients, not only Serial.  This carries uptime, heap, loop time
     // and the reset reason — the only view of whether the hub is healthy or
     // has just rebooted.  Sending it over USB alone meant that running the PC
@@ -3368,7 +3684,7 @@ static WiFiUDP  _osc_udp;
 static int16_t  _osc_jog[NUM_MOUNTS][4]    = {};
 static uint32_t _osc_jog_until[NUM_MOUNTS] = {};   // 0 = no active OSC jog
 static uint32_t _osc_last_stream_ms        = 0;
-static int8_t   _osc_subject_sel[NUM_MOUNTS] = {-1, -1, -1, -1, -1};
+static int8_t   _osc_subject_sel[NUM_MOUNTS];      // -1 = none, see mount_unheard()
 
 // ---------------------------------------------------------------------------
 // OSC feedback  —  reply to whoever last commanded us
@@ -3479,8 +3795,9 @@ static uint8_t  _fb_pt[NUM_MOUNTS]       = {};
 static uint8_t  _fb_sl[NUM_MOUNTS]       = {};
 static uint8_t  _fb_recording[NUM_MOUNTS] = {};
 static uint8_t  _fb_lamode[NUM_MOUNTS]   = {};
-static int8_t   _fb_lasubj[NUM_MOUNTS]   = { -1, -1, -1, -1, -1 };
+static int8_t   _fb_lasubj[NUM_MOUNTS];            // -1 = none, see mount_unheard()
 static uint8_t  _fb_calib[NUM_MOUNTS]    = {};
+static uint8_t  _fb_onair[NUM_MOUNTS]    = {};
 // The last calibration prompt, which the hub forwarded to the display board
 // without keeping.  Held here so it can be published, and stamped so it can be
 // let go of again: an outcome is worth showing, and worth showing for a while
@@ -3583,6 +3900,13 @@ static void osc_feedback_mount(int i, bool force) {
         snprintf(a, sizeof(a), "/pts/cam/%d/recording", i + 1); osc_send_int(a, rec);
     }
 
+    // What the switcher does with this camera, as every screen shows it: 0, 1 on
+    // preview, 2 on air.
+    uint8_t onair = _on_air.marks.of((uint8_t)(i + 1));
+    if (all || onair != _fb_onair[i]) {
+        snprintf(a, sizeof(a), "/pts/cam/%d/onair", i + 1); osc_send_int(a, onair);
+    }
+
     // ── Look-at, so a surface can lay itself out correctly ──────────────────
     // Which mode a mount is in decides what buttons 9 and 10 MEAN: two stored
     // positions, or the ◀/▶ ends of the rail.  Without this a Companion page
@@ -3622,6 +3946,7 @@ static void osc_feedback_mount(int i, bool force) {
     _fb_state[i] = st; _fb_active[i] = act; _fb_target[i] = tgt;
     _fb_pt[i] = pt; _fb_sl[i] = sl; _fb_recording[i] = rec;
     _fb_lamode[i] = lamode; _fb_lasubj[i] = lasubj; _fb_calib[i] = calib;
+    _fb_onair[i] = onair;
     _fb_valid[i] = true;
 }
 
@@ -3633,7 +3958,7 @@ static uint32_t _osc_report_ms = 0;
 static void osc_feedback_poll(uint32_t now) {
     if (!_osc_peer_port) return;
 
-    // A full send is five mounts x ~fifteen addresses = 75 UDP packets, and
+    // A full send of five mounts x ~fifteen addresses is 75 UDP packets, and
     // doing them all in one pass measured as a 42 ms 'osc' section on the rig —
     // 84% of the worst loop pass, and the largest single thing in the loop.
     //
@@ -3646,7 +3971,10 @@ static void osc_feedback_poll(uint32_t now) {
     // compares before it sends, so a rig at rest costs nothing.
     if (now - _fb_last_full_ms >= OSC_FB_FULL_MS) {
         _fb_last_full_ms = now;
-        for (int i = 0; i < NUM_MOUNTS; i++) _fb_valid[i] = false;
+        // Those there are: a number no mount has is sent once, to a surface that is
+        // new or asks, and not again every five seconds.
+        for (int i = 0; i < NUM_MOUNTS; i++)
+            if (mount_mac_valid(i)) _fb_valid[i] = false;
     }
     for (int i = 0; i < NUM_MOUNTS; i++)
         if (_fb_valid[i]) osc_feedback_mount(i, false);
@@ -3761,6 +4089,20 @@ static void osc_dispatch(const char *addr, const int32_t *a, const float *af,
     if (nt == 2 && strcmp(tok[1], "refresh") == 0) {
         Serial.println("[OSC] refresh — full state requested");
         for (int i = 0; i < NUM_MOUNTS; i++) _fb_valid[i] = false;
+        return;
+    }
+
+    // /pts/onair/program and /pts/onair/preview: the numbers of all the switcher's
+    // inputs that are on it, none for nobody.  Which camera that is, is a setting of the
+    // location: the first, or /pts/onair/N/program for location N.
+    if ((nt == 3 || nt == 4) && strcmp(tok[1], "onair") == 0) {
+        const char *side = tok[nt - 1];
+        const int   loc  = nt == 4 ? atoi(tok[2]) : 1;
+        const bool  pgm  = strcmp(side, "program") == 0;
+        if (loc < 1 || loc > LOC_MAX || (!pgm && strcmp(side, "preview") != 0)) return;
+        int in[8];
+        for (int k = 0; k < argc; k++) in[k] = (int)a[k];
+        on_air_osc(_on_air.osc_inputs((uint8_t)(loc - 1), pgm, in, argc));
         return;
     }
 
@@ -4034,6 +4376,11 @@ static void osc_dispatch(const char *addr, const int32_t *a, const float *af,
         send_osc_cam_event((uint8_t)mid, 4, mode);
         ui_send_to_mount((uint8_t)mid, CMD_CAM_CONTROL, R, sizeof(R), MC_SRC_OSC);
 
+    } else if (strcmp(verb, "onair") == 0 && argc >= 1) {
+        // /pts/cam/N/onair 0|1|2: off, on preview, on air.  The borders on every
+        // screen; nothing goes to the camera (that is /tally, a lamp's brightness).
+        on_air_osc(_on_air.osc_camera((uint8_t)mid, (int)a[0]));
+
     } else if (strcmp(verb, "refresh") == 0) {
         _fb_valid[idx] = false;                 // this mount only
     } else if (strcmp(verb, "lookat") == 0 && argc >= 1) {
@@ -4149,6 +4496,18 @@ static void osc_poll() {
 // Setup
 // ---------------------------------------------------------------------------
 
+// What is known of every mount before it has said anything, where that is not zero.
+static void mount_unheard() {
+    memset(_la_dir,           -1,   sizeof(_la_dir));
+    memset(_mount_last_state, 0xFF, sizeof(_mount_last_state));
+    memset(_mount_pt_preset,  2,    sizeof(_mount_pt_preset));
+    memset(_mount_sl_preset,  2,    sizeof(_mount_sl_preset));
+    memset(_mount_la_subject, 0xFF, sizeof(_mount_la_subject));
+    memset(_mount_target,     0xFF, sizeof(_mount_target));
+    memset(_osc_subject_sel,  -1,   sizeof(_osc_subject_sel));
+    memset(_fb_lasubj,        -1,   sizeof(_fb_lasubj));
+}
+
 void setup() {
     // The HWCDC default TX ring is a few hundred bytes — about eight of our
     // frames — and serial_write_frame() DROPS anything that will not fit right
@@ -4193,14 +4552,14 @@ void setup() {
 #endif
 
     pkt_parser_init(&_serial_parser);
-    memset(_la_dir, -1, sizeof(_la_dir));
-    memset(_mount_last_state, 0xFF, sizeof(_mount_last_state));
+    mount_unheard();
     _reset_reason = (uint8_t)esp_reset_reason();   // why this boot happened
     // RTC_NOINIT memory is undefined after power-on/brownout and only
     // meaningful across software resets — zero the self-restart streak on any
     // non-software boot.
     if (esp_reset_reason() != ESP_RST_SW) _self_restart_streak = 0;
-    Serial.println("\n=== PTS Camera Mount Hub (ESP32-S3-ETH) ===");
+    Serial.println("\n=== PTS Camera Mount Hub ===");
+    Serial.println(FW_MARK(HUB_FW_NAME, FW_VERSION_HUB));
     _disp_mux = xSemaphoreCreateMutex();
     Serial.printf("Reset reason: %d  (self-restart streak: %lu)\n",
                   (int)_reset_reason, (unsigned long)_self_restart_streak);
@@ -4253,6 +4612,7 @@ void setup() {
     // Unbound slots pair automatically on first contact (mount_table_observe).
     mount_table_load();
     names_load();
+    locations_load();
     // Before the first loop pass, so the first osc_feedback_poll() already has
     // somewhere to send.  _fb_valid[] starts false, so the restored peer gets
     // the same paced full send a newly-met one does.
@@ -4277,7 +4637,7 @@ void setup() {
             Serial.printf("WARNING: failed to add peer %d\n", i + 1);
     }
     disp_send_mount_table();   // seed the display's Mounts panel (it also
-                               // requests this itself when it boots later)
+    disp_send_locations();     // requests these itself when it boots later)
 
 #if DEMO_MODE
     demo_init();   // invent five mounts (after the queue exists)
@@ -4348,6 +4708,9 @@ void setup() {
     Serial.printf("OSC control : UDP %d  (/pts/... — see docs/companion.md)\n",
                   OSC_PORT);
 
+    // --- The switcher, for the red and green borders ---
+    switchers_open(millis());
+
     // --- HTTP / WebSocket ---
     _ws.onEvent(on_ws_event);
     _http_server.addHandler(&_ws);
@@ -4408,19 +4771,17 @@ void setup() {
     };
     esp_task_wdt_reconfigure(&twdt_cfg);
     esp_task_wdt_add(NULL);
+
+    _fw_update.start(_fw_esp.first_run(), millis());
 }
 
 void send_heartbeat() {
     // Send a proper CMD_PING to every mount individually.
     // esp_now_send(NULL,...) is unreliable in ESP-IDF v5 — always use
     // explicit peer MACs via ui_send_to_mount so the packets are delivered.
-    uint8_t payload[4];
-    uint32_t ts = (uint32_t)millis();
-    payload[0] = (ts >> 24) & 0xFF;
-    payload[1] = (ts >> 16) & 0xFF;
-    payload[2] = (ts >>  8) & 0xFF;
-    payload[3] =  ts        & 0xFF;
-    ui_send_to_mount(MOUNT_BROADCAST, CMD_PING, payload, 4);
+    uint8_t payload[PING_MARKS_LEN];
+    ping_payload(payload);
+    ui_send_to_mount(MOUNT_BROADCAST, CMD_PING, payload, sizeof(payload));
 }
 
 // ---------------------------------------------------------------------------
@@ -4812,6 +5173,7 @@ void loop() {
                 tcp_count(_tcp_opened);
                 for (int k = 0; k < 4; k++) _tcp_last_ip[k] = from[k];
                 Serial.printf("TCP client %d connected\n", i + 1);
+                _on_air.again(now);
                 break;
             }
         }
@@ -4953,7 +5315,7 @@ void loop() {
                         if ((hpk.cmd == CMD_HEALTH &&
                              hpk.payload_len >= 1 &&
                              hpk.payload[0] == HEALTH_NODE_SATELLITE) ||
-                            hpk.cmd == CMD_SAT_DOWNLINK) {
+                            hpk.cmd == CMD_SAT_DOWNLINK || hpk.cmd == CMD_FW_STATE) {
                             uint8_t  sb[PKT_BUF_SIZE + 4];
                             uint16_t sn = build_packet(sb,
                                                        (uint8_t)(SAT_ADDR_BASE + i + 1),
@@ -5015,7 +5377,7 @@ void loop() {
     MARK(SEC_SAT);
 
     // ---- Mount outage accounting ----
-    // Every loop: five compares, and the transition is what carries the number.
+    // Every loop: a compare for each mount, and the transition is what carries the number.
     mount_outage_poll(now);
     // Resent slowly as well, so an app that connected mid-session converges,
     // and so a mount that is STILL down keeps a live total rather than a stale
@@ -5028,6 +5390,7 @@ void loop() {
 
     // ---- OSC control (Companion / QLab) → mounts ----
     osc_poll();
+    on_air_poll(millis());       // not now: a test begun earlier in this pass is newer
     osc_feedback_poll(now);
 
     MARK(SEC_OSC);
@@ -5052,6 +5415,7 @@ void loop() {
             ParsedPacket pkt;
             if (pkt_feed(&_slots[i].parser, _slots[i].client.read(), &pkt)) {
                 _usb_rx_pkts++;
+                _pc_heard_ms = millis();
                 forward_to_mounts(pkt, MC_SRC_PC);
             }
         }
@@ -5065,6 +5429,7 @@ void loop() {
         ParsedPacket pkt;
         if (pkt_feed(&_serial_parser, (uint8_t)Serial.read(), &pkt)) {
             _usb_rx_pkts++;                     // diag: complete packets framed from the PC
+            _pc_heard_ms = millis();
             if (pkt.cmd == CMD_HUB_REINIT_ESPNOW) {
                 _espnow_need_full_reinit = true;  // hub-targeted; actioned in loop(), not forwarded
             } else if (pkt.cmd == CMD_HUB_RESTART) {
@@ -5128,6 +5493,8 @@ void loop() {
         }
         _relay_dropped = _relay_queued = 0;
     }
+
+    _fw_update.poll(millis(), _pc_heard_ms && clock_age_ms(millis(), _pc_heard_ms) < 15000UL);
 
     MARK(SEC_USB);
 
@@ -5379,9 +5746,9 @@ void loop() {
 
     // ---- CV Track's claim on a camera, lapsed: the PC app stopped saying ----
     {
-        const uint8_t gone = mc_cv_expire(&_mc, now);
-        for (int i = 0; i < NUM_MOUNTS; i++)
-            if (gone & (1u << i))
+        const uint32_t gone = mc_cv_expire(&_mc, now);
+        for (int i = 0; gone && i < NUM_MOUNTS; i++)
+            if (gone & (1UL << i))
                 Serial.printf("[MULTICAM] PTS %d: no word from CV Track on the PC app for %d s:"
                               " the tracker may take it\n", i + 1, MC_PC_TRACK_LEASE_MS / 1000);
     }
@@ -5394,6 +5761,7 @@ void loop() {
     // date at once (same as a TCP connect).
     if (_ws_connects != _ws_connects_seen) {
         _ws_connects_seen = _ws_connects;
+        _on_air.again(now);
         for (int i = 0; i < NUM_MOUNTS; i++) {
             if (_mount_last_seen[i] == 0) continue;
             if (_cam_health_len[i])

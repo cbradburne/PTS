@@ -379,6 +379,7 @@ def window():
     w._grid, w._dispatcher = Rec("grid", log), Rec("dispatcher", log)
     w._status_label, w._conn_label = Rec("status", log), Rec("conn", log)
     w._cam_containers = {i: Rec("cont", log) for i in range(1, 6)}
+    w._cam_btns = dict.fromkeys(range(1, 6))
     w._run_mode = True
     w._run_states = {i: {'active': False, 'slots': [], 'target_idx': 0, 'goto_ignore': 0}
                      for i in range(1, 6)}

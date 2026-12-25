@@ -53,6 +53,8 @@ from comms.protocol import Axis
 print("1. which way the threshold goes:")
 from config.mount_config import load_config
 from ui.dialogs.config_dialog import ConfigDialog
+from comms.bridge import Bridge          # never connected: no port is opened
+from comms.locations import Known
 
 
 class _Any:
@@ -78,8 +80,8 @@ class _MM(QObject):
     def __getattr__(self, n): return _Any()
 
 
-mm = _MM(); mm.mount_route = [0] * 5
-DLG = ConfigDialog(load_config(), mm, _MM())
+mm = _MM(); mm.mount_route = [0] * 5; mm.locations = Known()
+DLG = ConfigDialog(load_config(), mm, Bridge())
 app.processEvents()
 
 sg_zoom   = getattr(DLG, "_m1_sg_zoom")
@@ -214,6 +216,8 @@ class _Win:
     _config = _Cfg()
     _status_label = _Label()
     _mm = _Mounts()
+    _cam_btns = {1: None}                      # the cameras shown here
+    _say_limits = mw.MainWindow._say_limits
 
 
 saved = []

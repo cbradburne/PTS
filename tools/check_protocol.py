@@ -170,6 +170,8 @@ SCALAR_MAP = {
     "MOUNT_WEV_WIFI_OFF":            ("MOUNT_WEV_WIFI_OFF", True),
     "HEALTH_BRIDGE_TAIL_LEN":        ("HEALTH_BRIDGE_TAIL_LEN", True),
     "HEALTH_PACE_OFF":               ("HEALTH_PACE_OFF", True),
+    # Which firmware a board runs, at the end of its health report (fw_info.h).
+    "HEALTH_FW_LEN":                 ("HEALTH_FW_LEN", True),
     # The camera part of the tail: the PC names each failure code the mount sends.
     "CAM_FAIL_NOT_CONNECTED":        ("CAM_FAIL_NOT_CONNECTED", True),
     "CAM_FAIL_TIMEOUT":              ("CAM_FAIL_TIMEOUT", True),
@@ -239,6 +241,8 @@ SCALAR_MAP = {
     "FIND_SPEED_ZOOM_DEFAULT":       ("FIND_SPEED_ZOOM_DEFAULT", True),
     "FIND_SPEED_ZOOM_MIN":           ("FIND_SPEED_ZOOM_MIN", True),
     "FIND_SPEED_ZOOM_MAX":           ("FIND_SPEED_ZOOM_MAX", True),
+    "STALL_THRESHOLD_SLIDER_DEFAULT": ("STALL_THRESHOLD_SLIDER_DEFAULT", True),
+    "STALL_THRESHOLD_ZOOM_DEFAULT":  ("STALL_THRESHOLD_ZOOM_DEFAULT", True),
     "LIMIT_LEG_NOT_RUN":             ("LIMIT_LEG_NOT_RUN", True),
     "LIMIT_LEG_STALL":               ("LIMIT_LEG_STALL", True),
     "LIMIT_LEG_CAP":                 ("LIMIT_LEG_CAP", True),

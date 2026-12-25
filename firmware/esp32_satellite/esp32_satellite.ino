@@ -88,6 +88,7 @@
 #include "../shared/web_app.h"   // the page itself — shared, never copied
 #include "../shared/ws_status_gate.h"  // STATUS to the phones: rate-limited, never lost
 #include "../shared/link_retry.h"      // the wait between connects, safe across the clock wrap
+#include "../shared/fw_esp_update.h"          // which firmware this is, for the health report
 
 // ---------------------------------------------------------------------------
 // Identity
@@ -135,6 +136,10 @@ static char AP_SSID[5 + HUB_NAME_MAX];      // composed at boot, see SAT_NAME
 // build below rather than being cut short out on a pole.
 //
 //   SAT_NAME="Concert_Hall" tools/build.sh flash sat
+//
+// Said once is enough.  The satellite keeps its name and its channel, and firmware
+// built without them leaves both as they were: a wireless update is one file for
+// every satellite.
 //
 // Keeping it in the environment leaves no diff behind when you flash three
 // satellites in a row.  Uncommenting the line below works too and OVERRIDES the
@@ -185,8 +190,13 @@ static char AP_SSID[5 + HUB_NAME_MAX];      // composed at boot, see SAT_NAME
   #define DIAG_PRINTF(...)  ((void)0)
 #endif
 
-#ifndef AP_CHANNEL
-#define AP_CHANNEL      11
+#ifdef AP_CHANNEL
+static uint8_t _ap_channel = AP_CHANNEL;      // SAT_CH=1 tools/build.sh flash sat
+#define AP_CHANNEL_GIVEN  1
+#undef AP_CHANNEL
+#else
+static uint8_t _ap_channel = 11;              // or the one it was last given, see setup()
+#define AP_CHANNEL_GIVEN  0
 #endif
 
 static Preferences _prefs;
@@ -545,6 +555,7 @@ struct MountPeer {
     bool     used;
 };
 static MountPeer _peer[NUM_MOUNTS];      // indexed by mount_id - 1
+static_assert(NUM_MOUNTS <= ESP_NOW_MAX_TOTAL_PEER_NUM, "the radio knows no more partners at a time");
 #define PEER_STALE_MS  60000UL
 
 static void peer_forget_stale(uint32_t now) {
@@ -585,10 +596,15 @@ static void peer_learn(uint8_t mount_id, const uint8_t *mac, uint32_t now) {
     bool changed = !p.used || memcmp(p.mac, mac, 6) != 0;
     if (changed) {
         if (p.used) esp_now_del_peer(p.mac);
+        // Numbered again on its own screen, it is still known here by its old number.
+        // Left to go stale there, a minute later it would take the radio's only entry
+        // for this mount with it, and nothing would put that back.
+        for (int i = 0; i < NUM_MOUNTS; i++)
+            if (_peer[i].used && memcmp(_peer[i].mac, mac, 6) == 0) _peer[i].used = false;
         memcpy(p.mac, mac, 6);
         esp_now_peer_info_t info = {};
         memcpy(info.peer_addr, mac, 6);
-        info.channel = AP_CHANNEL;
+        info.channel = _ap_channel;
         info.ifidx   = WIFI_IF_AP;      // we serve mounts on our OWN AP
         info.encrypt = false;
         esp_now_add_peer(&info);
@@ -818,6 +834,7 @@ static void drain_espnow_to_uplink(uint32_t now) {
     RxItem it;
     while (xQueueReceive(_rx_q, &it, 0) == pdTRUE) {
         peer_learn(frame_mount_id(it.data, it.len), it.mac, now);
+        note_moving(it.data, it.len, now);
         if (_uplink.connected()) {
             uint8_t env[SAT_ENV_MAX];
             uint16_t n = sat_env_build(env, it.mac, it.rssi, it.data, it.len);
@@ -1027,7 +1044,7 @@ static bool espnow_rebuild_after_init() {
         if (!_peer[i].used) continue;
         esp_now_peer_info_t info = {};
         memcpy(info.peer_addr, _peer[i].mac, 6);
-        info.channel = AP_CHANNEL;
+        info.channel = _ap_channel;
         info.ifidx   = WIFI_IF_AP;
         info.encrypt = false;
         esp_now_add_peer(&info);
@@ -1069,7 +1086,7 @@ static bool sat_wifi_full_reinit() {
     WiFi.mode(WIFI_OFF);
     delay(200);
     WiFi.mode(WIFI_AP);
-    WiFi.softAP(AP_SSID, AP_PASSWORD, AP_CHANNEL);
+    WiFi.softAP(AP_SSID, AP_PASSWORD, _ap_channel);
     esp_wifi_set_ps(WIFI_PS_NONE);
     delay(100);
     if (esp_now_init() != ESP_OK) {
@@ -1078,7 +1095,7 @@ static bool sat_wifi_full_reinit() {
     }
     espnow_rebuild_after_init();
     Serial.printf("[DOWN] Full reinit — done (AP %s ch %d)\n",
-                  WiFi.softAPIP().toString().c_str(), AP_CHANNEL);
+                  WiFi.softAPIP().toString().c_str(), _ap_channel);
     return true;
 }
 
@@ -1241,8 +1258,52 @@ static void dn_pump(uint32_t now) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// New firmware for this satellite, down its own link (shared/fw_update.h)
+// ---------------------------------------------------------------------------
+// A restart takes the mounts here off the air until they have found another base:
+// not while one of them moves.  From the STATUS frames on their way to the hub.
+static uint32_t _moving_ms[NUM_MOUNTS] = {};    // when each last said it was moving, 0: not
+
+static void note_moving(const uint8_t *frame, uint16_t len, uint32_t now) {
+    const uint8_t mid = frame_mount_id(frame, len);
+    if (mid < 1 || mid > NUM_MOUNTS || len < 8 || frame[6] != CMD_STATUS) return;
+    const bool still = frame[7] == STATE_IDLE || frame[7] == STATE_ERROR;
+    _moving_ms[mid - 1] = still ? 0 : (now ? now : 1);
+}
+
+static uint8_t fw_why_not_go() {
+    for (int i = 0; i < NUM_MOUNTS; i++)
+        if (_moving_ms[i] && !clock_silent(millis(), _moving_ms[i], 10000UL)) return FW_WHY_MOVING;
+    return FW_WHY_OK;
+}
+
+static FwEsp _fw_esp([]() -> uint8_t { return FW_WHY_OK; }, fw_why_not_go,
+                     [](const uint8_t *p, uint8_t n) {
+    // As the health report below: mount_id 0, and the hub says which one it is.
+    static uint16_t seq = 0;
+    uint8_t  frame[PKT_BUF_SIZE + 4], env[SAT_ENV_MAX], mac[6];
+    uint16_t fn = build_packet(frame, 0, ++seq, CMD_FW_STATE, p, n);
+    WiFi.softAPmacAddress(mac);
+    uplink_send_record(env, sat_env_build(env, mac, 0, frame, fn));
+});
+static FwUpdate _fw_update(_fw_esp, FW_KIND_SAT, AP_PASSWORD, "PTSFW1|sat|");
+
+static void fw_frame(const uint8_t *frame, uint16_t len) {
+    PacketParser p; pkt_parser_init(&p);
+    ParsedPacket pkt;
+    for (uint16_t i = 0; i < len; i++) {
+        if (!pkt_feed(&p, frame[i], &pkt)) continue;
+        if (pkt.cmd == CMD_FW_CTRL) _fw_update.on_ctrl(pkt.payload, pkt.payload_len, millis());
+        if (pkt.cmd == CMD_FW_DATA) _fw_update.on_data(pkt.payload, pkt.payload_len, millis());
+        return;
+    }
+}
+
 static void forward_frame(const uint8_t *frame, uint16_t len) {
     uint8_t mid = frame_mount_id(frame, len);
+    // This satellite's own.  The hub sends such a frame down this link only.
+    if (mid > SAT_ADDR_BASE && mid <= SAT_ADDR_BASE + SAT_SLOTS) { fw_frame(frame, len); return; }
     if (mid == MOUNT_BROADCAST) {
         for (int i = 0; i < NUM_MOUNTS; i++)
             if (_peer[i].used) dn_enqueue((uint8_t)i, frame, len);
@@ -1442,8 +1503,10 @@ static void sat_send_health(uint32_t now) {
         Serial.printf("[LOOP] STALL %lums in '%s'\n",
                       (unsigned long)_sat_loopmax_ms, SSEC_NAME[worst_sec]);
 
+    const FwInfo fw = fw_info_now(FW_KIND_SAT, FW_VERSION_SAT, FW_BUILT,
+                                  _fw_esp.flags(_fw_update.on_trial()));
     uint8_t  frame[PKT_BUF_SIZE + 4];
-    uint16_t fn = build_health(frame, 0, ++_sat_health_seq, &h);
+    uint16_t fn = build_health_fw(frame, 0, ++_sat_health_seq, &h, &fw);
 
     uint8_t  mac[6];
     WiFi.softAPmacAddress(mac);
@@ -1669,6 +1732,7 @@ void setup() {
     Serial.setTxTimeoutMs(0);
     delay(200);
     Serial.println("\n=== PTS satellite ===");
+    Serial.println(FW_MARK("sat", FW_VERSION_SAT));
     // Restart-streak guard.  RTC_NOINIT holds whatever was in RAM after a
     // power-on, so it is only trusted behind a magic — otherwise a random value
     // either disables the restarts entirely or spends the quota immediately.
@@ -1680,22 +1744,32 @@ void setup() {
     if (_sat_rst_streak)
         Serial.printf("Self-restart streak: %lu\n", (unsigned long)_sat_rst_streak);
 
+    // The build names a satellite, once: the name is kept here, under "sat", and
+    // firmware built without one takes it from there.  Not from "mounts", where a
+    // hub keeps its own: this is the hub's board, and a unit demoted from hub to
+    // satellite would quietly come up as "Concert Hall" with nothing on any screen
+    // to say why.  Left alone, that name also comes back if the box is ever
+    // promoted to hub again.  The channel is kept the same way.
+    char name[HUB_NAME_MAX + 1] = "";
     _prefs.begin("sat", false);
     _prefs.getString("hubhost", _hub_host, sizeof(_hub_host));
+#ifdef SAT_NAME
+    strncpy(name, SAT_NAME, HUB_NAME_MAX);
+    char kept[HUB_NAME_MAX + 1] = "";
+    _prefs.getString("name", kept, sizeof(kept));
+    if (strcmp(kept, name) != 0) _prefs.putString("name", name);
+#else
+    _prefs.getString("name", name, sizeof(name));
+#endif
+    if (AP_CHANNEL_GIVEN) {
+        if (_prefs.getUChar("ch", 0) != _ap_channel) _prefs.putUChar("ch", _ap_channel);
+    } else {
+        const uint8_t ch = _prefs.getUChar("ch", 0);
+        if (ch >= 1 && ch <= 13) _ap_channel = ch;
+    }
     _prefs.end();
     if (_hub_host[0] == '\0') strncpy(_hub_host, SAT_HUB_MDNS_NAME, sizeof(_hub_host) - 1);
-
-    // The build names a satellite, and NVS is deliberately not consulted for
-    // it.  This is the hub's board: a unit demoted from hub to satellite still
-    // has that hub's name in storage, and reading it here would quietly bring
-    // up a satellite called "Concert Hall" with nothing on any screen to say
-    // why.  Leaving the stored name untouched also means it comes back if the
-    // box is ever promoted to hub again.
-#ifdef SAT_NAME
-    hub_name_use(SAT_NAME);
-#else
-    hub_name_apply();                           // unnamed: Sat-<MAC>
-#endif
+    if (!hub_name_use(name)) hub_name_apply();   // never named: Sat-<MAC>
 
     // Station events, because a phone leaving the AP and a phone whose
     // WebSocket died look identical from the application's side.  The reason
@@ -1711,9 +1785,9 @@ void setup() {
     }, ARDUINO_EVENT_WIFI_AP_STADISCONNECTED);
 
     WiFi.mode(WIFI_AP);
-    WiFi.softAP(AP_SSID, AP_PASSWORD, AP_CHANNEL);
+    WiFi.softAP(AP_SSID, AP_PASSWORD, _ap_channel);
     esp_wifi_set_ps(WIFI_PS_NONE);              // latency over power
-    Serial.printf("AP  SSID : %s  (channel %d)\n", AP_SSID, AP_CHANNEL);
+    Serial.printf("AP  SSID : %s  (channel %d)\n", AP_SSID, _ap_channel);
     Serial.printf("AP  MAC  : %s\n", WiFi.softAPmacAddress().c_str());
 
     // One-shot channel survey.  A mount talking to this satellite was failing
@@ -1743,14 +1817,14 @@ void setup() {
                           n, per_ch[1], best_rssi[1], per_ch[6], best_rssi[6],
                           per_ch[11], best_rssi[11]);
             Serial.printf("[SURVEY] we are on channel %d with %d other AP(s) "
-                          "on it%s\n", AP_CHANNEL, per_ch[AP_CHANNEL],
-                          per_ch[AP_CHANNEL] ? " — try a quieter one if sends keep failing" : "");
+                          "on it%s\n", _ap_channel, per_ch[_ap_channel],
+                          per_ch[_ap_channel] ? " — try a quieter one if sends keep failing" : "");
         } else {
             Serial.println("[SURVEY] no other APs visible — channel choice is unlikely to matter");
         }
         WiFi.scanDelete();
         // The scan leaves the radio wherever it finished; put it back.
-        esp_wifi_set_channel(AP_CHANNEL, WIFI_SECOND_CHAN_NONE);
+        esp_wifi_set_channel(_ap_channel, WIFI_SECOND_CHAN_NONE);
     }
 
     _rx_q = xQueueCreate(24, sizeof(RxItem));
@@ -1787,6 +1861,7 @@ void setup() {
     _http.begin();
     Serial.printf("Web app   : http://%s/  (join WiFi \"%s\")\n",
                   WiFi.softAPIP().toString().c_str(), AP_SSID);
+    _fw_update.start(_fw_esp.first_run(), millis());
 }
 
 void loop() {
@@ -1841,6 +1916,7 @@ void loop() {
     sat_leak_poll(now);
     sat_restart_streak_poll(now);
     if (_hello_pending && _uplink.connected()) uplink_send_hello();
+    _fw_update.poll(millis(), _uplink.connected());
     sat_send_health(now);
     sat_send_downlink(now);
     SMARK(SSEC_REPORTS);

@@ -32,8 +32,10 @@ WHAT THIS TEST IS PROTECTING.
                           layout messages say what happened; a bad setting
                           changes nothing; a layout change mid-round throws
                           that round's people away instead of giving them to
-                          the wrong windows; each frame is let go once the
-                          next one is shown
+                          the wrong windows, and lets go of the cameras whose
+                          window is another one now, and of no other (the
+                          switcher may change it in the middle of a show); each
+                          frame is let go once the next one is shown
   a frozen picture        the detector says which windows show exactly what
                           they did the round before, to the last pixel; the
                           engine tells the followers, says so in its log and
@@ -403,16 +405,27 @@ let open; det.next = new Promise(r => { open = r; });
 clock += 0.1; frame = img('C');
 const pending = eng.runRound();
 await new Promise(r => setTimeout(r, 0));
+out.e.repick = [eng.pick(3, 240, 100), eng.pick(4, 240, 100)];
+const f3 = eng.followers.get(3), people3 = f3.people, round = eng.round;
 out.e.moved = eng.setConfig({ cameras: { 7: 1, 3: 2, 4: 3, 5: 4, 6: 5 } });
 open();
 await pending;
-out.e.midRound = { followers: eng.followers.size, frame: eng.frame === prev, closedC: frame.closed };
+out.e.midRound = { followers: [...eng.followers].map(([c, f]) => [c, f.state]), round: eng.round - round, samePeople: f3.people === people3, frame: eng.frame === prev, closedC: frame.closed };
 clock += 0.1; frame = img('D');
 await eng.runRound();
 out.e.afterMove = { rects: det.calls.at(-1), cams: eng.state().cams.map(c => [c.cam, c.window]) };
+out.e.carriesOn = [eng.followers.get(3) === f3, eng.state().cams.map(c => [c.cam, c.state])];
+// from the hub: a camera to another window, one gone, one new, the split with it
+out.e.fromHub = [eng.setConfig({ split: [false, false, true, true], cameras: { 7: 1, 3: 2, 4: 3, 6: 20 } }), [...eng.followers].map(([c, f]) => [c, f.state])];
+eng.pick(3, 240, 100);
+out.e.sameAgain = [eng.setConfig({ split: [false, false, true, true], cameras: { 7: 1, 3: 2, 4: 3, 6: 20 }, by_hand: true }).ok, eng.followers.get(3).state];
+// the same number, but the window has moved in the picture: another picture
+out.e.renumbered = [eng.setConfig({ split: [true, false, true, true], cameras: { 7: 1, 3: 2, 4: 3, 6: 20 } }).ok, [...eng.followers.keys()]];
+eng.setConfig({ split: [false, false, true, true], cameras: { 7: 1, 3: 2, 4: 3, 5: 4, 6: 5 } });
+const savedBefore = saves.length;
 out.e.join = eng.setConfig({ split: [false, false, true, false] });
 out.e.unplaced = eng.pick(4, 10, 10);
-out.e.saves = saves.length;
+out.e.saves = saves.length - savedBefore;
 out.e.lastSaved = JSON.parse(saves.at(-1));
 out.e.logs = logs;
 
@@ -618,19 +631,28 @@ assert E["statusAfter2"]["detector"] == "fake" and E["statusAfter2"]["rounds_per
 assert E["bad"]["ok"] is False and "hold" in E["bad"]["message"] and E["savesAfterBad"] == 0, \
     f"a bad setting was taken, or kept: {E['bad']}, saves {E['savesAfterBad']}"
 assert E["release"] == "idle"
-assert E["moved"]["ok"] and E["moved"]["message"] == "", E["moved"]
+assert all(p["ok"] for p in E["repick"]) and E["moved"]["ok"] and E["moved"]["message"] == "", (E["repick"], E["moved"])
 mid = E["midRound"]
-assert mid == {"followers": 0, "frame": True, "closedC": True}, \
+assert mid.pop("followers") == [[2, "idle"], [3, "following"], [4, "following"], [5, "idle"]], \
+    f"PTS 1 has another window: it is let go, and the others go on: {mid}"
+assert mid == {"round": 0, "samePeople": True, "frame": True, "closedC": True}, \
     f"a round still out when the layout changed handed its people on (or kept its frame): {mid}"
+assert E["carriesOn"] == [True, [[1, "idle"], [2, "idle"], [3, "following"], [4, "following"], [5, "idle"]]], E["carriesOn"]
+j, left = E["fromHub"]
+assert j["ok"] and left == [[2, "idle"], [3, "following"], [1, "idle"]], \
+    f"PTS 4 and 5 have no window any more, PTS 3 has the one it had: {left}"
+assert E["sameAgain"] == [True, "following"], f"the same windows again let a camera go: {E['sameAgain']}"
+assert E["renumbered"] == [True, []], f"window 5 is another part of the picture now, whatever its number: {E['renumbered']}"
 assert [c for c in E["afterMove"]["cams"] if c[0] == 1] == [[1, 7]], E["afterMove"]["cams"]
 assert E["join"]["ok"] and E["join"]["message"] == "PTS 4 has no window in this layout", E["join"]
 assert E["unplaced"]["message"] == "PTS 4 has no window in this layout", E["unplaced"]
-assert E["saves"] == 2 and E["lastSaved"]["split"] == [False, False, True, False], (E["saves"], E["lastSaved"])
+assert E["saves"] == 1 and E["lastSaved"]["split"] == [False, False, True, False], (E["saves"], E["lastSaved"])
 logs = "\n".join(E["logs"])
 for want in ("PTS 1: following the person clicked at", "PTS 3: following the person nearest the target",
              "PTS 3: released from the page", "PTS 1: released — the multiview layout changed",
              "Layout changed: PTS 4 has no window in this layout"):
     assert want in logs, f"no log line for {want!r}:\n{logs}"
+assert re.findall(r"PTS (\d+): released — the multiview layout changed", logs) == ["1", "4", "3"], logs
 print("   only the PTS cameras' windows are looked at; picks, Follow centre, Release and the\n"
       "   layout messages; a bad setting changes and keeps nothing; a round out during a\n"
       "   layout change is thrown away; each frame let go once the next is shown   OK")

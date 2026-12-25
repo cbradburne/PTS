@@ -27,9 +27,13 @@ WHAT THIS TEST IS PROTECTING.
                           small window and back when joined; the other three
                           small windows' cameras are let go
   one camera, one window  a camera given a second window leaves the first
+  the ATEM's own count    the switcher counts a window by its field of the picture,
+                          four to a row: in every one of the 16 layouts, a camera
+                          the hub puts in a field is in the window that covers it
   bad settings            a bad value changes nothing at all; a damaged saved
                           copy gives the defaults, never a dead page; saved
-                          settings come back the same
+                          settings come back the same, those from before there
+                          was a location too
 
 Skips cleanly when node is absent — a missing tool, not a failure.  Run
 directly, or via tools/run_tests.sh with the rest.
@@ -76,6 +80,14 @@ c3.update({ split: [false, false, false, false] });    // join the bottom right
 out.change.joined = where(c3);
 out.change.same = L.remapCameras({ 0: 1 }, [false, false, false, false], [false, false, false, false]);
 
+out.fields = [];
+for (let bits = 0; bits < 16; bits++) {
+  const split = [0, 1, 2, 3].map(q => (bits >> q & 1) === 1);
+  out.fields.push({ split, wins: L.windows(1920, 1080, split), fields: L.windows(1920, 1080, split).map(L.fieldOf),
+                    all: L.fromFields(split, Object.fromEntries([...Array(16).keys()].map(f => [f, f + 1]))),
+                    one: L.fromFields(split, { 14: 20 }), none: L.fromFields(split, {}) });
+}
+
 const c4 = new L.Config();
 c4.update({ cameras: { 0: 1, 4: 1, 2: 3 } });
 out.one = c4.cameras;
@@ -101,14 +113,18 @@ out.save = {
   same: JSON.stringify(L.Config.fromText(text).toJSON()) === JSON.stringify(saved.toJSON()),
   cameras: JSON.parse(text).cameras,
   damaged: JSON.stringify(L.Config.fromText('{ not json').toJSON()) === JSON.stringify(new L.Config().toJSON()),
+  fresh: [new L.Config().by_hand, new L.Config().view],
+  hand: (() => { const c = new L.Config(); c.update({ by_hand: true, view: 1, cameras: { 3: 20 } }); return L.Config.fromText(c.toText()).toJSON(); })(),
+  before: (() => { const c = L.Config.fromText('{"split":[true,false,false,true],"cameras":{"0":2}}'); return [c.cameras, c.by_hand, c.view]; })(),
   badCam: JSON.stringify(L.Config.fromText('{"cameras": {"0": 99}}').toJSON()) === JSON.stringify(new L.Config().toJSON()),
 };
 console.log(JSON.stringify(out));
 """
 
-BAD = [{"split": [True, False]}, {"cameras": {"0": 9}}, {"cameras": {"16": 1}},
+BAD = [{"split": [True, False]}, {"cameras": {"0": 21}}, {"cameras": {"0": 0}}, {"cameras": {"16": 1}},
        {"cameras": {"x": 1}}, {"hold": None}, {"detect_hz": "fast"},
-       {"split": [True] * 4, "cameras": {"0": 6}},          # a good split with a bad camera
+       {"split": [True] * 4, "cameras": {"0": 21}},         # a good split with a bad camera
+       {"by_hand": True, "view": 4}, {"view": -1}, {"view": 0.5}, {"view": None},
        {"cameras": {"0": 1.5}}, {"cameras": [1, 2]}, {"hold": True}, {"inset_px": ""},
        [1, 2], None]
 
@@ -189,8 +205,19 @@ print("\n4. one camera, one window:")
 assert J["one"] == {"4": 1, "2": 3}, f"PTS 1 on two windows: {J['one']}"
 print("   a camera given a second window leaves the first   OK")
 
-# ---- 5. bad settings ------------------------------------------------------------------
-print("\n5. bad settings:")
+# ---- 5. the ATEM's own count -----------------------------------------------------------
+print("\n5. the ATEM's own count:")
+for o in J["fields"]:
+    # The field in the top left corner of each window, on a grid of 4 x 4.
+    want = [4 * (w["y"] // 270) + w["x"] // 480 for w in o["wins"]]
+    assert o["fields"] == want, f"{o['split']}: the windows' fields are {o['fields']}, by their place {want}"
+    assert o["all"] == {str(i): f + 1 for i, f in enumerate(want)}, f"{o['split']}: {o['all']}"
+    assert o["one"] == ({str(want.index(14)): 20} if 14 in want else {}) and o["none"] == {}, f"{o['split']}: {o['one']}"
+print("   all 16 layouts: a window is counted by the field in its top left corner, and a camera\n"
+      "   the hub puts in that field is in that window   OK")
+
+# ---- 6. bad settings ------------------------------------------------------------------
+print("\n6. bad settings:")
 for b in J["bad"]:
     assert b["refused"], f"{b['b']} was accepted"
     assert b["unchanged"], f"{b['b']} was refused but changed the settings"
@@ -203,6 +230,9 @@ S = J["save"]
 assert S["none"], "nothing saved did not give the defaults"
 assert S["same"], "saved settings came back different"
 assert S["cameras"] == {"0": 2, "7": 5}, S["cameras"]
+assert S["fresh"] == [False, 0], f"new, the windows are the hub's, of its first multiview: {S['fresh']}"
+assert (S["hand"].get("by_hand"), S["hand"].get("view"), S["hand"]["cameras"]) == (True, 1, {"3": 20}), S["hand"]
+assert S["before"] == [{"0": 2}, False, 0], f"settings from before there was a location: {S['before']}"
 assert S["damaged"], "a damaged saved copy did not give the defaults"
 assert S["badCam"], "a saved copy with a bad camera did not give the defaults"
 print("   saved and loaded the same; none, or a damaged copy, gives the defaults   OK")

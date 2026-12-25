@@ -92,16 +92,41 @@ copy was made.
   nobody can be picked there until it moves again.
 - **Click a person** in a tile to follow them, or **Follow centre** to take the
   person nearest the aim point. **Release** (or **Release all**) stops.
-- **Layout** sets the multiview: each quadrant is one large window or four
-  small ones (the ATEM's 4, 7, 10, 13 and 16 views), which window is which PTS
-  camera, and Preview and Program, which are never tracked. Below that:
-  Border trim and Label strip (what is cut off each window), Head height
-  (where the head is aimed), Hold box, Rounds (per second; below 4 the tracker
-  only watches) and Detector: **RTMO-s** finds more, **RTMO-t** is faster.
-  Everything is saved in this browser.
+- **Layout** shows which window is which PTS camera (next section), and each
+  quadrant: one large window or four small ones (the ATEM's 4, 7, 10, 13 and
+  16 views). Leave Preview and Program untracked: they repeat a camera that has
+  a window of its own. Below that: Border trim and Label strip (what is cut off
+  each window), Head height (where the head is aimed), Hold box, Rounds (per
+  second; below 4 the tracker only watches) and Detector: **RTMO-s** finds
+  more, **RTMO-t** is faster. Everything is saved in this browser.
 
-The defaults are the rig's multiview: Preview and Program large across the
-top, eight small windows below, window 3 is PTS 1 through window 7 is PTS 5.
+## Which window is which camera
+
+Opened from the hub's page, the tracker knows this already. Which input of the
+switcher each camera is on is set once, for the red and green borders (Config,
+Mounts, in the PC app or the web app), and the switcher itself tells the hub
+which input each window of its multiviews shows. Under Layout this is **From
+the hub**:
+
+- With several locations on one hub (a hall and a foyer, say, each with its own
+  switcher and cameras), the hub's page asks which one this computer is at. The
+  browser remembers the answer.
+- When someone rearranges the multiview at the switcher, the tracker's windows
+  change with it. It lets go only of a camera whose window is another one now.
+- Where a switcher has more than one multiview, choose under Layout which one
+  is the picture: **Multiview 1**, **2** and so on.
+- As long as the switcher has said nothing (it has no address on the hub, or
+  does not answer), the usual arrangement counts: Preview and Program large
+  across the top, inputs 1 to 8 in the two rows below them.
+
+**Any window can be given to any camera by hand**, all 16 of them, PTS 1 to 20:
+click the window and choose the camera, or choose the window in the list of
+cameras. From then on the windows stay exactly as set, whatever the switcher
+shows and whichever location is chosen, until someone presses **From the hub**.
+
+Opened on its own, without the hub, the tracker has the windows last used in
+this browser. The first time, that is Preview and Program at the top and PTS 1
+to 5 in windows 3 to 7.
 
 ## Moving the mounts
 
@@ -109,7 +134,8 @@ The tracker cannot reach the hub by itself: it is an https page, the hub is
 plain http, and browsers let no https page connect to an http address. So
 the hub serves a page of its own that opens the tracker and carries its moves
 to the hub. It needs the hub firmware that has that page, and the computer on
-the hub's network (its Wi-Fi, or the wired network of a wired hub).
+the hub's network (its Wi-Fi, or the wired network of a wired hub). Which window
+is which camera comes from there too, with hub firmware that knows locations.
 
 1. Open **http://pts-hub.local/multicam** in the browser. The name works on
    the hub's Wi-Fi and on the wired network of a wired hub. Where the browser

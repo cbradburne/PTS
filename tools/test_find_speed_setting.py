@@ -15,13 +15,18 @@ threshold it belongs to.
      place of its own, and never at the price of the settings already kept there
   3. in the Config tab: the box shows what the mount holds, is greyed for one that
      has no such setting, and what it says is what Home, Find Limits and Apply use
+  4. in the web app: a homing and a find go by the mount's own threshold, also when the
+     page has not heard yet what that is
+
+The usual ones are for every camera (asked for on 2026-12-24, as tuned on the bench the
+day before): the slider 40 at 25 mm/s, the zoom 70 at 180 degrees/s.
 
 That a find runs at the speed that is set, and what it does at the slowest and the
 fastest, is test_limit_find_run.py's.
 
 Run directly, or via tools/run_tests.sh with the rest.
 """
-import os, sys, pathlib, re, shutil, struct, tempfile
+import os, sys, pathlib, json, re, shutil, struct, subprocess, tempfile
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
@@ -120,8 +125,11 @@ for tree in ("teensy41_mount", "teensy41_mount_ts3"):
     first = body("static void eeprom_load(").split("{", 1)[1].strip()
     assert first.startswith("load_find_speeds();"), f"{tree}: not read at every start"
     # And before the USB cable or the PC could set one: at start-up, after the drivers.
+    # What the mount then takes from the usual ones (test_mount_program.py) goes into the
+    # settings it has read, not over them.
     setup = body("void setup() {")
-    assert setup.index("mount.begin();") < setup.index("eeprom_load();"), f"{tree}: begin() would put the usual speed back"
+    assert setup.index("mount.begin();") < setup.index("eeprom_load();") < setup.index("take_usual_find_settings_once();"), \
+        f"{tree}: begin() would put the usual speed back"
 print("   taken from every command that has one, before it sets off  OK")
 print("   kept through a power cut, beside the settings already there OK")
 
@@ -132,8 +140,10 @@ from PyQt6.QtCore import QObject, pyqtSignal
 app = QApplication.instance() or QApplication([])
 
 import ui.dialogs.config_dialog as cd
+from comms.bridge import Bridge          # never connected: no port is opened
+from comms.locations import Known
 import ui.dialogs.find_limits_dialog as fl
-from config.mount_config import AppConfig
+from config.mount_config import AppConfig, _mount_from_dict
 
 cd.save_config = lambda cfg: None                  # Apply writes the app's own file otherwise
 
@@ -155,7 +165,8 @@ class _MM(QObject):
     limits_found           = pyqtSignal(int, int, int, int)
     config_report_received = pyqtSignal(int, object)
     mount_status_updated   = pyqtSignal(int)
-    def __init__(self): super().__init__(); self.mount_route = [0] * 5; self.asked = []
+    def __init__(self):
+        super().__init__(); self.mount_route = [0] * 5; self.asked = []; self.locations = Known()
     def state(self, m):    return _St(m <= 2)
     def mount_table(self): return [b"\x00" * 6] * 5
     def sat_names(self):   return {}
@@ -175,7 +186,7 @@ fl.FindLimitsDialog = _Popup
 
 def dialog():
     mm = _MM()
-    d = cd.ConfigDialog(AppConfig(), mm, _MM())
+    d = cd.ConfigDialog(AppConfig(), mm, Bridge())
     app.processEvents()
     return d, mm
 
@@ -189,6 +200,10 @@ for cam in range(1, 6):
     for box, lo, hi, usual in zip(boxes(d, cam), slowest if CXX else (10, 90), fastest if CXX else (50, 900), (25, 180)):
         assert (box.minimum(), box.maximum()) == (lo, hi), f"cam{cam}: offers {box.minimum()} to {box.maximum()}, the mount takes {lo} to {hi}"
         assert not box.isEnabled() and box.value() == usual, f"cam{cam}: a number can be typed before the mount has said it has the setting"
+    asks = getattr(d, f"_m{cam}_sg_slider").value(), getattr(d, f"_m{cam}_sg_zoom").value()
+    assert asks == (40, 70), f"cam{cam}: a camera nobody has set up yet starts with the thresholds {asks}"
+old = _mount_from_dict({"mount_id": 1})
+assert (old.stall_threshold_slider, old.stall_threshold_zoom) == (40, 70), f"from a file that has none: {old}"
 d._do_home_slider(1); d._do_home_zoom(1); d._open_find_limits(1, Axis.ZOOM)
 assert [a[-1] for a in mm.asked] == [None] * 3, f"a speed is sent to a mount that has reported none: {mm.asked}"
 print("   greyed until the mount says it has one                     OK")
@@ -222,8 +237,30 @@ class _Known(_St):
 
 
 mm2 = _MM(); mm2.state = lambda m: _Known(True) if m == 1 else _St(False)
-d2 = cd.ConfigDialog(AppConfig(), mm2, _MM()); app.processEvents()
+d2 = cd.ConfigDialog(AppConfig(), mm2, Bridge()); app.processEvents()
 assert [(b.value(), b.isEnabled()) for b in boxes(d2, 1)] == [(30, True), (360, True)], "opened again, the boxes do not show what the mount last said"
 print("   and it is there when the window is opened again            OK")
+
+# ---- 4. in the web app --------------------------------------------------------------
+print("\n4. in the web app:")
+if shutil.which("node"):
+    WEB = (REPO / "firmware/shared/web_app.h").read_text()
+    js = lambda sig: WEB[WEB.index(sig):WEB.index("\n}\n", WEB.index(sig)) + 2]
+    script = "const buildPkt = (id, cmd, p) => [id, cmd, ...p];\n" + "\n".join(
+        re.search(rf"^const {name}\s*=.*$", WEB, re.M).group(0) for name in ("AXIS_SLIDER", "AXIS_ZOOM", "CMD_FIND_LIMITS", "CMD_FIND_HOME")) + "\n" + \
+        "\n".join(js(f"function {f}(") for f in ("stallThreshold", "mkFindLimits", "mkFindHome")) + """
+const camSt = {1: {slThresh: 41, zmThresh: 62}, 2: {slThresh: null, zmThresh: null}};
+const out = [];
+for (const id of [1, 2]) for (const mk of [mkFindHome, mkFindLimits]) for (const axis of [AXIS_SLIDER, AXIS_ZOOM]) out.push(mk(id, axis));
+console.log(JSON.stringify(out));
+"""
+    r = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr[-400:]
+    want = [[cam, cmd, axis, t] for cam, sets in ((1, (41, 62)), (2, (0, 0))) for cmd in (Cmd.FIND_HOME, Cmd.FIND_LIMITS)
+            for axis, t in zip((Axis.SLIDER, Axis.ZOOM), sets)]
+    assert json.loads(r.stdout) == want, f"it asks for {json.loads(r.stdout)}, not {want}"
+    print("   by the mount's own threshold, heard or not                OK")
+else:
+    print("   no node: its page not run here")
 
 print("\nALL CHECKS PASSED")

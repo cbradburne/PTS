@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>On air &amp; locations — PTS Manual</title>
+<link rel="stylesheet" href="../assets/manual.css">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎥</text></svg>">
+</head>
+<body>
+<button id="menu-toggle">☰  Manual contents</button>
+<div class="layout">
+  <aside id="sidebar">
+    <a class="brand" href="../index.html">P<span>T</span>S</a>
+    <a class="home" href="../index.html">← Project home</a>
+  </aside>
+
+  <main class="doc">
+    <h1>On air &amp; locations</h1>
+    <p class="subtitle">A red border round the camera on air and a green one round
+    the camera on preview, on every screen — and a set of cameras for every
+    room.</p>
+
+    <p>The hub can ask the video switcher which cameras it is using. Every screen
+    then shows it: the camera <strong>on air</strong> has a <strong>red</strong>
+    border, the one <strong>on preview</strong> a <strong>green</strong> one. So
+    you see which camera the audience is looking at before you move it. The mount
+    shows it as well, in the ring round its own screen.</p>
+
+    <figure class="shot" data-file="hub-on-air.png">
+      <img src="../assets/img/hub-on-air.png" alt="Red and green borders on the hub's display"
+           onerror="this.closest('figure').classList.add('missing')">
+      <figcaption>The hub's display in the middle of a mix: camera 2 and camera 5
+      are both on air, and camera 3 is on preview.</figcaption>
+    </figure>
+
+    <div class="shotpair">
+      <figure class="shot round" data-file="mount-on-air.png">
+        <img src="../assets/img/mount-on-air.png" alt="The mount's screen on air"
+             onerror="this.closest('figure').classList.add('missing')">
+        <figcaption><strong>On air</strong> — a wide red ring.</figcaption>
+      </figure>
+      <figure class="shot round" data-file="mount-preview.png">
+        <img src="../assets/img/mount-preview.png" alt="The mount's screen on preview"
+             onerror="this.closest('figure').classList.add('missing')">
+        <figcaption><strong>On preview</strong> — a green ring, narrower than the
+        red one. Otherwise the ring shows what the mount is doing.</figcaption>
+      </figure>
+    </div>
+
+    <h2>Telling the hub about the switcher</h2>
+    <p>The switcher is a <strong>Blackmagic ATEM</strong> that the hub can reach on
+    its own network, which is the network cable of a wired hub. For a hub that has
+    only its Wi-Fi, <a href="#osc">Companion can do the telling</a>.</p>
+    <ol class="steps">
+      <li>Open <strong>Config → Mounts</strong> in the PC app, or in the web app's
+      Extended view, and go to <strong>Location</strong>.</li>
+      <li>Enter the <strong>switcher's IP address</strong>.</li>
+      <li>For each camera, enter the switcher's <strong>input</strong> it is plugged
+      into. At first camera 1 is on input 1, camera 2 on input 2, and so on.</li>
+      <li>The line below says <em>Connected to</em> and the switcher's name. That is
+      all: every screen has its borders from now on.</li>
+    </ol>
+    <p>The hub keeps this, so it is set once and not on every device. It only
+    listens to the switcher and cannot switch anything on it.</p>
+
+    <figure class="shot" data-file="web-mounts.png">
+      <img src="../assets/img/web-mounts.png" alt="Config, Mounts in the web app"
+           onerror="this.closest('figure').classList.add('missing')">
+      <figcaption>Config → Mounts on a tablet, with two locations. The PC app has the
+      same fields.</figcaption>
+    </figure>
+
+    <div class="tip"><b>Trying it out</b> <strong>Test</strong> puts each camera on
+    preview for a second and then on air for a second, one after the other, on every
+    screen. It works whenever nobody says what is really on air. For more than that,
+    <code>python3 tools/atem_sim.py</code> pretends to be an ATEM: run it on a
+    computer on the hub's network, or on its Wi-Fi, and enter that computer's
+    address.</div>
+
+    <h3>No border rather than a wrong one</h3>
+    <p>A camera in the middle of a mix is on air. What counts is the switcher's own
+    tally. If the switcher goes quiet for five seconds, or a screen has not heard
+    from the hub for fifteen, the borders disappear; they never show something
+    old.</p>
+
+    <h2 id="locations">More than one room</h2>
+    <p>One hub, with <a href="satellites.html">satellites</a>, can serve a concert
+    hall and its foyer at the same time, each with cameras and a switcher of its
+    own. Each of them is a <strong>location</strong>: a name, a switcher's address,
+    and up to five cameras with their inputs. There can be four.</p>
+    <p><strong>Add</strong> makes another one. From then on every device shows the
+    cameras of the location it is at, and only those. It is told once, and remembers
+    it:</p>
+    <table>
+      <tr><th style="width:30%">Device</th><th>Where to say it</th></tr>
+      <tr><td><strong>PC app</strong></td><td><strong>Config → Mounts</strong>: choose
+      the location and tick <strong>This PC is here</strong>.</td></tr>
+      <tr><td><strong>Phone or tablet</strong></td><td>It asks <em>Where are
+      you?</em> the first time. Afterwards, tap the location's name, which stands
+      where it says <em>Connected to hub</em> otherwise, or at the top of the
+      Extended view.</td></tr>
+      <tr><td><strong>Hub's display</strong></td><td><strong>Config →
+      Mounts</strong>, under <strong>This Display Is At</strong>.</td></tr>
+      <tr><td><strong>Multicam tracker</strong></td><td>On the hub's page that opens
+      it, <code>/multicam</code>.</td></tr>
+    </table>
+
+    <figure class="shot tall" data-file="phone-where.png">
+      <img src="../assets/img/phone-where.png" alt="The web app asks for the location"
+           onerror="this.closest('figure').classList.add('missing')">
+      <figcaption>A phone that is new to a hub with two locations.</figcaption>
+    </figure>
+
+    <p>With a single location there is nothing to choose, and nobody is asked.</p>
+    <ul>
+      <li>The camera numbers of a location are in the order of the rows. A row can be
+      left out (<em>none</em>); the rows below it keep their place and their
+      colour.</li>
+      <li>The colours go with the rows, so the first camera is green at every
+      location.</li>
+      <li>A camera can be at more than one location, but only once at each.</li>
+      <li>Names, stored positions and settings belong to the camera. They are the
+      same wherever it is shown.</li>
+      <li>Two locations can share one switcher: give both the same address.</li>
+    </ul>
+
+    <div class="warn"><b>E-STOP stops everything</b> The E-STOP on any screen stops
+    every mount of this hub, at every location, whether that screen shows it or
+    not.</div>
+
+    <h2 id="numbers">More than five cameras</h2>
+    <p>Camera numbers go from <strong>1 to 20</strong>. Each mount gets its number on
+    its own screen (<a href="pairing.html">Pairing &amp; identity</a>), and a
+    location then shows up to five of them. Twenty is the most the hub's radio can
+    keep in touch with.</p>
+    <p>Boards with firmware from before this know the numbers 1 to 5 only. For a
+    camera above 5, these need the current one: the hub, its display, the mount's
+    round screen, and every satellite that mount can be reached through. Nothing has
+    to be changed for cameras 1 to 5.</p>
+
+    <h2 id="osc">Without an ATEM on the hub's network</h2>
+    <p>Bitfocus Companion, or anything else that speaks OSC, can tell the hub
+    instead, over the hub's Wi-Fi. It gives the numbers of the switcher's inputs, or
+    of the cameras themselves; the addresses are on
+    <a href="companion.html#onair">Companion / QLab (OSC)</a>. It counts only where
+    no switcher's address is set.</p>
+    <p>The other way round, the hub tells Companion which camera is on air and on
+    preview, so a Stream Deck button can show it too.</p>
+
+    <h2>The multicam tracker</h2>
+    <p>The <a href="https://github.com/cbradburne/PTS/blob/main/docs/multicam/README.md">multicam
+    tracker</a> follows people in the switcher's multiview. The hub tells it which
+    window shows which camera, from the inputs set here and from the switcher's own
+    description of its multiview, so that is not set up twice. Any of the 16 windows
+    can still be given to a camera by hand.</p>
+
+    <p>Next: <a href="names.html">Camera &amp; position names</a>.</p>
+  </main>
+</div>
+<script src="manual.js"></script>
+</body>
+</html>

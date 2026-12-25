@@ -67,7 +67,7 @@
 // Default StallGuard thresholds — also used in EepromConfig initialisation
 // Order: PAN, TILT, SLIDER, ZOOM
 // ---------------------------------------------------------------------------
-constexpr uint8_t DEFAULT_STALL_THRESHOLD[4] = { 100, 100, 80, 80 };
+constexpr uint8_t DEFAULT_STALL_THRESHOLD[4] = { 100, 100, STALL_THRESHOLD_SLIDER_DEFAULT, STALL_THRESHOLD_ZOOM_DEFAULT };
 
 // ---------------------------------------------------------------------------
 // v2 — Look-at constants

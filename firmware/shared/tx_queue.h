@@ -1,10 +1,11 @@
 // tx_queue.h — the frames waiting for the hub's own radio, and which goes next.
 //
 // The hub lets one ESP-NOW send out at a time (ESPNOW_TX_INFLIGHT_CAP), so a
-// frame that comes while one is out waits here. Three kinds, in this order:
+// frame that comes while one is out waits here. Four kinds, in this order:
 //   E-STOP;
 //   what an operator or a tracker sends;
-//   housekeeping: the polls and pings that nobody is waiting for.
+//   housekeeping: the polls and pings that nobody is waiting for;
+//   bulk: a mount's new firmware, which has all the time there is.
 // Within a kind the oldest goes first, so a mount gets its commands in the
 // order they were given.
 //
@@ -35,7 +36,7 @@
 #include "pos_run.h"         // jog_moves()
 #include "multicam_hold.h"   // mc_move_why(): the commands that move a camera
 
-enum : uint8_t { TXQ_STOP = 0, TXQ_OPERATOR, TXQ_HOUSEKEEPING };
+enum : uint8_t { TXQ_STOP = 0, TXQ_OPERATOR, TXQ_HOUSEKEEPING, TXQ_BULK };
 
 // A whole frame, as build_packet() lays it out: AA 55 LEN MOUNT SEQ SEQ CMD,
 // the payload, the CRC.
@@ -69,10 +70,10 @@ struct TxQueue {
 
     // Which goes next, or -1. skip: bit i for mount i, passed over (the radio
     // has just refused it).
-    int next(uint8_t skip = 0) const {
+    int next(uint32_t skip = 0) const {
         int best = -1;
         for (unsigned i = 0; i < DEPTH; i++) {
-            if (!f[i].waiting || (skip & (1u << f[i].idx))) continue;
+            if (!f[i].waiting || (skip & (1UL << f[i].idx))) continue;
             if (best < 0 || _before(f[i], f[best])) best = (int)i;
         }
         return best;
@@ -116,9 +117,10 @@ struct TxQueue {
     void sent(int i) { f[i].waiting = false; }
 
     // The radio would not take it. An operator's command keeps its place for
-    // one more try; a poll will come round again by itself.
+    // one more try; a poll will come round again by itself, and a piece of firmware
+    // is asked for again.
     void refused(int i) {
-        if (f[i].kind == TXQ_HOUSEKEEPING || ++f[i].refusals >= 2) f[i].waiting = false;
+        if (f[i].kind >= TXQ_HOUSEKEEPING || ++f[i].refusals >= 2) f[i].waiting = false;
     }
 
     static bool _before(const Frame &a, const Frame &b) {

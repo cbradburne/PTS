@@ -58,7 +58,9 @@
 #define DISP_MSG_SUBJECT_MASK      0x0C   //   2 bytes: mount_id, valid_mask (bit i = subject slot i occupied)
 #define DISP_MSG_LA_MOVE_DIR       0x0D   //   2 bytes: mount_id, direction (0=min/◀, 1=max/▶, 0xFF=stopped)
 // v3 — touchscreen pairing (stage 3)
-#define DISP_MSG_MOUNT_TABLE       0x0E   //  30 bytes: 5 × MAC(6) — paired-mount table (all-zero = unbound)
+#define DISP_MSG_MOUNT_TABLE       0x0E   //  30 bytes: 5 × MAC(6) — paired-mount table, cameras 1-5
+                                          //           (all-zero = unbound); MORE_MOUNTS has the rest
+#define DISP_MOUNT_TABLE_CAMS      5
 #define DISP_MSG_PAIR_CONFLICT     0x0F   //  13 bytes: cam(1) + new_mac(6) + old_mac(6); cam=0 → dismiss
 
 // Display → Hub
@@ -69,15 +71,29 @@
 #define DISP_MSG_PAIR_FORGET       0x13   // 1 byte: cam — clear that slot's binding (a live mount re-pairs
                                           //         itself within ~5 s; Forget is for retired/dead units)
 #define DISP_MSG_GET_MOUNT_TABLE   0x14   // 0 bytes: display requests a DISP_MSG_MOUNT_TABLE push
-#define DISP_MSG_HEALTH            0x15   // 24 bytes: display's CMD_HEALTH payload (PayloadHealth
-                                          //           wire layout) — hub wraps it into a CMD_HEALTH
-                                          //           packet (mount_id 0xFD) and forwards to the PC
+#define DISP_MSG_HEALTH            0x15   // 36 bytes: display's CMD_HEALTH payload (PayloadHealth
+                                          //           wire layout, then fw_info.h's record) — hub
+                                          //           wraps it into a CMD_HEALTH packet (mount_id
+                                          //           0xFD) and forwards to the PC.  An older hub
+                                          //           takes the first 24, an older display sends them
 #define DISP_MSG_SAT_NAMES         0x16   // SAT_SLOTS * SAT_NAME_LEN bytes (6*13=78): the satellite
                                           //           names, slot order, each NUL-padded. Empty slot
                                           //           = empty string, and the display then shows the
                                           //           slot number, which is what it did before names
                                           //           existed. UPDATE_CAM says WHICH satellite a
                                           //           mount is on; this says what to call it.
+
+#define DISP_MSG_ON_AIR            0x17   // 9 bytes: which cameras are on air and on preview
+                                          //          (on_air.h's marks), at each change and
+                                          //          every 5 s
+#define DISP_MSG_LOCATION          0x18   // 7 bytes and a name: which location (locations.h),
+                                          //          which ones there are, its five cameras,
+                                          //          what it is called.  One for each, on
+                                          //          DISP_MSG_GET_MOUNT_TABLE and at a change
+
+#define DISP_MSG_MORE_MOUNTS       0x19   // the paired-mount table from camera 6 on: the first
+                                          //          camera's number, then up to 13 × MAC(6)
+#define DISP_MORE_MOUNTS_MAX       13
 
 #define DISP_UART_MAX_PAYLOAD      80
 

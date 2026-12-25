@@ -58,11 +58,19 @@ lamp or a record cue no longer depends on anyone's PC app being open.
 | `/pts/cam/N/tally/rear`  | `0`/`1`, or `0.0-1.0` | Rear lamp only (facing operator) |
 | `/pts/cam/N/record`      | `0` stop / `1` start | Start or stop recording on that camera |
 | `/pts/cam/N/record/toggle` | –                 | Start if stopped, stop if rolling — reads the camera's reported transport, not the last command |
+| `/pts/onair/program`     | input numbers, or none | Which of the switcher's inputs are on air: the red borders |
+| `/pts/onair/preview`     | input numbers, or none | Which of them are on preview: the green borders |
+| `/pts/cam/N/onair`       | `0` off / `1` preview / `2` on air | The same for one camera |
 | `/pts/refresh`           | –                   | Resend all feedback for every mount |
 | `/pts/cam/N/refresh`     | –                   | Resend all feedback for mount N |
 
-`N` = camera 1-5.  Slots and speed presets are 1-based, subjects 0-based —
+`N` = camera 1-20.  Slots and speed presets are 1-based, subjects 0-based —
 matching what every screen in the system shows.
+
+The three `onair` addresses count only where the hub has no switcher's address
+(Config → Mounts); with one, it asks the ATEM itself.  With several locations,
+`/pts/onair/2/program` is the second location's, and without a number the first
+one's.  See [On air & locations](manual/locations.html).
 
 ## Button recipes
 
@@ -159,6 +167,7 @@ All arguments are a single int.
 | `/pts/cam/N/speed/sl`            | 0-4   | Active slider speed preset — **0 = no rail, or mount not there** |
 | `/pts/cam/N/slot/M/state`        | 0-3   | Slot M — see below |
 | `/pts/cam/N/recording`           | 0/1   | That camera is **rolling** — see below |
+| `/pts/cam/N/onair`               | 0-2   | 0 off, 1 on preview, 2 on air |
 | `/pts/cam/N/lookat/mode`         | 0/1   | 1 = look-at mode — **buttons 9 and 10 are the ◀/▶ rail ends, not slots** |
 | `/pts/cam/N/lookat/subject`      | -1..7 | Subject currently being tracked, -1 = none |
 | `/pts/cam/N/calib/prompt`        | 0-6   | Calibration step in progress — see below |

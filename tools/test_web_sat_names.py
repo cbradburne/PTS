@@ -41,9 +41,9 @@ print(f"   SAT_SLOTS={SAT_SLOTS} SAT_NAME_LEN={SAT_NAME_LEN} "
 # ---- 2. the page must actually USE the names -------------------------------
 # The decode existing while the row still prints "via SAT n" is the exact bug
 # this file exists to prevent coming back.
-assert "satNames[mountRoute[i - 1]]" in WEB, \
+assert "via ' + escHtml(satNames[via] || 'SAT ' + via)" in WEB, \
     "the mount row is not using satNames — it will still print 'via SAT n'"
-assert "'via SAT '" not in WEB.replace("|| ('SAT ' + mountRoute[i - 1])", ""), \
+assert "via SAT" not in re.sub(r"//.*", "", WEB), \
     "a bare 'via SAT ' literal is still being rendered somewhere"
 print("2. mount row renders the name, number only as fallback  OK")
 
@@ -76,7 +76,7 @@ if not shutil.which("node"):
 blk = re.search(r"( *)if \(cmd === CMD_SAT_NAMES.*?\n\1\}", WEB, re.S)
 assert blk, "CMD_SAT_NAMES handler not found in web_app.h"
 lines = blk.group(0).splitlines()
-body = "\n".join(l for l in lines[1:-1] if "_extActive" not in l)
+body = "\n".join(l for l in lines[1:-1] if "mountsShown()" not in l)
 
 harness = f"""
 const SAT_SLOTS = {SAT_SLOTS}, SAT_NAME_LEN = {SAT_NAME_LEN};

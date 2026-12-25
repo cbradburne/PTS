@@ -9,7 +9,7 @@
 // link.js talks to that page, the only thing this one talks to, and drive.js
 // decides each jog. Opened any other way, it is watch only and moves nothing.
 
-import { Config } from './layout.js';
+import { Config, fromFields, FIRST_CAMERAS, MAX_CAMERAS } from './layout.js';
 import { Engine } from './engine.js';
 import { Detector, MODELS, DEFAULT_MODEL } from './detect.js';
 import { keepPage, openedFromCopy } from './offline.js';
@@ -51,7 +51,7 @@ const log = msg => console.info('[multicam] ' + msg);
 const link = new Link({
   opener: window.opener,
   now: () => performance.now(),
-  onChange: () => { settle(); render(); },
+  onChange: () => { settle(); takeWindows(); render(); },
   onStopAll: () => { arm(false); toast('Stopped from the hub’s page: Move mounts is off'); },
   // Someone else moved the camera, so the hub let it go: so does this page.
   onRelease: (cam, why) => {
@@ -82,6 +82,18 @@ function blind() {
 }
 function settle() { mover.settle(engine.followers, linkView(), blind(), engine.now()); }
 engine.afterRound = now => mover.round(engine.followers, linkView(), blind(), now);
+
+// Where the cameras are, from the hub's page, unless somebody has set it here.
+function takeWindows() {
+  const cfg = engine.cfg, place = link.place;
+  if (cfg.by_hand || !place) return;
+  const { split, cams } = place.views[Math.min(cfg.view, place.views.length - 1)];
+  const cameras = fromFields(split, cams);
+  if (JSON.stringify([split, cameras]) === JSON.stringify([cfg.split, cfg.toJSON().cameras])) return;
+  selWin = null;
+  engine.setConfig({ split, cameras });
+  toast('Windows from the hub: ' + place.name);
+}
 
 function arm(on) {
   mover.arm(on, engine.now());
@@ -585,9 +597,59 @@ function renderSetup(s) {
     if (document.activeElement !== el) el.value = (cfg[f.key] * f.scale).toFixed(f.dp);
   }
   $('#f-model').value = modelKey;
+  renderFrom(cfg);
   drawMultiview(s);
   renderAssign(s);
   renderCamMap(s);
+}
+
+// Whether the windows come from the hub or were set here, which of the
+// switcher's multiviews is the picture, and what is not in it.
+function renderFrom(cfg) {
+  const p = link.place, views = p ? p.views.length : 0, row = $('#view-row');
+  $('#from-row').hidden = !link.opened;
+  $('#from-hub').setAttribute('aria-pressed', cfg.by_hand ? 'false' : 'true');
+  $('#by-hand').setAttribute('aria-pressed', cfg.by_hand ? 'true' : 'false');
+  row.hidden = cfg.by_hand || views < 2;
+  if (row.children.length !== views + 1) {
+    while (row.children.length > 1) row.lastChild.remove();
+    for (let v = 0; v < views; v++) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = String(v + 1);
+      b.setAttribute('aria-label', 'Multiview ' + (v + 1));
+      b.addEventListener('click', () => { engine.setConfig({ view: v }); takeWindows(); });
+      row.appendChild(b);
+    }
+  }
+  [...row.children].slice(1).forEach((b, v) => b.setAttribute('aria-pressed', v === Math.min(cfg.view, views - 1) ? 'true' : 'false'));
+  let says = '';
+  if (link.opened && cfg.by_hand) says = 'Set by hand. It stays like this, whatever the switcher shows.';
+  else if (link.opened && !p) says = 'The hub has not said where the cameras are. Until it does, what is set here counts.';
+  else if (p && !cfg.by_hand) {
+    const out = p.cams.filter(c => !Object.values(cfg.cameras).includes(c)).map(c => 'PTS ' + c);
+    says = p.name + (p.said ? ': as its switcher shows them.'
+                            : ': its switcher has not said what it shows, so inputs 1 to 8 count as the two rows along the bottom.') +
+           (out.length ? ` ${out.join(', ')}: in no window of this multiview.` : '');
+  }
+  $('#from-says').textContent = says;
+}
+
+// The PTS cameras to choose from: the ones at this location, and any other that
+// has a window.
+function choices(cams) {
+  const here = link.place ? link.place.cams : FIRST_CAMERAS;
+  return here.concat(Object.values(cams).filter(c => !here.includes(c)).sort((a, b) => a - b));
+}
+
+// A list of the camera numbers that are not among those.
+function otherCams(shown, pick) {
+  const sel = document.createElement('select');
+  sel.setAttribute('aria-label', 'Another PTS camera');
+  sel.add(new Option('Another…', ''));
+  for (let cam = 1; cam <= MAX_CAMERAS; cam++) if (!shown.includes(cam)) sel.add(new Option('PTS ' + cam, String(cam)));
+  sel.addEventListener('change', () => { if (sel.value) pick(+sel.value); });
+  return sel;
 }
 
 function drawMultiview(s) {
@@ -648,7 +710,8 @@ function renderAssign(s) {
   const box = $('#assign');
   const wins = s.windows;
   const cams = s.config.cameras;
-  const key = selWin + '|' + JSON.stringify(cams) + '|' + wins.length;
+  const list = choices(cams);
+  const key = [selWin, JSON.stringify(cams), wins.length, list].join('|');
   if (key === assignKey) return;
   assignKey = key;
   box.textContent = '';
@@ -664,7 +727,7 @@ function renderAssign(s) {
   head.textContent = 'Window ' + (selWin + 1) + (w.large ? ' (large):' : ' (small):');
   box.appendChild(head);
   const where = windowOf(cams);
-  for (const cam of [null, 1, 2, 3, 4, 5]) {
+  for (const cam of [null, ...list]) {
     const b = document.createElement('button');
     b.type = 'button';
     b.textContent = cam ? 'PTS ' + cam : 'Not tracked';
@@ -674,6 +737,7 @@ function renderAssign(s) {
     b.addEventListener('click', () => setWindow(selWin, cam));
     box.appendChild(b);
   }
+  box.appendChild(otherCams(list, cam => setWindow(selWin, cam)));
 }
 
 // PTS camera -> window index, from the settings' window -> PTS camera.
@@ -688,12 +752,13 @@ function renderCamMap(s) {
   const box = $('#cam-map');
   const wins = s.windows;
   const cams = s.config.cameras;
-  const key = JSON.stringify(cams) + '|' + wins.map(w => (w.large ? 'L' : 's')).join('');
+  const list = choices(cams);
+  const key = JSON.stringify(cams) + '|' + wins.map(w => (w.large ? 'L' : 's')).join('') + '|' + list;
   if (key === mapKey || box.contains(document.activeElement)) return;
   mapKey = key;
   const where = windowOf(cams);
   box.textContent = '';
-  for (let cam = 1; cam <= 5; cam++) {
+  for (const cam of list) {
     const lab = document.createElement('label');
     lab.htmlFor = 'map-' + cam;
     const chip = document.createElement('span');
@@ -720,13 +785,14 @@ function renderCamMap(s) {
 // Show PTS camera `cam` in window `win` (win null: `cam` not tracked), or with
 // cam null, leave window `win` untracked. One camera, one window: the camera
 // leaves its old window, and whatever the window showed is no longer tracked.
+// From here on the windows are set by hand: the hub's no longer change them.
 function setWindow(win, cam, untrack) {
   const cams = Object.assign({}, S.config.cameras);
   const bumped = win !== null && cam && cams[win] && cams[win] !== cam ? cams[win] : null;
   for (const k of Object.keys(cams))
     if ((cam && cams[k] === cam) || (win !== null && +k === win)) delete cams[k];
   if (cam && win !== null && !untrack) cams[win] = cam;
-  const j = engine.setConfig({ cameras: cams });
+  const j = engine.setConfig({ cameras: cams, by_hand: true });
   if (!j.ok) { toast(j.message); return; }
   if (!cam) toast('Window ' + (win + 1) + ' is not tracked');
   else if (win === null || untrack) toast('PTS ' + cam + ' is not tracked');
@@ -747,9 +813,11 @@ document.querySelectorAll('#quad button').forEach(b => b.addEventListener('click
   const split = S.config.split.slice();
   split[+b.dataset.q] = !split[+b.dataset.q];
   selWin = null;
-  const j = engine.setConfig({ split });
+  const j = engine.setConfig({ split, by_hand: true });
   if (j.message) toast(j.message);
 }));
+$('#from-hub').addEventListener('click', () => { engine.setConfig({ by_hand: false }); takeWindows(); });
+$('#by-hand').addEventListener('click', () => engine.setConfig({ by_hand: true }));
 
 for (const f of FIELDS) {
   $('#' + f.id).addEventListener('change', ev => {

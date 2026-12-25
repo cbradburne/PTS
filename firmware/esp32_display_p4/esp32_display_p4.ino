@@ -30,7 +30,7 @@
 #include <esp_heap_caps.h>
 
 // PAD_USB=0 builds it without the USB controller: the USB host never starts
-// and the PAD button just says PAD.
+// and the little controller in the top bar stays grey.
 #ifndef PAD_USB
 #define PAD_USB 1
 #endif
@@ -65,17 +65,15 @@ void setup() {
     // Debug output on UART0: the "UART" Type-C (CH343P).
     Serial.begin(115200);
 
-    // UART link to hub
+    // UART link to hub.  loop() can wait 100 ms for a screen that is being drawn, and
+    // the usual 256 bytes are full after 6 ms of the hub talking.
+    Serial1.setRxBufferSize(4096);
     Serial1.begin(DISP_UART_BAUD, SERIAL_8N1, HUB_RX_PIN, HUB_TX_PIN);
 
     // Initialise display (starts LVGL task on core 1).
     // The send callback fires when the user issues a command from the UI —
     // we forward it to the hub via UART.
     hub_display_init(send_cmd_to_hub);
-
-    // Ask the hub for the paired-mount table (the hub also pushes it at its
-    // own boot, but the display may power up later than the hub).
-    disp_send_raw(DISP_MSG_GET_MOUNT_TABLE, nullptr, 0);
 
 #if PAD_USB
     // The USB host on core 0, after the UI: the controller is read from there
@@ -92,7 +90,8 @@ void loop() {
     while (Serial1.available()) {
         process_uart_byte((uint8_t)Serial1.read());
     }
-    // hub_ui_tick() is a no-op (LVGL runs in its own FreeRTOS task).
+    // LVGL runs in its own FreeRTOS task; this looks after which cameras are shown and
+    // clears a tile the hub has stopped talking about.
     hub_ui_tick();
 }
 
@@ -101,7 +100,7 @@ void loop() {
 // ============================================================
 
 // Mount command (e.g. JOG, STORE_POS) — wrapped in DISP_MSG_SEND_CMD.
-// Called only from LVGL-task event callbacks (single-threaded), so no mutex needed.
+// Whoever calls it holds hub_display.cpp's mutex, so no two are in here at once.
 static void send_cmd_to_hub(uint8_t mount_id, CmdType cmd,
                              const uint8_t *payload, uint8_t plen) {
     uint8_t buf[3 + plen];
@@ -113,8 +112,7 @@ static void send_cmd_to_hub(uint8_t mount_id, CmdType cmd,
 }
 
 // Raw display→hub message (pairing decisions, table requests).  Declared in
-// hub_display.h so the UI code can call it; same single-caller-context rule
-// as send_cmd_to_hub (LVGL task or setup, never concurrently).
+// hub_display.h so the UI code can call it; same rule as send_cmd_to_hub.
 void disp_send_raw(uint8_t type, const uint8_t *payload, uint8_t len) {
     disp_uart_send(Serial1, type, payload, len);
 }
@@ -189,6 +187,10 @@ static void dispatch_msg(uint8_t type, uint8_t len, const uint8_t *d) {
             hub_ui_update_clients(d[0], d[1]);
             break;
 
+        case DISP_MSG_ON_AIR:
+            hub_ui_update_on_air(d, len);
+            break;
+
         case DISP_MSG_UPDATE_SLOTS:
             if (len < 7) break;
             hub_ui_update_slots(d[0],
@@ -237,8 +239,18 @@ static void dispatch_msg(uint8_t type, uint8_t len, const uint8_t *d) {
 
         case DISP_MSG_MOUNT_TABLE:
             // payload: 5 × MAC(6) — paired-mount table (all-zero = unbound)
-            if (len < 30) break;
-            hub_ui_update_mount_table(d);
+            if (len < DISP_MOUNT_TABLE_CAMS * 6) break;
+            hub_ui_update_mount_table(1, d, DISP_MOUNT_TABLE_CAMS);
+            break;
+
+        case DISP_MSG_MORE_MOUNTS:
+            // payload: [0] the first camera, n × MAC(6) — the table from camera 6 on
+            if (len < 1) break;
+            hub_ui_update_mount_table(d[0], d + 1, (len - 1) / 6);
+            break;
+
+        case DISP_MSG_LOCATION:
+            hub_ui_update_location(d, len);
             break;
 
         case DISP_MSG_PAIR_CONFLICT:

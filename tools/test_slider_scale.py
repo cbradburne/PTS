@@ -165,7 +165,7 @@ class _MM(QObject):
 
 def result_for(axis, lo, hi):
     mm = _MM()
-    dlg = FindLimitsDialog(1, mm, axis)
+    dlg = FindLimitsDialog(1, mm, axis, 40)
     dlg._running = True
     mm.limits_found.emit(1, int(axis), lo, hi)
     app.processEvents()

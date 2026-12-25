@@ -43,7 +43,7 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication
 
-from comms import bridge as B, mount_manager as MM
+from comms import bridge as B, locations, mount_manager as MM
 from comms.protocol import Axis, Cmd, PacketReader, build_packet
 from config import mount_config
 from config.mount_config import AppConfig
@@ -209,7 +209,7 @@ hub = Hub(port=PORT)
 wait(lambda: link() == "Hub: 127.0.0.1:PORT (reconnected)")
 hub.mounts = [1, 3]
 wait(lambda: active() == [1, 3])
-click(w._cam_btns[2])
+click(w._cam_btns[3])
 click(slot(3, 1))
 assert flashing(3) == 1, "a recall does not flash its button"
 wait(lambda: hub.heard(Cmd.GOTO_SLOT) == [(3, "GOTO_SLOT")])
@@ -272,13 +272,13 @@ assert not w._set_armed and w._grid._mode == MODE_MOVE, \
     "SET is still armed: the next recall, once the hub is back, would store over that position"
 pressed("Clear, position 2", w._clear_mode_btn, slot(3, 1))
 assert w._store.get_label(3, 1) == "Lectern", "the name went, and the position is still there"
-pressed("Clear, the whole of cam3", w._cam_btns[2])
+pressed("Clear, the whole of cam3", w._cam_btns[3])
 assert w._store.get_label(3, 1) == "Lectern", "the names went, and the positions are still there"
-assert not w._clear_mode and w._cam_btns[2].text() != "Clear", "Clear is still on"
-pressed("Run", w._run_mode_btn, w._cam_btns[2])
+assert not w._clear_mode and w._cam_btns[3].text() != "Clear", "Clear is still on"
+pressed("Run", w._run_mode_btn, w._cam_btns[3])
 assert not w._run_states[3]["active"], "a run is shown that nobody has started"
 w._run_states[3]["active"] = True                    # one that the app itself drives
-pressed("Stop", w._cam_btns[2])
+pressed("Stop", w._cam_btns[3])
 assert not w._run_states[3]["active"], "the run goes on when the hub is back"
 click(w._run_mode_btn)
 pressed("a subject", slot(1, 0))
@@ -307,8 +307,10 @@ hub = Hub(1, 3, port=PORT)
 wait(lambda: active() == [1, 3])
 wait(lambda: hub.heard(Cmd.NAME_SET), say="a name that was given meanwhile did not reach the hub")
 go_on(0.5)
-late = {n for _, n in hub.heard(*Cmd) if n not in ("PING", "NAME_SET") and "GET" not in n.split("_")}
+late = {n for _, n in hub.heard(*Cmd) if n not in ("PING", "NAME_SET", "LOCATION") and "GET" not in n.split("_")}
 assert not late, f"sent when the hub was back: {late}"
+assert {bytes(p.payload) for p in hub.got if p.cmd == Cmd.LOCATION} == {bytes([locations.OP_ASK])}, \
+    "of the locations it only asks"
 assert status() == "" and w._active_mount == 3, window()
 print("   recall, store, clear, run, subjects, homing, the stick: nothing")
 print("   is sent, not later either, and it says so                        OK")
@@ -395,7 +397,7 @@ for pick, selected in ((None, 1), (3, 3)):
     go_on(1.0)
     assert (link(), colour(), active(), status()) == (AWAY, RED, [], ""), f"and then: {window()}"
     if pick:
-        click(w._cam_btns[pick - 1])
+        click(w._cam_btns[pick])
     hub = Hub(port=PORT)
     wait(lambda: br.connected, say="it never connects")
     wait(lambda: link() == "Hub: 127.0.0.1:PORT")

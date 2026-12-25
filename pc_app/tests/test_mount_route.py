@@ -34,6 +34,10 @@ def chk(label, got, want):
     if not ok: fails.append(label)
     print(f"  [{'ok  ' if ok else 'FAIL'}] {label:46s} got={got!r} want={want!r}")
 
+def route(*first):
+    """As the app has it: an entry for every camera there can be."""
+    return list(first) + [0] * (NUM_MOUNTS - len(first))
+
 def feed(routes):
     """Hand the manager a CMD_MOUNT_ROUTE exactly as the hub would send it."""
     pkt = build_packet(0xFE, Cmd.MOUNT_ROUTE, bytes(routes))
@@ -41,8 +45,9 @@ def feed(routes):
     app.processEvents()
 
 print("1. Decoder")
-chk("all direct",      decode_mount_route(bytes([0, 0, 0, 0, 0])), [0, 0, 0, 0, 0])
-chk("mixed routes",    decode_mount_route(bytes([0, 2, 0, 1, 0])), [0, 2, 0, 1, 0])
+chk("all direct",      decode_mount_route(bytes(NUM_MOUNTS)), route())
+chk("mixed routes",    decode_mount_route(bytes(route(0, 2, 0, 1, 0, 3))), route(0, 2, 0, 1, 0, 3))
+chk("a hub that knows five", decode_mount_route(bytes([0, 2, 0, 1, 0])), route(0, 2, 0, 1, 0))
 try:
     decode_mount_route(bytes([0, 0]))
     chk("short payload rejected", False, True)
@@ -54,8 +59,8 @@ seen = []
 mm.mount_route_updated.connect(lambda r: seen.append(list(r)))
 chk("defaults to all-direct", mm.mount_route, [0] * NUM_MOUNTS)
 feed([0, 0, 0, 2, 0])
-chk("cam 4 via satellite 2", mm.mount_route, [0, 0, 0, 2, 0])
-chk("signal emitted",        seen[-1] if seen else None, [0, 0, 0, 2, 0])
+chk("cam 4 via satellite 2", mm.mount_route, route(0, 0, 0, 2, 0))
+chk("signal emitted",        seen[-1] if seen else None, route(0, 0, 0, 2, 0))
 
 n_before = len(seen)
 feed([0, 0, 0, 2, 0])
@@ -66,7 +71,7 @@ print("\n3. Roaming back to the hub clears the badge")
 # never removed, so a mount that returned to the hub's own radio kept a stale
 # satellite attribution — and _mount_sat[] also decides where commands are SENT.
 feed([0, 0, 0, 0, 0])
-chk("cam 4 back to direct", mm.mount_route, [0, 0, 0, 0, 0])
+chk("cam 4 back to direct", mm.mount_route, route())
 
 print("\n4. Config dialog labels")
 feed([0, 3, 0, 2, 0])

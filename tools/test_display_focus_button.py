@@ -198,11 +198,11 @@ print("\n5. what a press sends:")
 # every check on what is sent applies to cam_autofocus().
 ev = disp[disp.index("static void ev_detail_focus(lv_event_t *)"):]
 ev = ev[:ev.index("\n}")]
-assert "cam_autofocus(_detail_cam);" in ev and "_send_cb" not in ev, \
+assert "cam_autofocus(_detail_cam);" in ev and "to_cam(" not in ev, \
     "the FOCUS press does not go through cam_autofocus() for its own camera"
 af_fn = disp[disp.index("static bool cam_autofocus(int i)"):]
 af_fn = af_fn[:af_fn.index("\n}")]
-guard = af_fn[:af_fn.index("_send_cb((uint8_t)")]
+guard = af_fn[:af_fn.index("to_cam((uint8_t)i, CMD_CAM_CONTROL")]
 assert "!_cam[i].cam_linked) return false;" in guard, \
     "a press with no camera paired still sends; the button should be hidden but\n" \
     "    the handler must not depend on that being true"

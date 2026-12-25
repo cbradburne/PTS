@@ -45,7 +45,11 @@ assert link.is_symlink() and os.readlink(link) == "../shared", \
 
 pairs = {
     "MountMotion.h": ("MountMotion.h", {"#include <teensystep4.h>"}),
-    "teensy41_mount_ts3.ino": ("teensy41_mount.ino", set()),
+    # Each says its own name: which of the two builds a mount runs.
+    "teensy41_mount_ts3.ino": ("teensy41_mount.ino", {
+        "            fw.kind    = FW_KIND_TEENSY;",
+        "            fw.version = FW_VERSION_TEENSY;",
+        '    Serial.println(FW_MARK("teensy", FW_VERSION_TEENSY));'}),
 }
 for ts3_name, (prod_name, dropped) in pairs.items():
     ours = lines_without((TS3 / ts3_name).read_text(), lambda ln: "(TS3)" in ln)

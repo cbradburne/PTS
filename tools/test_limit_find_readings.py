@@ -575,6 +575,8 @@ class _Win:
         setText = classmethod(lambda cls, t: setattr(cls, "text", t))
 
     _mm = _MM()
+    _cam_btns = {1: None}                      # the cameras shown here
+    _say_limits = mw.MainWindow._say_limits
 
 
 mw.save_config = lambda cfg: None

@@ -36,6 +36,7 @@
 #     SAT_NAME=Foyer         the satellite's name; _ for a space
 #     SAT_CH=1               its access point's WiFi channel (default 11)
 #   amoled:
+#     AP_PASSWORD=...        as above: it checks wireless updates with it
 #     CAM_NAME=BMPCC         the camera's Bluetooth name: one word, matched
 #                            anywhere in the name (default BMPCC)
 #     BLE_VERBOSE=1          Bluetooth debug logging, into .build/amoled-dbg
@@ -215,15 +216,16 @@ fqbn_for() {
 # are never gated either way, so a quiet build still says when something breaks.
 props_for() {
     _f=""
-    # The WiFi AP password, for every target that raises an AP.  Applied here
-    # rather than per-target because a hub and its satellites must agree on it.
+    # The WiFi AP password, for every target that raises an AP, and for the round
+    # screen, which checks a wireless update with it.  Applied here rather than
+    # per-target because all of them must agree on it.
     #
     # The repository is public, so the password cannot live in it: the source
     # carries a placeholder and the real one is baked at flash time.  Without
     # this the AP comes up as "changeme123", which is published and therefore
     # no password at all.
     case "$1" in
-        hub|hubeth|hubdemo|sat)
+        hub|hubeth|hubdemo|sat|amoled)
             [ -n "${AP_PASSWORD:-}" ] && _f="$_f -DAP_PASSWORD=\"$AP_PASSWORD\"" ;;
     esac
     case "$1" in

@@ -33,6 +33,11 @@
 #include <Arduino.h>
 #include <EEPROM.h>
 #include "MountMotion.h"       // also pulls in protocol.h
+#if __has_include("../shared/fw_info.h")
+  #include "../shared/fw_info.h"   // which firmware this is, for the health report
+#else
+  #include "shared/fw_info.h"
+#endif
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -486,6 +491,24 @@ static void save_full_config() {
 // ---------------------------------------------------------------------------
 // What a find and a homing go by
 // ---------------------------------------------------------------------------
+
+// The usual threshold and speed for the slider and the zoom (shared/protocol.h), once: at
+// the first start with this on a mount that has no find speed in its EEPROM.  Its
+// thresholds are from firmware that felt for the ends another way, and a threshold
+// belongs to its speed.  Whatever is set after that stays.
+static void take_usual_find_settings_once() {
+    uint16_t magic;
+    EEPROM.get(EEPROM_ADDR_FIND_SPEED_MAGIC, magic);
+    if (magic == EEPROM_MAGIC_FIND_SPEED) return;
+    Serial.printf("[find settings] the usual ones, for sl=%d  zm=%d\n",
+                  _cfg.stall_threshold[AXIS_SLIDER], _cfg.stall_threshold[AXIS_ZOOM]);
+    for (Axis axis : { AXIS_SLIDER, AXIS_ZOOM }) {
+        _cfg.stall_threshold[(int)axis] = DEFAULT_STALL_THRESHOLD[(int)axis];
+        mount.setStallThreshold(axis, DEFAULT_STALL_THRESHOLD[(int)axis]);
+    }
+    save_full_config();
+    save_find_speeds();      // 0 and 0, the usual ones, and the magic: from now on its own
+}
 
 // The axis's stall threshold and find speed, as CMD_FIND_LIMITS, CMD_FIND_HOME and
 // CMD_SET_STALL_THRESHOLD bring them after the axis, and kept, so that every client
@@ -2467,6 +2490,7 @@ void setup() {
     while (!Serial && (millis() - t0) < 2000) {}
 
     Serial.println("\n=== Teensy 4.1 Mount ===");
+    Serial.println(FW_MARK("teensyts3", FW_VERSION_TEENSYTS3));   // (TS3)
     Serial.println("    TeensyStep 3 test build (firmware/teensy41_mount_ts3)");   // (TS3)
     Serial.printf("Mount ID: %d\n", THIS_MOUNT_ID);
 
@@ -2478,6 +2502,7 @@ void setup() {
 
     mount.onLimitRun(on_limit_run);
     eeprom_load();
+    take_usual_find_settings_once();
 
     // The pan/tilt dial the look-at switch and start swing run at, from the
     // one this sketch keeps — not left to two defaults happening to agree.
@@ -2670,9 +2695,14 @@ void loop() {
             h.rssi          = 0;
             h.flags         = (anomaly && !periodic) ? 0x01 : 0x00;
             h.node_u32      = 0;
-            uint8_t p[24];
+            FwInfo fw = {};
+            fw.kind    = FW_KIND_TEENSYTS3;      // (TS3)
+            fw.version = FW_VERSION_TEENSYTS3;   // (TS3)
+            fw.built   = fw_built_minutes(__DATE__, __TIME__);
+            uint8_t p[24 + HEALTH_FW_LEN];
             encode_health_payload(p, &h);
-            send_packet(CMD_HEALTH, p, 24);
+            encode_fw_info(p + 24, &fw);
+            send_packet(CMD_HEALTH, p, sizeof(p));
             _health_last_ms = nowh;
             _loop_max_ms    = 0;
             _health_first   = true;

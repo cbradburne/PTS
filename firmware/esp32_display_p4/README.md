@@ -123,7 +123,7 @@ change the defaults in `board_p4.h` (or the `.ino` for `PAD_USB`).
     without the board.
 - **Controller.** Plug one in.  The log should show
   `[PAD] plugged in: 054c:0ce6 ...` and then `[PAD] reading DualSense ...`.
-  Then tap **PAD** in the top bar: the bars move with the sticks.
+  Then tap the controller icon in the top bar: the bars move with the sticks.
 
 ## The layout
 
@@ -161,7 +161,7 @@ joystick does, with the same deadzone, smoothing and 20 Hz jogs:
   CAM tabs do.
 - Anywhere else, the camera chosen last: by a tap, L1/R1 or a detail screen.
   It is shown four ways:
-  - **PAD n** in the top bar;
+  - the number beside the controller icon in the top bar;
   - the blue border on the upper part of that camera's tile;
   - a USB mark beside its name;
   - the colour of a DualSense or DualShock 4's light bar.
@@ -170,7 +170,7 @@ joystick does, with the same deadzone, smoothing and 20 Hz jogs:
 - A finger on the touch joystick or a slider has the camera; the controller
   waits until the finger lifts.
 - Unplugging it mid-move sends that camera its zero jog.
-- The **PAD** panel shows the controller and the jog it is sending, and has an
+- The controller's panel shows what is plugged in and the jog it is sending, and has an
   **On** switch to take it out of play.
 
 **Supported controllers:**

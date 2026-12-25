@@ -112,9 +112,15 @@
 
     <p>Maximum 12 characters; use <code>_</code> for spaces. An over-long name
     fails the build rather than being quietly cut short once the unit is up a
-    pole. Unnamed, a satellite calls itself <code>PTS-Sat-A3F2</code> from its own
+    pole. Never named, a satellite calls itself <code>PTS-Sat-A3F2</code> from its own
     MAC — unique, so two never collide in a scan list, and honest about not having
     been named yet.</p>
+
+    <p>A satellite <strong>keeps the name</strong> it was given, and the WiFi channel
+    if you set one with <code>SAT_CH</code>. Firmware built without them leaves both as
+    they are, so an <a href="building.html#wireless">update without a cable</a> is the
+    same file for every satellite. To rename one, flash it by cable with the new
+    name.</p>
 
     <div class="tip"><b>"Foyer" beats any serial number</b> The person picking a
     satellite is standing next to the mount, looking at a list. A room name tells
@@ -147,8 +153,9 @@
     mount a message is for — and never looks at a payload. Everything else stays
     in the hub.</p>
 
-    <p>That is why a satellite needs no firmware update when the protocol grows,
-    and why exactly one device ever transmits to a given mount, so there is no
+    <p>That is why a satellite needs no firmware update when the protocol grows
+    (only a camera numbered above 5 needs <a href="locations.html#numbers">current
+    firmware</a> on it), and why exactly one device ever transmits to a given mount, so there is no
     duplicate-command handling to go wrong.</p>
 
     <div class="note"><b>The hub's own WiFi is unchanged</b> Adding satellites

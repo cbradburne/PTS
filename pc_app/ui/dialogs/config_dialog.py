@@ -3,6 +3,8 @@ Config dialog — per-mount settings.
 
 Tabs:
   - General: COM port, CV mount assignment, joystick deadzone
+  - Mounts: the hub's pairing table
+  - Firmware: what every board runs, and updates (firmware_page.py)
   - Mount 1-5: orientation, speed presets, stall thresholds
 """
 from __future__ import annotations
@@ -16,8 +18,11 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtGui import QFontDatabase
 
+from config.here import Here
 from config.mount_config import AppConfig, SpeedPreset, save_config
 from comms.bridge import Bridge
+from ui.dialogs.firmware_page import FirmwarePage
+from ui.dialogs.location_box import LocationBox
 from comms.limit_find import find_speed_unit
 from comms.mount_manager import MountManager
 from comms.protocol import AxisGroup, Axis, NUM_MOUNTS as _NUM_MOUNTS
@@ -60,7 +65,7 @@ class ConfigDialog(QWidget):
 
     def __init__(self, config: AppConfig, mount_manager: MountManager,
                  bridge: Bridge, position_store=None, parent=None,
-                 name_sync=None):
+                 name_sync=None, here=None):
         # Exactly what CVWindow uses, because CVWindow has never had the macOS
         # fullscreen problem: a parented QWidget with the Dialog flag, shown
         # with show() + raise_() and NO activateWindow().
@@ -77,6 +82,7 @@ class ConfigDialog(QWidget):
         self._names   = name_sync     # NameSync: the hub's names, or None
         self._mm      = mount_manager
         self._bridge  = bridge
+        self._here    = here or Here(mount_manager, config, self)
         self._tabs    = None   # set in _build
         # Track which mounts have had their CONFIG_REPORT applied this session.
         # Once a mount's report is applied we stop overwriting spinboxes so the
@@ -111,9 +117,11 @@ class ConfigDialog(QWidget):
         # Names arrive on their own message and can land either side of the
         # route, so redraw on both rather than assuming an order.
         self._mm.sat_names_updated.connect(self._refresh_sat_names)
-        self._refresh_mount_table(self._mm.mount_table())
+        self._refresh_mount_table()
         self._refresh_mount_route(self._mm.mount_route)
         self._mm.request_mount_table()   # hub answers with the table AND the routes
+        self._here.changed.connect(self._on_place_changed)
+        self._mm.location_heard.connect(self._refresh_mount_table)
 
     # ── QDialog-compatible surface (this is a QWidget — see class note) ──
     def accept(self) -> None:
@@ -207,7 +215,7 @@ class ConfigDialog(QWidget):
         else:
             self._names_note.setText(
                 "This hub's firmware keeps no names, so they are kept on this PC: "
-                "the 5 camera names and 50 position names load from Default.json "
+                "the names of the cameras and of their positions load from Default.json "
                 "at startup.  Editing a name updates the working copy only — use "
                 "these buttons to save, load, or set the startup defaults.\n"
                 "Files live in your Documents/PTS folder.")
@@ -231,50 +239,12 @@ class ConfigDialog(QWidget):
         layout = QVBoxLayout(self)
         self._tabs = QTabWidget()
 
-        # Pre-populate each mount's MountConfig from the cached CONFIG_REPORT
-        # (if one has been received since app start) so that the spinboxes are
-        # initialised with the Teensy's live values before the tab is built.
-        # Adding the mount to _config_fetched immediately prevents any late-arriving
-        # CONFIG_REPORT response from resetting spinboxes the user has already edited.
-        for mid in range(1, 6):
-            cr = self._mm.state(mid).last_config_report
-            if cr is None:
-                continue
-            mc = self._config.mount(mid)
-            mc.has_slider    = cr.has_slider
-            mc.pan_invert    = cr.pan_invert
-            mc.tilt_invert   = cr.tilt_invert
-            mc.slider_invert = cr.slider_invert
-            mc.zoom_invert   = cr.zoom_invert
-            mc.lanc_zoom     = cr.lanc_zoom
-            mc.look_at_mode  = cr.look_at_mode
-            for i, (spd, acc) in enumerate(cr.pt_presets):
-                mc.pan_tilt_presets.set(i + 1, SpeedPreset(
-                    max(1, min(720,  spd)), max(1, min(2000, acc))))
-            for i, (spd, acc) in enumerate(cr.sl_presets):
-                mc.slider_presets.set(i + 1, SpeedPreset(
-                    max(1, min(1000, spd)), max(1, min(5000, acc))))
-            zm_spd, zm_acc = cr.zm_preset
-            mc.zoom_preset = SpeedPreset(max(1, min(360, zm_spd)), max(1, min(2000, zm_acc)))
-            if cr.stall_threshold_slider > 0:
-                mc.stall_threshold_slider = cr.stall_threshold_slider
-            if cr.stall_threshold_zoom > 0:
-                mc.stall_threshold_zoom = cr.stall_threshold_zoom
-            mc.find_speed_slider = getattr(cr, "find_speed_slider", 0)
-            mc.find_speed_zoom   = getattr(cr, "find_speed_zoom", 0)
-            # Do NOT add to _config_fetched here — the first live CONFIG_REPORT
-            # that arrives after the dialog opens will still update the spinboxes
-            # (this handles the case where the cache is slightly stale).
-            # _config_fetched is only populated by _on_config_report itself.
-
-        # Explicit tab-index → mount map, so adding/reordering tabs can't
-        # silently make _on_tab_changed request config for the wrong camera.
-        self._tab_mount: dict[int, int] = {}
         self._tabs.addTab(self._build_general_tab(), "General")
         self._tabs.addTab(self._build_mounts_tab(),  "Mounts")
-        for mid in range(1, 6):
-            idx = self._tabs.addTab(self._build_mount_tab(mid), f"Camera {mid}")
-            self._tab_mount[idx] = mid
+        self._tabs.addTab(_scrollable(FirmwarePage(self._bridge, self._config)), "Firmware")
+        self._first_cam_tab = self._tabs.count()
+        self._cam_tabs: dict[int, QWidget] = {}       # by camera number
+        self._show_cam_tabs()
 
         # Request config when the user switches to a mount tab
         self._tabs.currentChanged.connect(self._on_tab_changed)
@@ -290,24 +260,89 @@ class ConfigDialog(QWidget):
         layout.addWidget(buttons)
 
     # ------------------------------------------------------------------
+    # The cameras of this PC's location
+    # ------------------------------------------------------------------
+
+    def _on_place_changed(self) -> None:
+        """This PC shows other cameras: a change made here, on Mounts, or anywhere."""
+        self._fill_ops()
+        self._refresh_mount_table()
+        self._show_cam_tabs()
+
+    def _show_cam_tabs(self) -> None:
+        """A tab for each camera shown, in the order of the rows.  One that stays keeps
+        what was typed in it."""
+        cams = self._config.cams
+        for cam in [c for c in self._cam_tabs if c not in cams]:
+            tab = self._cam_tabs.pop(cam)
+            self._tabs.removeTab(self._tabs.indexOf(tab))
+            tab.deleteLater()
+            self._config_fetched.discard(cam)
+        for index, cam in enumerate(cams, self._first_cam_tab):
+            if cam not in self._cam_tabs:
+                self._take_last_report(cam)
+                self._cam_tabs[cam] = self._build_mount_tab(cam)
+                self._tabs.insertTab(index, self._cam_tabs[cam], f"Camera {cam}")
+            elif self._tabs.indexOf(self._cam_tabs[cam]) != index:
+                self._tabs.tabBar().moveTab(self._tabs.indexOf(self._cam_tabs[cam]), index)
+
+    @staticmethod
+    def _put(layout, old: "QWidget | None", new: QWidget) -> QWidget:
+        """`new` in the place of `old`."""
+        if old is None:
+            layout.addWidget(new)
+        else:
+            layout.replaceWidget(old, new)
+            old.hide()
+            old.deleteLater()
+        return new
+
+    # ------------------------------------------------------------------
     # Live config helpers
     # ------------------------------------------------------------------
 
+    def _take_last_report(self, mount_id: int) -> None:
+        """What this mount last reported, if it did since the app started, so that its
+        tab opens with its own values.  The first report that comes while the window is
+        open still updates them (_on_config_report): this one can be a little old."""
+        cr = self._mm.state(mount_id).last_config_report
+        if cr is None:
+            return
+        mc = self._config.mount(mount_id)
+        mc.has_slider    = cr.has_slider
+        mc.pan_invert    = cr.pan_invert
+        mc.tilt_invert   = cr.tilt_invert
+        mc.slider_invert = cr.slider_invert
+        mc.zoom_invert   = cr.zoom_invert
+        mc.lanc_zoom     = cr.lanc_zoom
+        mc.look_at_mode  = cr.look_at_mode
+        for i, (spd, acc) in enumerate(cr.pt_presets):
+            mc.pan_tilt_presets.set(i + 1, SpeedPreset(
+                max(1, min(720,  spd)), max(1, min(2000, acc))))
+        for i, (spd, acc) in enumerate(cr.sl_presets):
+            mc.slider_presets.set(i + 1, SpeedPreset(
+                max(1, min(1000, spd)), max(1, min(5000, acc))))
+        zm_spd, zm_acc = cr.zm_preset
+        mc.zoom_preset = SpeedPreset(max(1, min(360, zm_spd)), max(1, min(2000, zm_acc)))
+        if cr.stall_threshold_slider > 0:
+            mc.stall_threshold_slider = cr.stall_threshold_slider
+        if cr.stall_threshold_zoom > 0:
+            mc.stall_threshold_zoom = cr.stall_threshold_zoom
+        mc.find_speed_slider = getattr(cr, "find_speed_slider", 0)
+        mc.find_speed_zoom   = getattr(cr, "find_speed_zoom", 0)
+
     def _request_all_configs(self) -> None:
-        """Ask every connected mount for its current config."""
+        """Ask every camera shown that is on for its current config."""
         if not self._bridge.connected:
             return
-        for mid in range(1, _NUM_MOUNTS + 1):
+        for mid in self._cam_tabs:
             if self._mm.state(mid).connected:
                 self._mm.send_get_config(mid)
 
     def _on_tab_changed(self, index: int) -> None:
-        """Request a camera's config when its tab is opened.
-
-        Uses the explicit map built in _build() — General and Mounts simply
-        aren't in it, so they no-op.
-        """
-        mount_id = self._tab_mount.get(index)
+        """Request a camera's config when its tab is opened."""
+        tab = self._tabs.widget(index)
+        mount_id = next((cam for cam, t in self._cam_tabs.items() if t is tab), None)
         if mount_id is None:
             return
         # Only request if we haven't already applied a CONFIG_REPORT for this mount.
@@ -323,7 +358,7 @@ class ConfigDialog(QWidget):
         Subsequent reports (echoed by CMD_SET_STALL_THRESHOLD, CMD_SET_ORIENTATION,
         or a tab-switch retry) are ignored so user edits are never clobbered.
         """
-        if mount_id in self._config_fetched:
+        if mount_id in self._config_fetched or mount_id not in self._cam_tabs:
             return
         self._config_fetched.add(mount_id)
         key = f"m{mount_id}"
@@ -478,7 +513,7 @@ class ConfigDialog(QWidget):
 
         # ---- CV mount ----
         self._cv_mount_spin = QSpinBox()
-        self._cv_mount_spin.setRange(1, 5)
+        self._cv_mount_spin.setRange(1, _NUM_MOUNTS)
         self._cv_mount_spin.setValue(self._config.cv_mount_id)
         form.addRow("CV tracking mount:", self._cv_mount_spin)
 
@@ -559,10 +594,11 @@ class ConfigDialog(QWidget):
             # window is destroyed, where a lambda would outlive it.
             self._names.mode_changed.connect(self._on_names_mode)
 
-        # ---- Slider / Zoom / Ref grid (all 5 cameras) ----
+        # ---- Slider / Zoom / Ref grid ----
         # "&&" — a lone '&' is a Qt mnemonic marker and renders as an underscore.
         ops_box = QGroupBox("Homing && Reference")
         ops_vl  = QVBoxLayout(ops_box)
+        self._ops_vl, self._ops_grid = ops_vl, None
         ops_note = QLabel(
             "Home: drives the axis to its end stop, zeroes position, then backs off.\n"
             "Ref: zeroes the look-at angular reference at the camera's current position."
@@ -570,11 +606,26 @@ class ConfigDialog(QWidget):
         ops_note.setWordWrap(True)
         ops_vl.addWidget(ops_note)
 
-        grid = QGridLayout()
+        self._fill_ops()
+        form.addRow(ops_box)
+
+        outer.addWidget(inner)
+        outer.addStretch()      # spare space collects here, below Homing & Reference
+
+        # Scroll rather than squash: without this the tab's groups get crushed
+        # below their natural height when the dialog is short (the Home/Ref
+        # buttons overlap their own labels).
+        return _scrollable(w)
+
+    def _fill_ops(self) -> None:
+        """Slider Home, Zoom Home and Ref, a column for each camera shown."""
+        host = QWidget()
+        grid = QGridLayout(host)
+        grid.setContentsMargins(0, 0, 0, 0)
         grid.setSpacing(6)
 
         # Header — camera labels
-        for col, mid in enumerate(range(1, 6), start=1):
+        for col, mid in enumerate(self._config.cams, start=1):
             lbl = QLabel(self._config.mount_label(mid))
             lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
             lbl.setStyleSheet("font-weight: bold;")
@@ -587,7 +638,7 @@ class ConfigDialog(QWidget):
             grid.addWidget(lbl, row, 0)
 
         # Buttons
-        for col, mid in enumerate(range(1, 6), start=1):
+        for col, mid in enumerate(self._config.cams, start=1):
             sl_btn = QPushButton("Home")
             zm_btn = QPushButton("Home")
             ref_btn = QPushButton("Ref")
@@ -599,17 +650,7 @@ class ConfigDialog(QWidget):
             grid.addWidget(sl_btn,  1, col)
             grid.addWidget(zm_btn,  2, col)
             grid.addWidget(ref_btn, 3, col)
-
-        ops_vl.addLayout(grid)
-        form.addRow(ops_box)
-
-        outer.addWidget(inner)
-        outer.addStretch()      # spare space collects here, below Homing & Reference
-
-        # Scroll rather than squash: without this the tab's groups get crushed
-        # below their natural height when the dialog is short (the Home/Ref
-        # buttons overlap their own labels).
-        return _scrollable(w)
+        self._ops_grid = self._put(self._ops_vl, self._ops_grid, host)
 
     # ------------------------------------------------------------------
     # Mounts tab — the hub's pairing table (view / forget)
@@ -630,8 +671,34 @@ class ConfigDialog(QWidget):
             "pops a Replace / Ignore prompt.")
         pair_note.setWordWrap(True)
         pair_vl.addWidget(pair_note)
+        self._pair_vl, self._pair_grid = pair_vl, None
+        self._pair_rows: list[tuple[int, str]] = []
+        self._fill_pairs(self._pairs_now())
 
-        pair_grid = QGridLayout()
+        vl.addWidget(pair_box)
+        self._location_box = LocationBox(self._mm, self._bridge, self._here)
+        vl.addWidget(self._location_box)
+        vl.addStretch()
+        return _scrollable(w)
+
+    def _pairs_now(self) -> list[tuple[int, str]]:
+        """Every row of Paired Mounts and what it is called: the cameras shown here, paired
+        or not, then any other that is paired, with the location it is at.  One that is at
+        none is seen nowhere else."""
+        cams, places = self._config.cams, self._mm.locations.all.values()
+        rows = [(cam, self._config.mount_label(cam)) for cam in cams]
+        for cam, mac in enumerate(self._mm.mount_table(), 1):
+            if any(mac) and cam not in cams:
+                at = ", ".join(p.label for p in places if cam in p.cams)
+                rows.append((cam, f"Cam {cam}  ({at or 'at no location'})" if places
+                             else f"Cam {cam}"))
+        return rows
+
+    def _fill_pairs(self, rows: list[tuple[int, str]]) -> None:
+        self._pair_rows = rows
+        host = QWidget()
+        pair_grid = QGridLayout(host)
+        pair_grid.setContentsMargins(0, 0, 0, 0)
         pair_grid.setSpacing(8)
         # Ask Qt for the platform's real fixed-width face.  A CSS
         # "font-family: monospace" is not a family that exists on macOS, and
@@ -640,8 +707,8 @@ class ConfigDialog(QWidget):
         self._pair_mac_lbls:    dict[int, QLabel]      = {}
         self._pair_via_lbls: dict = {}
         self._pair_forget_btns: dict[int, QPushButton] = {}
-        for row, mid in enumerate(range(1, 6)):
-            cam_lbl = QLabel(self._config.mount_label(mid))
+        for row, (mid, label) in enumerate(rows):
+            cam_lbl = QLabel(label)
             cam_lbl.setStyleSheet("font-weight: bold;")
             cam_lbl.setMinimumHeight(30)
             mac_lbl = QLabel("—")
@@ -664,11 +731,7 @@ class ConfigDialog(QWidget):
             self._pair_via_lbls[mid]    = via_lbl
             self._pair_forget_btns[mid] = forget_btn
         pair_grid.setColumnStretch(1, 1)
-        pair_vl.addLayout(pair_grid)
-
-        vl.addWidget(pair_box)
-        vl.addStretch()
-        return _scrollable(w)
+        self._pair_grid = self._put(self._pair_vl, self._pair_grid, host)
 
     @staticmethod
     def _fmt_mac(mac: bytes) -> str:
@@ -682,24 +745,27 @@ class ConfigDialog(QWidget):
         -85 when that satellite drops and it falls back to the hub — the same
         mount, unmoved, with nothing else on screen to explain the change."""
         self._route = list(route)
-        for mid in range(1, 6):
+        for mid, lbl in self._pair_via_lbls.items():
             via = route[mid - 1] if len(route) >= mid else 0
-            lbl = self._pair_via_lbls.get(mid)
-            if lbl is not None:
-                # "via Foyer" beats "via SAT 2": the slot number is TCP accept
-                # order and tells nobody which box in the building to go and
-                # look at.  mount_manager falls back to the number for a
-                # satellite that has not given a name.
-                lbl.setText(f"via {self._mm.sat_label(via)}" if via else "")
+            # "via Foyer" beats "via SAT 2": the slot number is TCP accept
+            # order and tells nobody which box in the building to go and
+            # look at.  mount_manager falls back to the number for a
+            # satellite that has not given a name.
+            lbl.setText(f"via {self._mm.sat_label(via)}" if via else "")
 
     def _refresh_sat_names(self, _names: dict) -> None:
         """A satellite named itself — relabel the rows already on screen."""
         self._refresh_mount_route(getattr(self, "_route", []))
 
-    def _refresh_mount_table(self, table: list) -> None:
-        """Update the Paired Mounts rows from the hub's table (5 × 6-byte MAC)."""
-        for mid in range(1, 6):
-            mac   = table[mid - 1] if len(table) >= mid else b"\x00" * 6
+    def _refresh_mount_table(self, _news=None) -> None:
+        """Update the Paired Mounts rows from the hub's table."""
+        rows = self._pairs_now()
+        if rows != self._pair_rows:
+            self._fill_pairs(rows)
+            self._refresh_mount_route(getattr(self, "_route", []))
+        table = self._mm.mount_table()
+        for mid, _label in rows:
+            mac   = table[mid - 1]
             bound = any(mac)
             self._pair_mac_lbls[mid].setText(self._fmt_mac(mac) if bound else "— unpaired —")
             self._pair_forget_btns[mid].setVisible(bound)
@@ -935,9 +1001,9 @@ class ConfigDialog(QWidget):
                    "Runs into the end and keeps going → raise it.")
         sg_slider.setToolTip(_sg_tip)
         # The find divides the zoom's number by 5 and ROUNDS it (MountMotion's
-        # _applyStallThreshold), so 78-82 all give the chip 16.
+        # _applyStallThreshold), so 68-72 all give the chip 14.
         sg_zoom.setToolTip(_sg_tip + "\n\nZoom only changes in steps of 5: it is "
-                                     "divided by 5 and rounded,\nso 78 to 82 all "
+                                     "divided by 5 and rounded,\nso 68 to 72 all "
                                      "act the same.")
         # And how fast it runs at the ends.  The driver reads the load from the
         # voltage the turning motor makes: at a low speed there is little of it, and
@@ -1057,6 +1123,7 @@ class ConfigDialog(QWidget):
     # ------------------------------------------------------------------
 
     def _apply(self) -> None:
+        self._location_box.apply()             # a field still being typed in counts too
         # General — connection
         if self._tcp_radio.isChecked():
             self._config.bridge_mode     = "tcp"
@@ -1095,7 +1162,7 @@ class ConfigDialog(QWidget):
         # Unconnected cameras have no authoritative values (checkboxes show stale
         # local defaults), so writing them would corrupt the grid state.
         from comms.protocol import Axis as _Axis
-        for mount_id in range(1, 6):
+        for mount_id in self._cam_tabs:
             if not self._mm.state(mount_id).connected:
                 continue
 

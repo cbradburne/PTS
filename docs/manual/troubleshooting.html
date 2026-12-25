@@ -66,7 +66,7 @@
 
     <h2>Common issues</h2>
 
-    <h3>A mount won't connect (ring not green)</h3>
+    <h3>A mount won't connect (its ring stays grey)</h3>
     <ul>
       <li>Check it's <strong>paired to the right hub</strong> and camera number —
       hold the screen 1.5 s to open Setup (<a href="pairing.html">Pairing</a>).</li>
@@ -76,7 +76,31 @@
       mount.</li>
       <li>Two mounts on the same number trigger a <strong>conflict prompt</strong> —
       resolve it (Replace / Ignore) from any surface: the hub touchscreen, the web
-      app's Mounts page, or the PC app (<a href="pairing.html">Pairing</a>).</li>
+      app, or the PC app (<a href="pairing.html">Pairing</a>).</li>
+      <li>A number <strong>above 5</strong> needs
+      <a href="locations.html#numbers">current firmware</a> on the hub, and on the
+      satellite if the mount is on one.</li>
+    </ul>
+
+    <h3>A camera is missing on a screen</h3>
+    <ul>
+      <li>Each PC, phone and display shows the cameras of one
+      <a href="locations.html#locations">location</a>. Is this one at the right place,
+      and is the camera one of that location's five?
+      <strong>Config → Mounts</strong> lists every paired mount and where it is.</li>
+    </ul>
+
+    <h3>No red or green borders</h3>
+    <ul>
+      <li><strong>Config → Mounts → Location</strong> says whether the switcher
+      answers. <em>No answer</em>: check its address, and that it is on the hub's own
+      network.</li>
+      <li><em>No connection free</em>: an ATEM accepts only a few programs and panels at
+      a time. Close one.</li>
+      <li><em>Connected</em>, but the border is round the wrong camera: check which
+      <strong>input</strong> each camera is on.</li>
+      <li><strong>Test</strong> shows whether the screens themselves work. They need
+      current firmware, and the PC app its newest version.</li>
     </ul>
 
     <h3>The PC app won't connect</h3>

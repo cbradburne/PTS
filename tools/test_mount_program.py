@@ -8,8 +8,10 @@ mount, so what goes wrong in here is dear to put right.
 
   settings    a stall threshold and a find speed are taken from every command that
               brings them, reported, kept through a power cut, and left alone by a
-              client that sends neither.  A mount flashed over firmware that had no
-              find speed runs at the usual one and keeps all the rest it had learnt
+              client that sends neither.  A new mount has the usual ones (asked for on
+              2026-12-24 for every camera: the slider 40 at 25 mm/s, the zoom 70 at 180
+              degrees/s), and so has one flashed over firmware that had no find speed:
+              once, and it keeps all the rest it had learnt
   a find      runs at the threshold and speed that came with it, tells of every run
               at an end stop as it ends, and of the result.  The limits outlive a
               power cut: after a homing, which takes its own, runs to both ends reach
@@ -141,8 +143,8 @@ def check_settings(exe, who):
     said = m.on(P.pkt_get_config(CAM), "run 0.1")
     assert [c for c, *_ in said] == [Cmd.CONFIG_REPORT], f"{who}: asked for its config, a new mount says {said}"
     new = goes_by(said[0][1])
-    usual = P.FIND_SPEED_SLIDER_DEFAULT, P.FIND_SPEED_ZOOM_DEFAULT
-    assert (new[0][1], new[1][1]) == usual, f"{who}: a new mount's find speeds are {new}, not {usual}"
+    usual = (P.STALL_THRESHOLD_SLIDER_DEFAULT, P.FIND_SPEED_SLIDER_DEFAULT), (P.STALL_THRESHOLD_ZOOM_DEFAULT, P.FIND_SPEED_ZOOM_DEFAULT)
+    assert new == usual == ((40, 25), (70, 180)), f"{who}: a new mount goes by {new}, not {usual}"
 
     # Everything else a mount has learnt, to see that it is still there afterwards.
     m.on(P.pkt_set_orientation(CAM, True, False, True, slider_end_margin_mm=17),
@@ -173,13 +175,40 @@ def check_settings(exe, who):
     assert state.slider_max_steps == 20000, f"{who}: and the slider's limits: {state}"
 
     # Flashed over firmware that had no find speed: the EEPROM is as it was, but for that.
+    # Its thresholds were for another way of finding the ends, so they go with it.
     image = bytearray(m.file.read_bytes())
     for lies_there in (b"\xff" * 6, b"\x00" * 6, b"\x12\x34\x56\x78\x9a\xbc"):
         image[604:610] = lies_there
         m.file.write_bytes(image)
+        m.on("run 0.1")
+        got = m.config()                         # at the start after that, so it was kept
+        assert goes_by(got) == usual, f"{who}: flashed over older firmware, with {lies_there.hex()} where the find speeds go: {goes_by(got)}"
+        for kept in vars(after):
+            if kept not in ("stall_threshold_slider", "stall_threshold_zoom", "find_speed_slider", "find_speed_zoom"):
+                assert getattr(got, kept) == getattr(after, kept), f"{who}: and with it went {kept}: {getattr(after, kept)} is {getattr(got, kept)}"
+        state = m.on(P.pkt_get_state(CAM), "run 0.1")[-1][1]
+        assert state.slider_max_steps == 20000, f"{who}: and the slider's limits: {state}"
+        # Once: what a client sets after that stays, though it sends no speed.
+        m.on(P.pkt_set_stall_threshold(CAM, Axis.SLIDER, 52), "run 0.1")
         got = m.config()
-        assert goes_by(got) == ((41, usual[0]), (77, usual[1])), f"{who}: flashed over older firmware, with {lies_there.hex()} where the find speeds go: {goes_by(got)}"
-        assert (got.pan_invert, got.slider_end_margin_mm, got.sl_presets) == (after.pan_invert, 17, after.sl_presets), f"{who}: and it forgets the rest: {got}"
+        assert goes_by(got) == ((52, usual[0][1]), usual[1]), f"{who}: the slider's set to 52 afterwards, and after a power cut: {goes_by(got)}"
+
+    # And they count from that first start on: homed at once, as a display asks for it.
+    image[604:610] = b"\xff" * 6
+    m.file.write_bytes(image)
+    said = m.on(*(p for axis in (Axis.SLIDER, Axis.ZOOM) for p in (P.build_packet(CAM, Cmd.FIND_HOME, bytes([axis])), f"until {int(Cmd.HOME_COMPLETE)} 100", "stands 20")))
+    runs = {d.axis: (d.trip, d.speed) for c, d, _ in said if c == Cmd.FIND_RUN}
+    assert runs == {Axis.SLIDER: (2 * 40, 25 * 160), Axis.ZOOM: (2 * 70 // 5, 180 * 6400 // 360)}, \
+        f"{who}: flashed over older firmware, and homed at once: trip points and steps a second {runs}"
+    m.on(P.pkt_set_stall_threshold(CAM, Axis.SLIDER, 52), "run 0.1")
+
+    # A layout of the settings that this firmware does not know: they start afresh, but
+    # the thresholds and speeds have a place of their own.
+    image = bytearray(m.file.read_bytes())
+    image[0:2] = b"\x0b\xcb"
+    m.file.write_bytes(image)
+    got = m.config()
+    assert not got.pan_invert and goes_by(got) == ((52, usual[0][1]), usual[1]), f"{who}: with settings of another layout: {got}"
 
 
 def find(m, axis, threshold, speed, **more):

@@ -10,18 +10,22 @@
  *   2. The layout, scaled — see "Layout scale" below.  Every coordinate in this
  *      file is written in 800 × 480 design units and drawn at the same
  *      physical size on the 7" glass, at 1.28 × the pixels.
- *   3. The USB controller: the PAD button in the top bar, the controller
- *      panel, the mark on the driven camera's tile and CAM tab, and
- *      pad_timer_cb(), which reads it.  The Home screen's tiles are split in
- *      two for it: the upper card chooses the controller's camera, the lower
- *      card opens the camera's screen and carries the moving/idle border.
+ *   3. The USB controller: the little controller at the far left of the top
+ *      bar, its panel, the same mark on the driven camera's tile and CAM tab,
+ *      and pad_timer_cb(), which reads it.  The Home screen's tiles are split
+ *      in two for it: the upper card chooses the controller's camera, the
+ *      lower card opens the camera's screen and carries the moving/idle border.
  */
 
 #include <Arduino.h>
 #include "hub_display.h"
 #include "../shared/disp_uart.h"
 #include "../shared/disp_run.h"
+#include "../shared/on_air.h"
+#include "../shared/locations.h"
+#include "../shared/fw_esp.h"     // which firmware this is, for the health report
 #include <lvgl.h>
+#include <Preferences.h>
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
 #include <freertos/FreeRTOS.h>
@@ -30,6 +34,7 @@
 #include "board_p4.h"
 #include "usb_pad.h"
 #include "pad_map.h"
+#include "pad_icon.h"
 
 // ============================================================
 //  Layout scale (P4)
@@ -197,15 +202,13 @@ static volatile bool          _la_refresh_pending = false;
 // task (core 1) — same volatile-flag pattern as _la_refresh_pending.  The
 // _mp_act_* flags flow the other way: set in LVGL event callbacks, processed
 // in the task tick (keeps event-context work minimal, like NavAction).
-static uint8_t                _mount_table[5][6]     = {};   // zero = unbound
+static uint8_t                _mount_table[NUM_MOUNTS][6] = {};   // zero = unbound
 static volatile bool          _mounts_table_pending  = false;
-static uint8_t                _pc_cam                = 0;    // conflict prompt cam 1-5
+static uint8_t                _pc_cam                = 0;    // conflict prompt: which camera
 static uint8_t                _pc_new[6], _pc_old[6];        // claimant / current owner
 static volatile bool          _pc_show_pending       = false;
 static volatile bool          _pc_clear_pending      = false;
-static volatile bool          _mp_act_open           = false;
-static volatile bool          _mp_act_close          = false;
-static volatile uint8_t       _mp_act_forget         = 0;    // cam 1-5
+static volatile uint8_t       _mp_act_forget         = 0;    // which camera
 static volatile int8_t        _mp_act_decide         = -1;   // 0=ignore 1=replace
 
 // _pending_screen is only used by direct lv_scr_load deferrals (no longer
@@ -224,7 +227,111 @@ static StaticTask_t _lvgl_task_static_buf;
 // ============================================================
 
 static hub_send_fn_t    _send_cb   = nullptr;
+
+// ---- Whose row is whose ----------------------------------------------------
+// This display shows five cameras, those of its location (shared/locations.h), in five
+// ROWS, and everything in this file goes by the row, 0 to 4, the colours included.  A
+// camera's number, 1 to 20, is met at the edges only: what comes from the hub goes
+// through row_of(), what goes to a mount through to_cam(), and what is read on the
+// screen is _row_cam[].
+//
+// Which location it is, is this display's own choice, made on Config's Mounts page.
+// The rows change on loop() only (location_tick()), which takes the hub's messages as
+// well, so none of those can land in a row that has just changed; and with the mutex
+// held, for the LVGL task's sake.
+static uint8_t         _row_cam[5] = { 1, 2, 3, 4, 5 };   // 0 is an empty row
+static uint8_t         _here  = 0;                        // the location this display is at
+static uint8_t         _there = 0;                        // those there are, as bits; 0: the hub has not said
+static Location        _place[LOC_MAX];                   // their names and cameras
+static volatile int8_t _mp_act_here = -1;                 // one chosen on the Mounts page
+
+static int row_of(uint8_t cam) {
+    for (int i = 0; i < 5; i++) if (cam && _row_cam[i] == cam) return i;
+    return -1;
+}
+
+static uint8_t first_row() {
+    for (uint8_t i = 0; i < 5; i++) if (_row_cam[i]) return i;
+    return 0;
+}
+
+// An empty row is sent nothing: on the wire, its 0 would be every mount there is.
+static void to_cam(uint8_t row, CmdType cmd, const uint8_t *payload, uint8_t plen) {
+    if (_send_cb && row < 5 && _row_cam[row]) _send_cb(_row_cam[row], cmd, payload, plen);
+}
+
+static bool several_places() { return _there & (_there - 1); }
+// The hub has locations, and this display's is none of them: it was removed, or this
+// is another hub.
+static bool place_gone() { return _there && !(_there >> _here & 1); }
+
+// Kept over a power cut, with the cameras it had: so it starts with the right ones, and
+// has some with a hub that knows no locations.
+static uint8_t _kept[6] = { 0, 1, 2, 3, 4, 5 };
+
+static void place_load() {
+    uint8_t     k[6];
+    Preferences p;
+    p.begin("place");
+    bool good = p.getBytes("at", k, sizeof(k)) == sizeof(k) && k[0] < LOC_MAX;
+    p.end();
+    for (int i = 1; good && i < 6; i++) good = k[i] <= NUM_MOUNTS;
+    if (!good) return;
+    memcpy(_kept, k, sizeof(k));
+    _here = k[0];
+    memcpy(_row_cam, k + 1, 5);
+}
+
+static void place_keep() {
+    uint8_t k[6] = { _here };
+    memcpy(k + 1, _row_cam, 5);
+    if (!memcmp(k, _kept, sizeof(k))) return;
+    memcpy(_kept, k, sizeof(k));
+    Preferences p;
+    p.begin("place");
+    p.putBytes("at", k, sizeof(k));
+    p.end();
+}
+
+// The fonts here have ASCII and little else: an accented letter goes without its accent,
+// a curly quote is a straight one, and any other character is a '?'.
+static void plain(char *out, size_t n, const char *utf8) {
+    static const char LATIN[] = "AAAAAAACEEEEIIIIDNOOOOOxOUUUUYTs"     // U+00C0 to U+00FF
+                                "aaaaaaaceeeeiiiidnooooo/ouuuuyty";
+    size_t k = 0;
+    for (const uint8_t *p = (const uint8_t *)utf8; *p && k + 1 < n; p++) {
+        if (*p < 0x80)                         out[k++] = (char)*p;
+        else if (*p == 0xC3 && p[1] >= 0x80)   out[k++] = LATIN[*++p & 0x3F];
+        else if (*p == 0xE2 && p[1] == 0x80 && p[2]) {
+            p += 2;
+            out[k++] = *p <= 0x95 ? '-' : *p <= 0x9B ? '\'' : *p <= 0x9F ? '"' : '?';
+        }
+        else if (*p >= 0xC0)                   out[k++] = '?';         // the rest of it follows
+    }
+    out[k] = 0;
+}
+
+static const char *place_name(uint8_t n) {
+    static char name[LOC_NAME_LEN + 1];
+    plain(name, sizeof(name), _place[n].name);
+    if (!name[0]) snprintf(name, sizeof(name), "Location %u", n + 1);
+    return name;
+}
+
+// In place of the cameras, where there are none.
+static const char *no_cams_text() {
+    for (uint8_t c : _row_cam) if (c) return "";
+    return place_gone() ? "The location this display was at is gone.\n"
+                          "Choose where it is under Config, Mounts."
+                        : "No cameras here yet.  They are chosen in the PC app\n"
+                          "or the web app, under Config, Mounts.";
+}
+
 static CamStatus      _cam[5];
+
+// Every camera the hub hears, whichever location it is at: for the Mounts page.
+struct CamLink { uint32_t ms; int8_t rssi; uint8_t sat; bool on; };
+static CamLink        _link[NUM_MOUNTS] = {};
 
 // Satellite names, slot order, learned from DISP_MSG_SAT_NAMES.  A slot the hub
 // has no name for stays empty and reads as "SAT n" — a satellite too old to
@@ -329,7 +436,7 @@ static lv_obj_t   *_det_clear_lbl     = nullptr;
 static lv_obj_t   *_det_run_btn       = nullptr;
 static lv_obj_t   *_det_run_lbl       = nullptr;
 static lv_timer_t *_run_msg_timer     = nullptr;   // a refusal, the hint or "STARTING" on RUN
-static uint8_t     _detail_cam        = 0;     // 0-4
+static uint8_t     _detail_cam        = 0;     // its row
 static uint8_t     _det_sel_slot      = 0xFF;  // 0xFF = none selected
 static bool        _det_set_pending   = false;   // waiting for a slot tap after SET
 static bool        _det_clear_confirm = false;   // clear mode active — awaiting CONTINUE?
@@ -393,9 +500,10 @@ static TileDial _pos_sl_dial[5];
 // ============================================================
 
 static lv_obj_t *_scr_status     = nullptr;
-static lv_obj_t *_lbl_clients[3] = {};   // [0]=Home, [1]=Positions, [2]=Config
 
+static lv_obj_t *_tile_col  [5];           // a camera's whole tile: both of its cards
 static lv_obj_t *_tile_obj  [5];
+static lv_obj_t *_tile_name [5];
 static lv_obj_t *_tile_dot  [5];
 static lv_obj_t *_tile_cstat[5];
 static lv_obj_t *_tile_state[5];
@@ -406,6 +514,20 @@ static lv_obj_t *_tile_slot [5][10];
 
 static lv_obj_t *_scr_config      = nullptr;
 static lv_obj_t *_cfg_cam_btns[5];
+static lv_obj_t *_home_none;               // Home's and Positions' line for no cameras at all
+static lv_obj_t *_pos_none;
+static lv_obj_t *_cfg_btn_mounts  = nullptr;   // after the cameras: the page about all of them
+static lv_obj_t *_cfg_left        = nullptr;   // a camera's settings: the two columns
+static lv_obj_t *_cfg_right       = nullptr;
+static lv_obj_t *_cfg_btn_apply   = nullptr;
+static bool      _cfg_on_mounts   = false;     // the Mounts page is up, not a camera's
+// The screen shows what the camera's own mount says, and sends it only what was
+// changed here.  Until its CONFIG_REPORT has come there is nothing to show and nothing
+// to send: the numbers of the camera looked at before are not this one's.
+static bool      _cfg_known       = false;
+static bool      _cfg_touched     = false;
+static uint32_t  _cfg_asked_ms    = 0;
+#define CFG_ASK_AGAIN_MS  1000                 // the question or its answer got lost
 static lv_obj_t *_cfg_sliders [2][4];
 static lv_obj_t *_cfg_sw_paninv   = nullptr;
 static lv_obj_t *_cfg_sw_slinv    = nullptr;
@@ -420,8 +542,8 @@ static lv_obj_t *_cfg_lbl_tilt    = nullptr;   // rail inclination, editable
 // behaves.  Tapping + six times should not be six packets.
 static float     _cfg_slider_tilt = 0.0f;
 // Until a CONFIG_REPORT has actually told us the tilt, Apply must send the
-// FLAGS ONLY.  The mount reads a short packet as "tilt unchanged", so a screen
-// opened before the report arrives cannot zero a rail it never knew about.
+// FLAGS ONLY.  The mount reads a short packet as "tilt unchanged", so a mount
+// whose firmware is too old to report its angle cannot have its rail levelled.
 static bool      _cfg_tilt_known  = false;
 static lv_obj_t *_cfg_btn_findsl  = nullptr;  // "Find: Slider" button
 static lv_obj_t *_cfg_btn_findzm  = nullptr;  // "Find: Zoom" button
@@ -820,13 +942,160 @@ static void touch_read_cb_1(lv_indev_t *, lv_indev_data_t *data) {
 // The panel and the 20 Hz tick that reads the controller come later, after
 // everything they call: see "USB controller (P4) — panel and tick".
 
-static lv_obj_t *_pad_btn[3]     = {};   // PAD button per top bar: [0]=Home, [1]=Positions, [2]=Config
-static lv_obj_t *_pad_btn_lbl[3] = {};
-static lv_obj_t *_tile_pad[5]    = {};   // the controller mark on the driven camera's tile
+static lv_obj_t *_pad_icon[3]    = {};   // the controller, per top bar: [0]=Home, [1]=Positions, [2]=Config
+static lv_obj_t *_pad_num[3]     = {};   // and the camera it drives, beside it
+static lv_obj_t *_top_place[3]   = {};   // and where this display is, with more than one location
+static lv_obj_t *_tile_pad[5]    = {};   // the same mark, small, on that camera's tile
+static lv_obj_t *_det_cam_pad[5] = {};   // and on its CAM tab
 static lv_obj_t *_tile_top[5]    = {};   // a Home tile's upper card: tap = this camera for the controller
 static void      ev_pad_open(lv_event_t *e);
 static void      ev_tile_pad_select(lv_event_t *e);
 static void      pad_ui_refresh();
+
+static lv_obj_t *make_pad_mark(lv_obj_t *parent, uint32_t col) {
+    lv_obj_t *im = lv_image_create(parent);
+    lv_image_set_src(im, &PAD_ICON_SMALL);
+    lv_obj_set_style_image_recolor(im, lv_color_hex(col), 0);
+    lv_obj_add_flag(im, LV_OBJ_FLAG_HIDDEN);
+    return im;
+}
+
+// ============================================================
+//  On air: which camera is live, and which is next
+// ============================================================
+// The hub's marks (shared/on_air.h), from the switcher or from OSC.  Red is on air,
+// green is on preview: a frame round the camera's tile on Home, round its row on
+// Positions, round its own screen, and round its CAM buttons.  While nobody says,
+// there are none, and every screen looks as it did before they existed.
+//
+// Red is the thicker, so the two differ without their colour as well, and both are
+// brighter than any red or green the positions and the states are drawn in.  The
+// widths are in the panel's pixels, not design units: a frame has to meet the edge of
+// the glass exactly.
+#define C_AIR_PROGRAM  0xFF1A1A
+#define C_AIR_PREVIEW  0x00E05A
+
+static OnAirHeard     _air;                            // the LVGL task's own
+static uint8_t        _air_in[ONAIR_MARKS_LEN] = {};   // from loop() (core 0): the bytes
+static volatile bool  _air_pending  = false;           // first, then this
+static bool           _air_known    = false;           // as the screens show it now
+static uint8_t        _air_cam[5]   = {};              // ONAIR_OFF, _PREVIEW or _PROGRAM
+
+// Four bars along the edges, on top of what they go round.  A change draws those
+// strips again and not the whole screen, and a finger goes through them.
+struct AirFrame { lv_obj_t *bar[4]; int x0, y0, x1, y1; };
+static AirFrame _pos_air[5] = {};       // round the rows of Positions
+static AirFrame _det_air    = {};       // round a camera's own screen
+
+static int air_width(uint8_t air, int program, int preview) {
+    return air == ONAIR_PROGRAM ? program : air == ONAIR_PREVIEW ? preview : 0;
+}
+static lv_color_t air_color(uint8_t air) {
+    return lv_color_hex(air == ONAIR_PROGRAM ? C_AIR_PROGRAM : C_AIR_PREVIEW);
+}
+
+// Along the inside of a box in the parent, in design units like everything else.
+static void make_air_frame(AirFrame *f, lv_obj_t *parent, int x, int y, int w, int h) {
+    f->x0 = ui_sx(x);  f->x1 = ui_sx(x + w);
+    f->y0 = ui_sy(y);  f->y1 = ui_sy(y + h);
+    for (lv_obj_t *&b : f->bar) {
+        b = lv_obj_create(parent);
+        lv_obj_remove_style_all(b);
+        lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
+        lv_obj_remove_flag(b, (lv_obj_flag_t)(LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE));
+        lv_obj_add_flag(b, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+static void set_air_frame(const AirFrame &f, uint8_t air, int program, int preview) {
+    if (!f.bar[0]) return;
+    const int t = air_width(air, program, preview);
+    const int w = f.x1 - f.x0, h = f.y1 - f.y0;
+    const int at[4][4] = { { f.x0,     f.y0,     w, t         },
+                           { f.x0,     f.y1 - t, w, t         },
+                           { f.x0,     f.y0 + t, t, h - 2 * t },
+                           { f.x1 - t, f.y0 + t, t, h - 2 * t } };
+    for (int k = 0; k < 4; k++) {
+        if (!t) { lv_obj_add_flag(f.bar[k], LV_OBJ_FLAG_HIDDEN); continue; }
+        (lv_obj_set_pos)(f.bar[k], at[k][0], at[k][1]);        // pixels already: not scaled
+        (lv_obj_set_size)(f.bar[k], at[k][2], at[k][3]);
+        lv_obj_set_style_bg_color(f.bar[k], air_color(air), 0);
+        lv_obj_remove_flag(f.bar[k], LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+static void show(lv_obj_t *o, bool on) {
+    if (!o || lv_obj_has_flag(o, LV_OBJ_FLAG_HIDDEN) != on) return;      // as it is already
+    if (on) lv_obj_remove_flag(o, LV_OBJ_FLAG_HIDDEN);
+    else    lv_obj_add_flag(o, LV_OBJ_FLAG_HIDDEN);
+}
+
+// Row i's camera on whatever screens there are now: its number; an empty row, nothing.  A
+// tile keeps its place, so that taking a camera out moves none of the others.
+static void row_show(int i) {
+    char name[8];
+    snprintf(name, sizeof(name), "CAM %u", _row_cam[i]);
+    if (_tile_name[i]) lv_label_set_text(_tile_name[i], name);
+    for (lv_obj_t *b : { _det_cam_btns[i], _cfg_cam_btns[i] })
+        if (b) lv_label_set_text(lv_obj_get_child(b, 0), name);
+    for (lv_obj_t *o : { _tile_top[i], _tile_obj[i], _det_cam_btns[i], _cfg_cam_btns[i] })
+        show(o, _row_cam[i] != 0);
+}
+
+static lv_obj_t *make_none(lv_obj_t *screen) {
+    lv_obj_t *l = make_label(screen, no_cams_text(), &lv_font_montserrat_16, C_DIM);
+    lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(l, LV_ALIGN_CENTER, 0, 25);
+    return l;
+}
+
+// Camera i's mark, on whatever screens there are now.
+static void air_show(int i) {
+    const uint8_t a = _air_cam[i];
+    if (_tile_col[i]) {
+        lv_obj_set_style_outline_color(_tile_col[i], air_color(a), 0);
+        lv_obj_set_style_outline_width(_tile_col[i], air_width(a, 6, 4), 0);
+    }
+    set_air_frame(_pos_air[i], a, 6, 4);
+    if (i == _detail_cam) set_air_frame(_det_air, a, 8, 5);
+    for (lv_obj_t *b : { _det_cam_btns[i], _cfg_cam_btns[i] }) {
+        if (!b) continue;
+        lv_obj_set_style_border_color(b, air_color(a), 0);
+        (lv_obj_set_style_border_width)(b, air_width(a, 4, 3), 0);
+    }
+}
+
+// The border of a tile's lower card: orange while the mount moves, green when it is
+// there and still.  Once somebody says which camera is live, red and green mean that
+// and nothing else, so this one keeps quiet; the upper card still says MOVING.
+static void tile_border_refresh(int i) {
+    const uint8_t st     = _cam[i].state;
+    const bool    moving = st == STATE_JOGGING || st == STATE_MOVING_TO_POS ||
+                           st == STATE_FINDING_LIMITS;
+    const bool    quiet  = !_cam[i].connected || _air_known;
+    lv_obj_set_style_border_color(_tile_obj[i],
+        lv_color_hex(quiet ? C_BORDER : moving ? C_ORANGE : C_GREEN_LIT), 0);
+    lv_obj_set_style_border_width(_tile_obj[i], quiet ? 1 : 2, 0);
+}
+
+// The LVGL task, every pass: what came in, and what is too old to be shown any more.
+static void air_tick() {
+    const uint32_t now = millis();
+    if (_air_pending) {
+        _air_pending = false;
+        _air.hear(_air_in, sizeof(_air_in), now);
+    }
+    for (int i = 0; i < 5; i++) {
+        const uint8_t a = _air.of(_row_cam[i], now);
+        if (a == _air_cam[i]) continue;
+        _air_cam[i] = a;
+        air_show(i);
+    }
+    const bool known = _air.known(now);
+    if (known == _air_known) return;
+    _air_known = known;
+    for (int i = 0; i < 5; i++) tile_border_refresh(i);
+}
 
 // ============================================================
 // ============================================================
@@ -840,10 +1109,14 @@ static void ev_tab_config    (lv_event_t *e);
 // E-STOP callback (implemented in the navigation section)
 static void ev_estop         (lv_event_t *e);
 
-// active_tab: 0 = Home, 1 = Positions, 2 = Config
-// Builds the 50px header on *screen* and stores its client label in _lbl_clients[active_tab].
-static void ev_mounts_open(lv_event_t *e);   // pairing panel (defined with it)
+static void top_place_refresh() {
+    const char *name = several_places() && !place_gone() ? place_name(_here) : "";
+    for (lv_obj_t *l : _top_place) if (l) lv_label_set_text(l, name);
+}
 
+// active_tab: 0 = Home, 1 = Positions, 2 = Config
+// The 50px header: the controller at the far left, the three screens in the middle,
+// E-STOP at the right.
 static void build_top_bar(lv_obj_t *screen, int active_tab) {
     lv_obj_t *hdr = lv_obj_create(screen);
     lv_obj_set_size(hdr, LCD_WIDTH, 50);
@@ -858,18 +1131,30 @@ static void build_top_bar(lv_obj_t *screen, int active_tab) {
     lv_obj_set_style_pad_bottom(hdr, 0, 0);
     lv_obj_remove_flag(hdr, LV_OBJ_FLAG_SCROLLABLE);
 
-    // TCP / WS client count — top-left, pre-populated from current state
-    char cl_buf[32];
-    snprintf(cl_buf, sizeof(cl_buf), "TCP: %u   WS: %u", _tcp_clients, _ws_clients);
-    lv_obj_t *cl_lbl = make_label(hdr, cl_buf, &lv_font_montserrat_12, C_DIM);
-    lv_obj_align(cl_lbl, LV_ALIGN_LEFT_MID, 0, 0);
-    _lbl_clients[active_tab] = cl_lbl;
+    // USB controller (P4): a little one at the far left, and beside it the camera it
+    // drives.  A tap opens its panel; the whole corner of the bar takes the tap.
+    {
+        lv_obj_t *pb = lv_button_create(hdr);
+        lv_obj_remove_style_all(pb);
+        lv_obj_set_size(pb, 84, 50);
+        lv_obj_set_pos(pb, -12, 0);                       // over the bar's own padding
+        lv_obj_set_style_bg_color(pb, lv_color_hex(0xFFFFFF), LV_STATE_PRESSED);
+        lv_obj_set_style_bg_opa(pb, LV_OPA_10, LV_STATE_PRESSED);
+        lv_obj_add_event_cb(pb, ev_pad_open, LV_EVENT_CLICKED, nullptr);
+        _pad_icon[active_tab] = lv_image_create(pb);
+        lv_image_set_src(_pad_icon[active_tab], &PAD_ICON);
+        lv_obj_align(_pad_icon[active_tab], LV_ALIGN_LEFT_MID, 12, 0);
+        _pad_num[active_tab] = make_label(pb, "", &lv_font_montserrat_14, C_DIM);
+        lv_obj_align(_pad_num[active_tab], LV_ALIGN_LEFT_MID, 49, 0);
+        pad_ui_refresh();
+    }
 
-    // Paired-mounts panel (pairing stage 3) — small button after the counts
-    lv_obj_t *mts = make_button(hdr, "Mounts", C_SURF2, ev_mounts_open);
-    lv_obj_set_size(mts, 78, 34);
-    lv_obj_align(mts, LV_ALIGN_LEFT_MID, 128, 0);
-    lv_obj_set_style_text_color(lv_obj_get_child(mts, 0), lv_color_hex(C_TEXT), 0);
+    // Where this display is, once there is more than one place it could be.
+    _top_place[active_tab] = make_label(hdr, "", &lv_font_montserrat_12, C_TEXT);
+    lv_label_set_long_mode(_top_place[active_tab], LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_size(_top_place[active_tab], 144, 16);
+    lv_obj_align(_top_place[active_tab], LV_ALIGN_LEFT_MID, 76, 1);
+    top_place_refresh();
 
     // Navigation tabs — centred in the header
     lv_obj_t *tabs = lv_obj_create(hdr);
@@ -913,17 +1198,6 @@ static void build_top_bar(lv_obj_t *screen, int active_tab) {
         lv_obj_set_size(btn, 100, 34);
         lv_obj_set_style_text_color(lv_obj_get_child(btn, 0),
                                     lv_color_hex(active ? 0xFFFFFF : C_TEXT), 0);
-    }
-
-    // USB controller (P4) — between the tabs and E-STOP.  Says which camera a
-    // controller drives, and opens its panel.
-    {
-        lv_obj_t *pb = make_button(hdr, "PAD", C_SURF2, ev_pad_open);
-        lv_obj_set_size(pb, 62, 34);
-        lv_obj_align(pb, LV_ALIGN_RIGHT_MID, -158, 0);
-        _pad_btn[active_tab]     = pb;
-        _pad_btn_lbl[active_tab] = lv_obj_get_child(pb, 0);
-        pad_ui_refresh();
     }
 
     // E-STOP — top-right
@@ -978,11 +1252,11 @@ static void pos_focus_flash_end(lv_timer_t *t) {
 // the note by CMD_CAM_CONTROL in protocol.h.  If the Positions screen is up,
 // the row's crosshair flashes green for it.
 static bool cam_autofocus(int i) {
-    if (!_send_cb || i < 0 || i >= 5 || !_cam[i].connected || !_cam[i].cam_linked) return false;
+    if (i < 0 || i >= 5 || !_cam[i].connected || !_cam[i].cam_linked) return false;
     static const uint8_t AF[12] = { 0xFF, 0x04, 0x00, 0x00,
                                     0x00, 0x01, 0x01, 0x00,
                                     0x00, 0x00, 0x00, 0x00 };
-    _send_cb((uint8_t)(i + 1), CMD_CAM_CONTROL, AF, sizeof(AF));
+    to_cam((uint8_t)i, CMD_CAM_CONTROL, AF, sizeof(AF));
     _pos_focus_sent[i] = true;
     pos_focus_refresh(i);
     lv_timer_t *t = lv_timer_create(pos_focus_flash_end, FOCUS_FLASH_MS, (void *)(intptr_t)i);
@@ -1106,10 +1380,8 @@ static void ev_pos_slot_btn(lv_event_t *e) {
             _active_la_subject[cam] = -1;   // deselect
         } else if ((_slots[cam].slot_occupied >> slot) & 1) {
             _active_la_subject[cam] = (int8_t)slot;
-            if (_send_cb) {
-                uint8_t sid = slot;
-                _send_cb(cam + 1, CMD_SWITCH_SUBJECT, &sid, 1);
-            }
+            uint8_t sid = slot;
+            to_cam(cam, CMD_SWITCH_SUBJECT, &sid, 1);
         }
         refresh_positions_slots();
         return;
@@ -1117,7 +1389,7 @@ static void ev_pos_slot_btn(lv_event_t *e) {
 
     if (!(_slots[cam].slot_occupied & (uint16_t)(1u << slot))) return;
     uint8_t payload[2] = { slot, _cam[cam].pt_preset };
-    if (_send_cb) _send_cb(cam + 1, CMD_GOTO_SLOT, payload, 2);
+    to_cam(cam, CMD_GOTO_SLOT, payload, 2);
 }
 
 // Arrow buttons (slots 8-9) on look-at rows — mirror the detail screen logic.
@@ -1139,7 +1411,7 @@ static void ev_pos_arrow_pressed(lv_event_t *e) {
     uint8_t direction  = (slot == 8) ? 0 : 1;
     uint8_t speed_pset = (_cam[cam].sl_preset > 0) ? _cam[cam].sl_preset : 2;
     uint8_t payload[3] = { (uint8_t)subj, direction, speed_pset };
-    if (_send_cb) _send_cb(cam + 1, CMD_START_LOOK_AT_MOVE, payload, 3);
+    to_cam(cam, CMD_START_LOOK_AT_MOVE, payload, 3);
 }
 
 static void ev_pos_arrow_pressing(lv_event_t *e) {
@@ -1152,7 +1424,7 @@ static void ev_pos_arrow_pressing(lv_event_t *e) {
     int16_t vel = (slot == 8) ? -500 : 500;
     uint8_t p[8] = {};
     p[4] = (uint8_t)((uint16_t)vel >> 8); p[5] = (uint8_t)vel;
-    if (_send_cb) _send_cb(cam + 1, CMD_JOG, p, 8);
+    to_cam(cam, CMD_JOG, p, 8);
 }
 
 static void ev_pos_arrow_released(lv_event_t *e) {
@@ -1162,25 +1434,23 @@ static void ev_pos_arrow_released(lv_event_t *e) {
     if (cam_is_look_at(cam)) return;   // look-at moves run to their natural end
 
     uint8_t p[8] = {};   // all zeros — stop jog
-    if (_send_cb) _send_cb(cam + 1, CMD_JOG, p, 8);
+    to_cam(cam, CMD_JOG, p, 8);
 }
 
 static void ev_pos_pt_click(lv_event_t *e) {
-    if (!_send_cb) return;
     uint8_t cam = (uint8_t)(uintptr_t)lv_event_get_user_data(e);
     uint8_t np  = (_cam[cam].pt_preset % 4) + 1;
     uint8_t payload[2] = { GROUP_PAN_TILT, np };
-    _send_cb(cam + 1, CMD_SET_ACTIVE_PRESET, payload, 2);
+    to_cam(cam, CMD_SET_ACTIVE_PRESET, payload, 2);
     // Do NOT update local state or dials here — wait for STATUS echo from camera
 }
 
 static void ev_pos_sl_click(lv_event_t *e) {
-    if (!_send_cb) return;
     uint8_t cam = (uint8_t)(uintptr_t)lv_event_get_user_data(e);
     if (!cam_has_slider(cam)) return;         // dormant — no slider fitted
     uint8_t np  = (_cam[cam].sl_preset % 4) + 1;
     uint8_t payload[2] = { GROUP_SLIDER_ZOOM, np };
-    _send_cb(cam + 1, CMD_SET_ACTIVE_PRESET, payload, 2);
+    to_cam(cam, CMD_SET_ACTIVE_PRESET, payload, 2);
     // Do NOT update local state or dials here — wait for STATUS echo from camera
 }
 
@@ -1227,10 +1497,10 @@ static void ev_positions_back(lv_event_t *e) {
 static void destroy_positions_screen() {
     if (!_scr_positions) return;
     lv_obj_delete(_scr_positions);
-    _scr_positions = nullptr;
-    _lbl_clients[1] = nullptr;   // widget deleted above — prevent dangling writes
-    _pad_btn[1] = _pad_btn_lbl[1] = nullptr;   // (P4) the same
+    _scr_positions = _pos_none = nullptr;
+    _pad_icon[1] = _pad_num[1] = _top_place[1] = nullptr;   // deleted above: no dangling writes
     for (int i = 0; i < 5; i++) {
+        _pos_air[i] = {};
         for (int s = 0; s < 10; s++) _pos_slot_btn[i][s] = nullptr;
         _pos_pt_dial[i] = {};
         _pos_sl_dial[i] = {};
@@ -1253,7 +1523,8 @@ static void build_positions_screen() {
     // ── 5 camera rows ────────────────────────────────────────────
     // Header h=50 → remaining 430px split equally: 430/5 = 86px per row, no gaps.
     //
-    // Per-row layout (content area = 792px wide, after pad_all=4):
+    // Per-row layout (content area = 792px wide, after pad_all=4, moved 3px to the
+    // right so the on-air frame along the row's edge stays clear of slot 1):
     //   10 slot buttons and the focus crosshair, eleven cells: w=56, gap=4px
     //   → 656px; x=0..655 — the span the ten buttons had at w=62, so the
     //   dials stay where they were
@@ -1275,6 +1546,7 @@ static void build_positions_screen() {
     const int DIAL_Y    = (ROW_H - 8 - 60) / 2;
 
     for (int i = 0; i < NUM_ROWS; i++) {
+        if (!_row_cam[i]) continue;              // an empty row stays dark
         int row_y = ROW_Y0 + i * ROW_H;
 
         lv_obj_t *row = lv_obj_create(_scr_positions);
@@ -1285,6 +1557,8 @@ static void build_positions_screen() {
         lv_obj_set_style_border_width(row, 0, 0);
         lv_obj_set_style_radius(row, 0, 0);
         lv_obj_set_style_pad_all(row, 4, 0);
+        lv_obj_set_style_pad_left(row, 7, 0);
+        lv_obj_set_style_pad_right(row, 1, 0);
         lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
 
         // 10 position buttons
@@ -1341,7 +1615,11 @@ static void build_positions_screen() {
         lv_obj_add_flag(_pos_pt_dial[i].arc, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_add_event_cb(_pos_pt_dial[i].arc, ev_pos_pt_click, LV_EVENT_CLICKED,
                             (void *)(uintptr_t)i);
+
+        make_air_frame(&_pos_air[i], _scr_positions, 0, row_y, LCD_WIDTH, ROW_H);
+        air_show(i);
     }
+    _pos_none = make_none(_scr_positions);
 
     // Do NOT call lv_obj_update_layout here — this function is called from inside
     // ev_tab_positions, which runs inside lv_timer_handler on the LVGL task.
@@ -1359,6 +1637,10 @@ static void build_positions_screen() {
 static void det_cancel_set();
 static void det_cancel_clear();
 static void build_config_screen();
+static void build_mounts_page();                  // Config's Mounts page, defined with the pairing
+static void mounts_page_refresh();
+static void mounts_page_show(bool on);
+static void mounts_page_gone();
 static void ev_send_config(lv_event_t *e);
 // Slider angle -/0/+.  Half a degree a tap, clamped to the range the wire
 // format carries (int16 tenths, but +/-90 is the only meaningful span for a
@@ -1376,8 +1658,8 @@ static void refresh_detail_dials();
 static void destroy_detail_screen() {
     if (!_scr_detail) return;
     // Abort any in-progress subject calibration before tearing the screen down.
-    if (_calib_state != 0 && _send_cb)
-        _send_cb(_detail_cam + 1, CMD_ADD_SUBJECT_ABORT, nullptr, 0);
+    if (_calib_state != 0)
+        to_cam(_detail_cam, CMD_ADD_SUBJECT_ABORT, nullptr, 0);
     _calib_state = 0;
     _calib_slot  = 0xFF;
     det_cancel_set();
@@ -1387,7 +1669,8 @@ static void destroy_detail_screen() {
     lv_obj_delete(_scr_detail);
     _scr_detail    = nullptr;
     _det_hdr       = nullptr;
-    for (int i = 0; i < 5; i++) _det_cam_btns[i] = nullptr;
+    for (int i = 0; i < 5; i++) _det_cam_btns[i] = _det_cam_pad[i] = nullptr;
+    _det_air       = {};
     for (int s = 0; s < 10; s++) _det_pos_btn[s] = nullptr;
     _det_set_btn   = nullptr;
     _det_set_lbl   = nullptr;
@@ -1406,17 +1689,19 @@ static void destroy_detail_screen() {
     _joy_pt        = {};
 }
 
-// Save slider values then destroy the config screen and clear its handles.
+// Destroy the config screen and clear its handles.
 static void destroy_config_screen() {
     if (!_scr_config) return;
-    // Persist current slider positions so they survive a rebuild
-    for (int g = 0; g < 2; g++)
-        for (int p = 0; p < 4; p++)
-            _cfg_speeds[g][p] = lv_slider_get_value(_cfg_sliders[g][p]);
     lv_obj_delete(_scr_config);
     _scr_config    = nullptr;
-    _lbl_clients[2] = nullptr;   // widget deleted above — prevent dangling writes
-    _pad_btn[2] = _pad_btn_lbl[2] = nullptr;   // (P4) the same
+    _pad_icon[2] = _pad_num[2] = _top_place[2] = nullptr;   // deleted above: no dangling writes
+    _cfg_btn_mounts  = nullptr;
+    _cfg_left        = nullptr;
+    _cfg_right       = nullptr;
+    _cfg_btn_apply   = nullptr;
+    _cfg_known       = false;
+    _cfg_touched     = false;
+    mounts_page_gone();
     _cfg_sw_paninv   = nullptr;
     _cfg_sw_slinv    = nullptr;
     _cfg_sw_zminv    = nullptr;
@@ -1473,17 +1758,77 @@ static void ev_tab_home     (lv_event_t *e)  { _pending_action = NavAction::GOTO
 static void ev_tab_positions(lv_event_t *e)  { _pending_action = NavAction::GOTO_POSITIONS; }
 static void ev_tab_config   (lv_event_t *e)  { _pending_action = NavAction::GOTO_CONFIG; }
 
+// Leaving a camera's settings saves what was changed there, and only that.  Mounts is
+// part of this screen, so people come here without touching a camera's settings, and a
+// mount they did not mean must not be sent anything; least of all before it has said
+// what its settings are, when the screen has nothing of its own to send.
+static void cfg_save_changes() {
+    if (_cfg_known && _cfg_touched) ev_send_config(nullptr);
+    _cfg_touched = false;
+}
+
+static void cfg_ask() {
+    _cfg_asked_ms = millis();
+    to_cam(_cfg_cam, CMD_GET_CONFIG, nullptr, 0);
+}
+
+// The camera's settings are not known yet: no numbers, and no Apply.
+static void cfg_show_unknown() {
+    _cfg_known = _cfg_touched = false;
+    for (int g = 0; g < 2; g++)
+        for (int p = 0; p < 4; p++) {
+            lv_obj_t *s = _cfg_sliders[g][p];
+            if (!s) continue;
+            lv_slider_set_value(s, lv_slider_get_min_value(s), LV_ANIM_OFF);
+            lv_label_set_text(lv_obj_get_child(lv_obj_get_parent(s), 2), "--");
+        }
+    if (_cfg_btn_apply) lv_obj_add_state(_cfg_btn_apply, LV_STATE_DISABLED);
+}
+
+// A camera's settings, or the page about all the mounts, and its button lit.
+static void cfg_show_page(bool mounts) {
+    _cfg_on_mounts = mounts;
+    for (lv_obj_t *col : { _cfg_left, _cfg_right }) {
+        if (mounts) lv_obj_add_flag(col, LV_OBJ_FLAG_HIDDEN);
+        else        lv_obj_remove_flag(col, LV_OBJ_FLAG_HIDDEN);
+    }
+    mounts_page_show(mounts);
+    for (int i = 0; i < 6; i++) {
+        lv_obj_t *b  = i < 5 ? _cfg_cam_btns[i] : _cfg_btn_mounts;
+        bool      on = i < 5 ? !mounts && i == _cfg_cam : mounts;
+        for (lv_style_selector_t st : { (lv_style_selector_t)0, (lv_style_selector_t)LV_STATE_PRESSED })
+            lv_obj_set_style_bg_color(b, lv_color_hex(on ? C_ACCENT : C_SURF2), st);
+    }
+}
+
+static void ev_cfg_mounts(lv_event_t *) {
+    if (_cfg_on_mounts) return;
+    cfg_save_changes();
+    cfg_show_page(true);
+    disp_send_raw(DISP_MSG_GET_MOUNT_TABLE, nullptr, 0);   // a fresh copy
+}
+
+static void cfg_next_cam(uint8_t idx);
+
 static void ev_cfg_cam_select(lv_event_t *e) {
     uint8_t idx = (uint8_t)(uintptr_t)lv_event_get_user_data(e);
-    if (idx == _cfg_cam) return;   // same camera — nothing to do
-    // Save the current camera's settings to its EEPROM before switching.
-    // Sliders still reflect the current camera so ev_send_config reads correctly.
-    ev_send_config(nullptr);
-    _cfg_cam = idx;
-    for (int i = 0; i < 5; i++) {
-        lv_obj_set_style_bg_color(_cfg_cam_btns[i],
-            lv_color_hex(i == idx ? C_ACCENT : C_SURF2), 0);
+    if (idx == _cfg_cam) {                       // the same one: back from Mounts, or nothing
+        if (_cfg_on_mounts) cfg_show_page(false);
+        return;
     }
+    // Save what was changed on the current camera before switching.
+    // Sliders still reflect that camera so ev_send_config reads correctly.
+    cfg_save_changes();
+    cfg_next_cam(idx);
+    cfg_show_page(false);
+    cfg_ask();
+}
+
+// The settings on the screen are camera idx's from now on: none of the last one's are
+// left to be seen, or sent.
+static void cfg_next_cam(uint8_t idx) {
+    _cfg_cam = idx;
+    cfg_show_unknown();
     // Request live config from mount — hub_ui_update_config() will populate fields
     // when the reply arrives.  Pre-fill orientation from cached flags as a fallback.
     _cfg_pan_inv    = (_cam[idx].flags >> 0) & 1;
@@ -1509,13 +1854,11 @@ static void ev_cfg_cam_select(lv_event_t *e) {
     if (_cfg_find_lbl) lv_label_set_text(_cfg_find_lbl, "");  // clear previous status
     _cfg_update_find_btns();
     if (_cfg_ref_lbl) lv_label_set_text(_cfg_ref_lbl, "");
-    if (_send_cb) _send_cb(idx + 1, CMD_GET_CONFIG, nullptr, 0);
 }
 
 static void ev_find_home(lv_event_t *e) {
-    if (!_send_cb) return;
     uint8_t axis = (uint8_t)(uintptr_t)lv_event_get_user_data(e);
-    _send_cb(_cfg_cam + 1, CMD_FIND_HOME, &axis, 1);
+    to_cam(_cfg_cam, CMD_FIND_HOME, &axis, 1);
     if (_cfg_find_lbl) lv_label_set_text(_cfg_find_lbl, "Homing...");
     // Disable both buttons while homing runs — re-enabled on HOME_COMPLETE
     if (_cfg_btn_findsl) lv_obj_add_state(_cfg_btn_findsl, LV_STATE_DISABLED);
@@ -1523,9 +1866,8 @@ static void ev_find_home(lv_event_t *e) {
 }
 
 static void ev_manual_ref(lv_event_t *e) {
-    if (!_send_cb) return;
     uint8_t subj = 0xFF;   // sentinel: zero both angles at current position
-    _send_cb(_cfg_cam + 1, CMD_SET_REF, &subj, 1);
+    to_cam(_cfg_cam, CMD_SET_REF, &subj, 1);
     if (_cfg_ref_lbl) lv_label_set_text(_cfg_ref_lbl, "Reference set to 0° / 0°");
 }
 
@@ -1538,9 +1880,10 @@ static void _cfg_tilt_show() {
 }
 
 static void _cfg_tilt_nudge(float delta) {
-    // Editing it is also learning it: a screen opened before the first
-    // CONFIG_REPORT starts from level rather than refusing to move.
+    // Editing it is also learning it: for a mount too old to report its angle
+    // it starts from level rather than refusing to move.
     _cfg_tilt_known  = true;
+    _cfg_touched     = true;
     _cfg_slider_tilt += delta;
     if (_cfg_slider_tilt >  90.0f) _cfg_slider_tilt =  90.0f;
     if (_cfg_slider_tilt < -90.0f) _cfg_slider_tilt = -90.0f;
@@ -1552,14 +1895,13 @@ static void ev_cfg_tilt_plus (lv_event_t *e) { (void)e; _cfg_tilt_nudge( 0.5f); 
 static void ev_cfg_tilt_zero (lv_event_t *e) {
     (void)e;
     _cfg_tilt_known  = true;
+    _cfg_touched     = true;
     _cfg_slider_tilt = 0.0f;
     _cfg_tilt_show();
 }
 
 static void ev_send_config(lv_event_t *e) {
-    if (!_send_cb) return;
-    uint8_t mount_id = _cfg_cam + 1;
-
+    if (!_cfg_known) return;
     uint8_t ori = 0;
     if (lv_obj_has_state(_cfg_sw_paninv, LV_STATE_CHECKED)) ori |= 0x01;
     if (lv_obj_has_state(_cfg_sw_slinv,  LV_STATE_CHECKED)) ori |= 0x02;
@@ -1577,9 +1919,9 @@ static void ev_send_config(lv_event_t *e) {
         uint8_t p3[3] = { ori,
                           (uint8_t)((uint16_t)t10 >> 8),
                           (uint8_t)((uint16_t)t10 & 0xFF) };
-        _send_cb(mount_id, CMD_SET_ORIENTATION, p3, 3);
+        to_cam(_cfg_cam, CMD_SET_ORIENTATION, p3, 3);
     } else {
-        _send_cb(mount_id, CMD_SET_ORIENTATION, &ori, 1);
+        to_cam(_cfg_cam, CMD_SET_ORIENTATION, &ori, 1);
     }
 
     for (uint8_t grp = 0; grp < 2; grp++) {
@@ -1606,7 +1948,7 @@ static void ev_send_config(lv_event_t *e) {
             payload[7] = (acc >> 16) & 0xFF;
             payload[8] = (acc >>  8) & 0xFF;
             payload[9] =  acc & 0xFF;
-            _send_cb(mount_id, CMD_SET_SPEED_PRESET, payload, 10);
+            to_cam(_cfg_cam, CMD_SET_SPEED_PRESET, payload, 10);
         }
     }
 }
@@ -1616,13 +1958,12 @@ static void ev_send_config(lv_event_t *e) {
 // ============================================================
 
 static void flush_jog() {
-    if (!_send_cb) return;
     uint8_t p[8];
     p[0] = (uint8_t)((uint16_t)_jog_pan  >> 8); p[1] = (uint8_t)_jog_pan;
     p[2] = (uint8_t)((uint16_t)_jog_tilt >> 8); p[3] = (uint8_t)_jog_tilt;
     p[4] = (uint8_t)((uint16_t)_jog_sl   >> 8); p[5] = (uint8_t)_jog_sl;
     p[6] = (uint8_t)((uint16_t)_jog_zoom >> 8); p[7] = (uint8_t)_jog_zoom;
-    _send_cb(_detail_cam + 1, CMD_JOG, p, 8);
+    to_cam(_detail_cam, CMD_JOG, p, 8);
 
     // In look-at mode, any physical axis movement deselects the active subject
     // immediately so the display doesn't wait for a Teensy round-trip.
@@ -1923,13 +2264,14 @@ static void det_switch_cam(uint8_t idx) {
         lv_obj_set_style_text_color(lv_obj_get_child(_det_cam_btns[i], 0),
             lv_color_hex(active ? CAM_BTN_TEXT[idx] : C_TEXT), 0);
     }
+    air_show(idx);             // the frame round the screen is this camera's now
 
     refresh_detail_slots();
     refresh_detail_dials();
 
     // Request fresh subject list when entering a look-at camera.
-    if (cam_is_look_at(idx) && _send_cb)
-        _send_cb(idx + 1, CMD_GET_SUBJECTS, nullptr, 0);
+    if (cam_is_look_at(idx))
+        to_cam(idx, CMD_GET_SUBJECTS, nullptr, 0);
 }
 
 // Camera selector button in the detail header — switches to another camera directly.
@@ -1944,8 +2286,8 @@ static void ev_det_cam_select(lv_event_t *e) {
         flush_jog();   // still sends to _detail_cam (old camera) ✓
     }
     // Abort subject calibration on the OLD camera.
-    if (_calib_state != 0 && _send_cb)
-        _send_cb(_detail_cam + 1, CMD_ADD_SUBJECT_ABORT, nullptr, 0);
+    if (_calib_state != 0)
+        to_cam(_detail_cam, CMD_ADD_SUBJECT_ABORT, nullptr, 0);
     _calib_state = 0;
     _calib_slot  = 0xFF;
 
@@ -2005,7 +2347,7 @@ static void ev_det_arrow_pressed(lv_event_t *e) {
     uint8_t direction  = (slot == 8) ? 0 : 1;   // 0=min/◄  1=max/►
     uint8_t speed_pset = (_cam[i].sl_preset > 0) ? _cam[i].sl_preset : 2;
     uint8_t payload[3] = { (uint8_t)subj, direction, speed_pset };
-    if (_send_cb) _send_cb(i + 1, CMD_START_LOOK_AT_MOVE, payload, 3);
+    to_cam(i, CMD_START_LOOK_AT_MOVE, payload, 3);
 }
 
 static void ev_det_arrow_pressing(lv_event_t *e) {
@@ -2046,7 +2388,7 @@ static void ev_detail_pos_btn(lv_event_t *e) {
         uint8_t payload[1 + SUBJECT_NAME_LEN] = {};
         payload[0] = slot;
         // Name field left empty — labels are managed by each UI independently
-        if (_send_cb) _send_cb(i + 1, CMD_ADD_SUBJECT_START, payload, sizeof(payload));
+        to_cam(i, CMD_ADD_SUBJECT_START, payload, sizeof(payload));
         det_update_calib_ui();
         refresh_detail_slots();
         return;
@@ -2071,10 +2413,8 @@ static void ev_detail_pos_btn(lv_event_t *e) {
             _active_la_subject[i] = (int8_t)slot;  // select only if stored
             // Always send CMD_SWITCH_SUBJECT so the Teensy retargets pan/tilt
             // immediately if a look-at move is already running (no-op otherwise).
-            if (_send_cb) {
-                uint8_t sid = slot;
-                _send_cb(i + 1, CMD_SWITCH_SUBJECT, &sid, 1);
-            }
+            uint8_t sid = slot;
+            to_cam(i, CMD_SWITCH_SUBJECT, &sid, 1);
         }
         refresh_detail_slots();
         return;
@@ -2082,14 +2422,14 @@ static void ev_detail_pos_btn(lv_event_t *e) {
 
     if (_det_set_pending) {
         // SET was pressed first — store current position to this slot
-        if (_send_cb) _send_cb(i + 1, CMD_STORE_POS, &slot, 1);
+        to_cam(i, CMD_STORE_POS, &slot, 1);
         det_cancel_set();
         _det_sel_slot = slot;
     } else {
         _det_sel_slot = slot;
         if (_slots[i].slot_occupied & (uint16_t)(1u << slot)) {
             uint8_t payload[2] = { slot, _cam[i].pt_preset };
-            if (_send_cb) _send_cb(i + 1, CMD_GOTO_SLOT, payload, 2);
+            to_cam(i, CMD_GOTO_SLOT, payload, 2);
         }
     }
     refresh_detail_slots();
@@ -2117,18 +2457,18 @@ static void ev_detail_set(lv_event_t *e) {
             }
         } else if (_calib_state == 2) {
             // Arrived at slider end A — record point A, camera will move to end B.
-            if (_send_cb) _send_cb(i + 1, CMD_ADD_SUBJECT_SET_A, nullptr, 0);
+            to_cam(i, CMD_ADD_SUBJECT_SET_A, nullptr, 0);
             _calib_state = 3;
             det_update_calib_ui();
         } else if (_calib_state == 3 || _calib_state == 4) {
             // Slider has moved to end B (or sub=4 was received confirming arrival).
             // The Teensy does not send sub=4, so we accept SET in state 3 too —
             // the user physically sees the slider stop, aims the camera, then presses SET.
-            if (_send_cb) _send_cb(i + 1, CMD_ADD_SUBJECT_SET_B, nullptr, 0);
+            to_cam(i, CMD_ADD_SUBJECT_SET_B, nullptr, 0);
             det_reset_calib();   // wait for CALIB_SOLVED / CALIB_ERROR to confirm
         } else {
             // Moving state 1 (moving to A) — abort calibration.
-            if (_send_cb) _send_cb(i + 1, CMD_ADD_SUBJECT_ABORT, nullptr, 0);
+            to_cam(i, CMD_ADD_SUBJECT_ABORT, nullptr, 0);
             det_reset_calib();
         }
         return;
@@ -2214,16 +2554,15 @@ static const char *det_run_why(DispRunAct act) {
 
 // What d says, to camera i: a stop, or a start.  Nothing for a refusal.
 static void det_run_send(int i, const DispRunDecision &d) {
-    if (!_send_cb) return;
     switch (d.act) {
         case DispRunAct::STOP:
-            _send_cb(i + 1, CMD_STOP_RUN, nullptr, 0);
+            to_cam(i, CMD_STOP_RUN, nullptr, 0);
             break;
         case DispRunAct::START_POSITIONS:
-            _send_cb(i + 1, CMD_START_RUN, nullptr, 0);
+            to_cam(i, CMD_START_RUN, nullptr, 0);
             break;
         case DispRunAct::START_LOOK_AT:
-            _send_cb(i + 1, CMD_START_LOOK_AT_MOVE, d.payload, (uint8_t)sizeof(d.payload));
+            to_cam(i, CMD_START_LOOK_AT_MOVE, d.payload, (uint8_t)sizeof(d.payload));
             break;
         default:
             break;
@@ -2296,7 +2635,7 @@ static void det_run_hold_done() {
     } else {
         det_refresh_run();               // started from somewhere else: STOP
     }
-    Serial.printf("[DISP] RUN on CAM %d: held %d s, %s\n", i + 1, RUN_HOLD_MS / 1000,
+    Serial.printf("[DISP] RUN on CAM %d: held %d s, %s\n", _row_cam[i], RUN_HOLD_MS / 1000,
                   why ? why : d.act == DispRunAct::STOP ? "already running" : "start sent");
 }
 
@@ -2325,7 +2664,7 @@ static void run_hold_tick(lv_timer_t *) {
         snprintf(hint, sizeof(hint), "HOLD %d SEC", RUN_HOLD_MS / 1000);
         det_run_refuse(hint);
         Serial.printf("[DISP] RUN on CAM %d: let go after %lu ms, nothing sent\n",
-                      _detail_cam + 1, (unsigned long)down);
+                      _row_cam[_detail_cam], (unsigned long)down);
         return;
     }
     det_run_hold_draw(down);
@@ -2396,7 +2735,7 @@ static void ev_detail_run(lv_event_t *e) {
             _run_press = RunPress::STOP;           // one tap: it goes on the lift
         } else if (why) {
             det_run_refuse(why);                   // at once, not after the hold
-            Serial.printf("[DISP] RUN on CAM %d: %s\n", i + 1, why);
+            Serial.printf("[DISP] RUN on CAM %d: %s\n", _row_cam[i], why);
         } else {
             det_run_hold_start();
         }
@@ -2416,7 +2755,7 @@ static void ev_detail_run(lv_event_t *e) {
     if (d.act == DispRunAct::STOP) det_run_send(i, d);
     // The stop changes nothing on screen yet: the button follows the mount's
     // report, within a status.
-    Serial.printf("[DISP] RUN on CAM %d: %s\n", i + 1,
+    Serial.printf("[DISP] RUN on CAM %d: %s\n", _row_cam[i],
                   d.act == DispRunAct::STOP ? "stop sent" : "had already stopped");
 }
 
@@ -2442,46 +2781,28 @@ static void ev_detail_clear(lv_event_t *e) {
     } else {
         // ── Second press: execute ─────────────────────────────────────────────
         if (_clear_timer) { lv_timer_delete(_clear_timer); _clear_timer = nullptr; }
-        if (_send_cb) {
-            if (_det_clear_mask == 0) {
-                // No slots tapped — clear everything that is occupied
-                uint16_t occ = _slots[_detail_cam].slot_occupied;
-                for (int s = 0; s < 10; s++) {
-                    if (occ & (uint16_t)(1u << s)) {
-                        uint8_t sl = (uint8_t)s;
-                        _send_cb(_detail_cam + 1, CMD_CLEAR_POS, &sl, 1);
-                    }
-                }
-            } else {
-                // Clear only the tapped slots
-                for (int s = 0; s < 10; s++) {
-                    if (_det_clear_mask & (uint16_t)(1u << s)) {
-                        uint8_t sl = (uint8_t)s;
-                        _send_cb(_detail_cam + 1, CMD_CLEAR_POS, &sl, 1);
-                    }
-                }
-            }
-        }
+        // The tapped slots; with none tapped, everything that is occupied.
+        const uint16_t which = _det_clear_mask ? _det_clear_mask : _slots[_detail_cam].slot_occupied;
+        for (uint8_t sl = 0; sl < 10; sl++)
+            if (which >> sl & 1) to_cam(_detail_cam, CMD_CLEAR_POS, &sl, 1);
         det_cancel_clear();
     }
 }
 
 static void ev_det_pt_click(lv_event_t *e) {
-    if (!_send_cb) return;
     uint8_t np = (_cam[_detail_cam].pt_preset % 4) + 1;
     uint8_t payload[2] = { GROUP_PAN_TILT, np };
-    _send_cb(_detail_cam + 1, CMD_SET_ACTIVE_PRESET, payload, 2);
+    to_cam(_detail_cam, CMD_SET_ACTIVE_PRESET, payload, 2);
     // Do NOT update local state or dial here — wait for the camera's STATUS
     // echo to confirm the change.  Updating immediately caused a visible
     // double-move: once on press, again when STATUS arrived.
 }
 
 static void ev_det_sl_click(lv_event_t *e) {
-    if (!_send_cb) return;
     if (!cam_has_slider(_detail_cam)) return;  // dormant — no slider fitted
     uint8_t np = (_cam[_detail_cam].sl_preset % 4) + 1;
     uint8_t payload[2] = { GROUP_SLIDER_ZOOM, np };
-    _send_cb(_detail_cam + 1, CMD_SET_ACTIVE_PRESET, payload, 2);
+    to_cam(_detail_cam, CMD_SET_ACTIVE_PRESET, payload, 2);
     // Do NOT update local state or dial here — wait for the camera's STATUS echo.
 }
 
@@ -2513,13 +2834,19 @@ static void build_status_screen() {
     // ── Shared top bar (Home tab active) ────────────────────────
     build_top_bar(_scr_status, 0);
 
-    // ── Tile container — fills all remaining height below header ──
+    // ── Tile container — everything below the header ──
+    // Its padding, and the 8 between the tiles, is where the on-air frame round a tile
+    // goes (air_show()): an outline, which this container would clip at its edge.
+    const int TILES_H = LCD_HEIGHT - 50, TILES_TOP = 8, TILES_BOTTOM = 5;
     lv_obj_t *tiles = lv_obj_create(_scr_status);
-    lv_obj_set_pos(tiles, 8, 58);
-    lv_obj_set_size(tiles, LCD_WIDTH - 16, LCD_HEIGHT - 58);
+    lv_obj_set_pos(tiles, 0, 50);
+    lv_obj_set_size(tiles, LCD_WIDTH, TILES_H);
     lv_obj_set_style_bg_opa(tiles, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(tiles, 0, 0);
-    lv_obj_set_style_pad_all(tiles, 0, 0);
+    lv_obj_set_style_radius(tiles, 0, 0);
+    lv_obj_set_style_pad_all(tiles, 8, 0);
+    lv_obj_set_style_pad_top(tiles, TILES_TOP, 0);
+    lv_obj_set_style_pad_bottom(tiles, TILES_BOTTOM, 0);
     lv_obj_set_style_pad_column(tiles, 8, 0);
     lv_obj_remove_flag(tiles, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_flex_flow(tiles, LV_FLEX_FLOW_ROW);
@@ -2546,8 +2873,10 @@ static void build_status_screen() {
         lv_obj_set_height(col, LV_PCT(100));
         lv_obj_set_style_bg_opa(col, LV_OPA_TRANSP, 0);
         lv_obj_set_style_border_width(col, 0, 0);
+        lv_obj_set_style_radius(col, 6, 0);         // its cards' corners, for the on-air frame
         lv_obj_set_style_pad_all(col, 0, 0);
         lv_obj_remove_flag(col, LV_OBJ_FLAG_SCROLLABLE);
+        _tile_col[i] = col;
 
         lv_obj_t *top = lv_obj_create(col);
         lv_obj_set_size(top, LV_PCT(100), TILE_TOP_H);
@@ -2560,7 +2889,9 @@ static void build_status_screen() {
         _tile_top[i] = top;
 
         lv_obj_t *tile = lv_obj_create(col);
-        lv_obj_set_size(tile, LV_PCT(100), (LCD_HEIGHT - 58) - TILE_TOP_H - TILE_GAP);
+        // To the pixel: the frame goes round the column, and must meet this card's end.
+        (lv_obj_set_size)(tile, LV_PCT(100), ui_sy(TILES_H) - ui_sy(TILES_TOP) - ui_sy(TILES_BOTTOM)
+                                             - ui_sy(TILE_TOP_H + TILE_GAP));
         lv_obj_set_pos(tile, 0, TILE_TOP_H + TILE_GAP);
         card_style(tile, C_CAM_BG[i]);
         lv_obj_set_style_pad_all(tile, 10, 0);
@@ -2569,12 +2900,10 @@ static void build_status_screen() {
         lv_obj_add_event_cb(tile, ev_open_detail, LV_EVENT_CLICKED, (void *)(uintptr_t)i);
         _tile_obj[i] = tile;
 
-        // ── CAM N label ──────────────────────────────────────────
-        char name[8];
-        snprintf(name, sizeof(name), "CAM %d", i + 1);
-        lv_obj_t *name_lbl = make_label(top, name, &lv_font_montserrat_22, C_TEXT);
-        lv_obj_set_size(name_lbl, 90, 20);
-        lv_obj_set_pos(name_lbl, 0, 0);
+        // ── CAM N label (row_show()) ─────────────────────────────
+        _tile_name[i] = make_label(top, "", &lv_font_montserrat_22, C_TEXT);
+        lv_obj_set_size(_tile_name[i], 90, 20);
+        lv_obj_set_pos(_tile_name[i], 0, 0);
 
         // ── Connection dot (top-right of tile) ───────────────────
         lv_obj_t *dot = lv_obj_create(top);
@@ -2589,9 +2918,8 @@ static void build_status_screen() {
         _tile_dot[i] = dot;
 
         // ── USB controller mark (P4): the camera a controller drives ──
-        _tile_pad[i] = make_label(top, LV_SYMBOL_USB, &lv_font_montserrat_12, C_ACCENT2);
-        lv_obj_set_pos(_tile_pad[i], 94, 1);
-        lv_obj_add_flag(_tile_pad[i], LV_OBJ_FLAG_HIDDEN);
+        _tile_pad[i] = make_pad_mark(top, C_ACCENT2);
+        lv_obj_set_pos(_tile_pad[i], 93, 4);
 
         // ── Status / RSSI / State ─────────────────────────────────
         _tile_cstat[i] = make_label(top, "OFFLINE", &lv_font_montserrat_12, C_DIM);
@@ -2649,7 +2977,9 @@ static void build_status_screen() {
                                                         LV_OBJ_FLAG_CLICKABLE));
             _tile_slot[i][s] = circle;
         }
+        row_show(i);
     }
+    _home_none = make_none(_scr_status);
 
     // Force layout resolution before first render
     lv_obj_update_layout(_scr_status);
@@ -2680,14 +3010,11 @@ static lv_obj_t *make_speed_slider(lv_obj_t *parent, int group, int preset,
     lv_obj_set_flex_grow(slider, 1);
     lv_obj_set_height(slider, 6);
     lv_slider_set_range(slider, range_min, range_max);
-    lv_slider_set_value(slider, _cfg_speeds[group][preset], LV_ANIM_OFF);
     lv_obj_set_style_bg_color(slider, lv_color_hex(C_ACCENT),  LV_PART_INDICATOR);
     lv_obj_set_style_bg_color(slider, lv_color_hex(C_ACCENT2), LV_PART_KNOB);
     _cfg_sliders[group][preset] = slider;
 
-    char val[16];
-    snprintf(val, sizeof(val), "%ld %s", (long)_cfg_speeds[group][preset], unit);
-    lv_obj_t *val_lbl = make_label(row, val, &lv_font_montserrat_12, C_TEXT);
+    lv_obj_t *val_lbl = make_label(row, "--", &lv_font_montserrat_12, C_TEXT);
     lv_obj_set_width(val_lbl, 60);
 
     // Pass the unit string as the event callback's own user_data — avoids
@@ -2700,6 +3027,7 @@ static lv_obj_t *make_speed_slider(lv_obj_t *parent, int group, int preset,
         char buf[16];
         snprintf(buf, sizeof(buf), "%ld %s", (long)lv_slider_get_value(s), u ? u : "");
         lv_label_set_text(v, buf);
+        _cfg_touched = true;
     }, LV_EVENT_VALUE_CHANGED, (void *)unit);
 
     return slider;
@@ -2723,24 +3051,30 @@ static void build_config_screen() {
     lv_obj_set_style_pad_column(cam_bar, 8, 0);
     lv_obj_remove_flag(cam_bar, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_flex_flow(cam_bar, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(cam_bar, LV_FLEX_ALIGN_CENTER,
+    lv_obj_set_flex_align(cam_bar, LV_FLEX_ALIGN_START,
                           LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START);
 
     for (int i = 0; i < 5; i++) {
-        char lbl[8];
-        snprintf(lbl, sizeof(lbl), "CAM %d", i + 1);
-        lv_obj_t *btn = make_button(cam_bar, lbl,
-                                    i == 0 ? C_ACCENT : C_SURF2,
+        lv_obj_t *btn = make_button(cam_bar, "", C_SURF2,
                                     ev_cfg_cam_select, (void *)(uintptr_t)i);
-        lv_obj_set_size(btn, 120, 36);
+        lv_obj_set_size(btn, 112, 36);
         _cfg_cam_btns[i] = btn;
+        row_show(i);
+        air_show(i);
     }
+    // Not a camera, so not next to them: the page about all the mounts, at the far end.
+    lv_obj_t *gap = lv_obj_create(cam_bar);
+    lv_obj_remove_style_all(gap);
+    lv_obj_set_height(gap, 1);
+    lv_obj_set_flex_grow(gap, 1);
+    _cfg_btn_mounts = make_button(cam_bar, "Mounts", C_SURF2, ev_cfg_mounts);
+    lv_obj_set_size(_cfg_btn_mounts, 140, 36);
 
     int content_y = 106;
     int content_h = LCD_HEIGHT - content_y - 8;
     int col_w     = (LCD_WIDTH - 24) / 2;
 
-    lv_obj_t *left = lv_obj_create(_scr_config);
+    lv_obj_t *left = _cfg_left = lv_obj_create(_scr_config);
     lv_obj_set_pos(left, 8, content_y);
     lv_obj_set_size(left, col_w, content_h);
     card_style(left, C_SURF);
@@ -2767,7 +3101,7 @@ static void build_config_screen() {
                               range_min[g], range_max[g], units[g]);
     }
 
-    lv_obj_t *right = lv_obj_create(_scr_config);
+    lv_obj_t *right = _cfg_right = lv_obj_create(_scr_config);
     lv_obj_set_pos(right, 8 + col_w + 8, content_y);
     lv_obj_set_size(right, col_w, content_h);
     card_style(right, C_SURF);
@@ -2854,6 +3188,8 @@ static void build_config_screen() {
         make_label(row, txt, &lv_font_montserrat_12, C_TEXT);
         lv_obj_t *sw = lv_switch_create(row);
         lv_obj_set_style_bg_color(sw, lv_color_hex(C_ACCENT), LV_STATE_CHECKED);
+        lv_obj_add_event_cb(sw, [](lv_event_t *) { _cfg_touched = true; },
+                            LV_EVENT_VALUE_CHANGED, nullptr);
         return sw;
     };
 
@@ -2906,9 +3242,14 @@ static void build_config_screen() {
     lv_obj_set_height(send_btn, 44);
     lv_obj_set_style_text_color(lv_obj_get_child(send_btn, 0),
                                  lv_color_hex(0xFFFFFF), 0);
+    _cfg_btn_apply = send_btn;
 
     // Set initial button states based on cached orientation flags
     _cfg_update_find_btns();
+
+    build_mounts_page();
+    cfg_show_page(false);
+    cfg_show_unknown();
 }
 
 // ============================================================
@@ -3038,12 +3379,17 @@ static void build_detail_screen() {
                           LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_remove_flag(cam_tabs, LV_OBJ_FLAG_SCROLLABLE);
     for (int i = 0; i < 5; i++) {
-        char label[8];
-        snprintf(label, sizeof(label), "CAM %d", i + 1);
-        lv_obj_t *btn = make_button(cam_tabs, label, C_SURF2,
+        lv_obj_t *btn = make_button(cam_tabs, "", C_SURF2,
                                     ev_det_cam_select, (void *)(uintptr_t)i);
         lv_obj_set_size(btn, 84, 34);
         _det_cam_btns[i] = btn;
+        // (P4) After its name, the controller's mark while it drives this camera.
+        lv_obj_set_style_pad_all(btn, 0, 0);
+        lv_obj_set_style_pad_column(btn, 5, 0);
+        lv_obj_set_flex_flow(btn, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(btn, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        _det_cam_pad[i] = make_pad_mark(btn, CAM_BTN_TEXT[i]);
+        row_show(i);
     }
 
     // E-STOP — top-right (matches build_top_bar)
@@ -3167,6 +3513,10 @@ static void build_detail_screen() {
 
     build_hslider(_scr_detail, HSL_X, 382, &_hsl_sl,
                   ev_hsl_sl_pressing, ev_hsl_sl_release);
+
+    // Last, so it lies over everything: on air or on preview.
+    make_air_frame(&_det_air, _scr_detail, 0, 0, LCD_WIDTH, LCD_HEIGHT);
+    for (int i = 0; i < 5; i++) air_show(i);
 
     // Do NOT call lv_obj_update_layout here — this function can be called from inside
     // ev_tab_home (inside lv_timer_handler on the LVGL task). Calling it from that
@@ -3353,24 +3703,31 @@ static void la_flash_timer_cb(lv_timer_t *) {
 // ============================================================
 
 // ============================================================
-//  Pairing (stage 3) — Mounts panel + conflict prompt overlays
+//  Pairing (stage 3) — Config's Mounts page, and the conflict prompt
 // ============================================================
-// Both live on lv_layer_top() so they float above whichever screen is active.
-// Built once at init; event callbacks only set _mp_act_* flags, and all LVGL
-// mutation + UART sends happen in the lvgl task tick.
+// The page is part of the Config screen, built and deleted with it.  The prompt lives on
+// lv_layer_top() so it floats above whichever screen is active; it is built once at
+// init.  FORGET and the prompt's buttons only set _mp_act_* flags, and the sends happen
+// in the lvgl task tick.
 
-static lv_obj_t *_mp_panel        = nullptr;   // Mounts list panel
-static lv_obj_t *_mp_mac_lbl[5]   = {};
-static lv_obj_t *_mp_st_lbl[5]    = {};
-static lv_obj_t *_mp_forget_btn[5]= {};
+static lv_obj_t *_mp_page         = nullptr;   // Config's Mounts page
+static lv_obj_t *_mp_list         = nullptr;
+// A line for each mount, made when it is first needed: this location's cameras in their
+// rows' order, and then every other one that is paired.
+struct MountLine { uint8_t cam; lv_obj_t *box, *name, *mac, *state, *forget; };
+static MountLine _mp_line[NUM_MOUNTS] = {};
+static lv_obj_t *_mp_clients[2]   = {};        // how many are connected: [0] TCP, [1] WS
+static lv_obj_t *_mp_where        = nullptr;   // where this display is: the heading,
+static lv_obj_t *_mp_place[LOC_MAX] = {};      // and a button for each location
 static lv_obj_t *_pc_panel        = nullptr;   // conflict prompt
 static lv_obj_t *_pc_l1           = nullptr;
 static lv_obj_t *_pc_l2           = nullptr;
 
-static void ev_mounts_open (lv_event_t *)  { _mp_act_open  = true; }
-static void ev_mounts_close(lv_event_t *)  { _mp_act_close = true; }
 static void ev_mounts_forget(lv_event_t *e) {
-    _mp_act_forget = (uint8_t)(uintptr_t)lv_event_get_user_data(e);
+    _mp_act_forget = _mp_line[(uintptr_t)lv_event_get_user_data(e)].cam;
+}
+static void ev_mounts_here(lv_event_t *e) {
+    _mp_act_here = (int8_t)(intptr_t)lv_event_get_user_data(e);
 }
 static void ev_pc_replace(lv_event_t *)     { _mp_act_decide = 1; }
 static void ev_pc_ignore (lv_event_t *)     { _mp_act_decide = 0; }
@@ -3385,32 +3742,119 @@ static bool table_mac_valid(int i) {
     return (m[0] | m[1] | m[2] | m[3] | m[4] | m[5]) != 0;
 }
 
-// LVGL-task context only.
-static void mounts_panel_refresh() {
-    if (!_mp_panel) return;
-    for (int i = 0; i < 5; i++) {
-        char buf[48];
-        bool bound = table_mac_valid(i);
-        if (bound) fmt_mac(buf, sizeof(buf), _mount_table[i]);
-        else       snprintf(buf, sizeof(buf), "-  unpaired  -");
-        lv_label_set_text(_mp_mac_lbl[i], buf);
-        lv_obj_set_style_text_color(_mp_mac_lbl[i],
-            lv_color_hex(bound ? C_TEXT : C_DIM), 0);
+// Only what has changed is drawn again: the page is gone over once a second.
+static void set_text(lv_obj_t *lbl, const char *txt, uint32_t col) {
+    if (strcmp(lv_label_get_text(lbl), txt) != 0) lv_label_set_text(lbl, txt);
+    if (!lv_color_eq(lv_obj_get_style_text_color(lbl, LV_PART_MAIN), lv_color_hex(col)))
+        lv_obj_set_style_text_color(lbl, lv_color_hex(col), 0);
+}
 
-        if (_cam[i].connected) {
+static void mount_line_make(int k) {
+    MountLine &l = _mp_line[k];
+    l.box = lv_obj_create(_mp_list);
+    lv_obj_remove_style_all(l.box);
+    lv_obj_set_size(l.box, 452, 50);
+    lv_obj_remove_flag(l.box, LV_OBJ_FLAG_SCROLLABLE);
+    l.name = make_label(l.box, "", &lv_font_montserrat_16, C_TEXT);
+    lv_obj_set_pos(l.name, 0, 12);
+    l.mac = make_label(l.box, "", &lv_font_montserrat_12, C_TEXT);
+    lv_label_set_long_mode(l.mac, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_size(l.mac, 264, 16);
+    lv_obj_set_pos(l.mac, 88, 6);
+    l.state = make_label(l.box, "", &lv_font_montserrat_12, C_DIM);
+    lv_obj_set_pos(l.state, 88, 24);
+    l.forget = make_button(l.box, "FORGET", C_RED, ev_mounts_forget, (void *)(uintptr_t)k);
+    lv_obj_set_size(l.forget, 92, 36);
+    lv_obj_set_pos(l.forget, 356, 4);
+}
+
+// Where a camera is that this display does not show.
+static const char *place_of(uint8_t cam) {
+    for (uint8_t n = 0; n < LOC_MAX; n++)
+        if (_there >> n & 1)
+            for (uint8_t c : _place[n].cam) if (c == cam) return place_name(n);
+    return "no location yet";
+}
+
+// Caller must hold _lvgl_mux.
+static void mounts_page_refresh() {
+    if (!_mp_page || !_cfg_on_mounts) return;
+    uint8_t cams[NUM_MOUNTS];
+    int     lines = 0;
+    for (uint8_t c : _row_cam) if (c) cams[lines++] = c;
+    for (uint8_t c = 1; c <= NUM_MOUNTS; c++)
+        if (row_of(c) < 0 && table_mac_valid(c - 1)) cams[lines++] = c;
+    for (int k = 0; k < NUM_MOUNTS; k++) {
+        MountLine &l = _mp_line[k];
+        if (k < lines && !l.box) mount_line_make(k);
+        show(l.box, k < lines);
+        if (k >= lines) continue;
+        l.cam = cams[k];
+        const bool     here  = row_of(l.cam) >= 0;
+        const bool     bound = table_mac_valid(l.cam - 1);
+        const CamLink &link  = _link[l.cam - 1];
+        char buf[64];
+        snprintf(buf, sizeof(buf), "CAM %u", l.cam);
+        set_text(l.name, buf, here ? C_TEXT : C_DIM);
+
+        if (bound) fmt_mac(buf, sizeof(buf), _mount_table[l.cam - 1]);
+        else       snprintf(buf, sizeof(buf), "not paired");
+        if (!here && _there) {
+            const size_t n = strlen(buf);
+            snprintf(buf + n, sizeof(buf) - n, "    at %s", place_of(l.cam));
+        }
+        set_text(l.mac, buf, bound && here ? C_TEXT : C_DIM);
+
+        if (link.on) {
             char via[24];
-            sat_suffix(_cam[i].sat, via, sizeof(via), SAT_NAME_LEN - 1);
-            snprintf(buf, sizeof(buf), "ONLINE  %d dBm%s", (int)_cam[i].rssi, via);
+            sat_suffix(link.sat, via, sizeof(via), SAT_NAME_LEN - 1);
+            snprintf(buf, sizeof(buf), "ONLINE  %d dBm%s", (int)link.rssi, via);
         }
         else
-            snprintf(buf, sizeof(buf), bound ? "offline" : "");
-        lv_label_set_text(_mp_st_lbl[i], buf);
-        lv_obj_set_style_text_color(_mp_st_lbl[i],
-            lv_color_hex(_cam[i].connected ? C_GREEN_LIT : C_DIM), 0);
-
-        if (bound) lv_obj_remove_flag(_mp_forget_btn[i], LV_OBJ_FLAG_HIDDEN);
-        else       lv_obj_add_flag(_mp_forget_btn[i], LV_OBJ_FLAG_HIDDEN);
+            snprintf(buf, sizeof(buf), "%s", bound ? "offline" : "");
+        set_text(l.state, buf, link.on ? C_GREEN_LIT : C_DIM);
+        show(l.forget, bound);
     }
+    const uint8_t n[2] = { _tcp_clients, _ws_clients };
+    for (int k = 0; k < 2; k++) {
+        char buf[8];
+        snprintf(buf, sizeof(buf), "%u", n[k]);
+        set_text(_mp_clients[k], buf, C_TEXT);
+    }
+}
+
+// Where this display is: asked only where there is more than one answer, or the one it had
+// is gone.  Caller must hold _lvgl_mux.
+static void mounts_page_places() {
+    if (!_mp_page) return;
+    const bool ask = several_places() || place_gone();
+    show(_mp_where, ask);
+    lv_label_set_text(_mp_where, place_gone() ? "Choose Where This Display Is" : "This Display Is At");
+    int at = 0;
+    for (uint8_t n = 0; n < LOC_MAX; n++) {
+        const bool there = ask && (_there >> n & 1);
+        show(_mp_place[n], there);
+        if (!there) continue;
+        lv_obj_set_pos(_mp_place[n], 500 + at % 2 * 128, 190 + at / 2 * 52);
+        at++;
+        lv_label_set_text(lv_obj_get_child(_mp_place[n], 0), place_name(n));
+        for (lv_style_selector_t st : { (lv_style_selector_t)0, (lv_style_selector_t)LV_STATE_PRESSED })
+            lv_obj_set_style_bg_color(_mp_place[n], lv_color_hex(n == _here ? C_ACCENT : C_SURF2), st);
+    }
+}
+
+static void mounts_page_show(bool on) {
+    show(_mp_page, on);
+    if (on) mounts_page_refresh();
+}
+
+// Its widgets went with the Config screen.
+static void mounts_page_gone() {
+    _mp_page = _mp_list = _mp_where = nullptr;
+    _cfg_on_mounts = false;
+    for (MountLine &l : _mp_line) l = {};
+    for (lv_obj_t *&b : _mp_place) b = nullptr;
+    _mp_clients[0] = _mp_clients[1] = nullptr;
 }
 
 // LVGL-task context only.
@@ -3425,51 +3869,71 @@ static void conflict_panel_fill() {
     lv_label_set_text(_pc_l2, buf);
 }
 
-static void build_pairing_overlays() {
-    // ── Mounts panel ─────────────────────────────────────────────────────
-    _mp_panel = lv_obj_create(lv_layer_top());
-    lv_obj_set_size(_mp_panel, 620, 424);
-    lv_obj_center(_mp_panel);
-    card_style(_mp_panel, C_SURF, C_ACCENT);
-    lv_obj_set_style_border_width(_mp_panel, 2, 0);
-    lv_obj_set_style_pad_all(_mp_panel, 16, 0);
-    lv_obj_remove_flag(_mp_panel, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_flag(_mp_panel, LV_OBJ_FLAG_HIDDEN);
+// Where a camera's two columns are, when they are not shown.
+static void build_mounts_page() {
+    _mp_page = lv_obj_create(_scr_config);
+    lv_obj_set_pos(_mp_page, 8, 106);
+    lv_obj_set_size(_mp_page, LCD_WIDTH - 16, LCD_HEIGHT - 106 - 8);
+    card_style(_mp_page, C_SURF);
+    lv_obj_set_style_pad_all(_mp_page, 16, 0);
+    lv_obj_remove_flag(_mp_page, LV_OBJ_FLAG_SCROLLABLE);
 
-    lv_obj_t *t = make_label(_mp_panel, "PAIRED MOUNTS",
-                             &lv_font_montserrat_16, C_ACCENT2);
-    lv_obj_set_pos(t, 4, 0);
+    lv_obj_t *t = make_label(_mp_page, "Paired Mounts", &lv_font_montserrat_12, C_ACCENT2);
+    lv_obj_set_pos(t, 0, 0);
+    // Five lines fit; more of them scroll under a finger.
+    _mp_list = lv_obj_create(_mp_page);
+    lv_obj_remove_style_all(_mp_list);
+    lv_obj_set_pos(_mp_list, 0, 24);
+    lv_obj_set_size(_mp_list, 466, 252);
+    lv_obj_set_flex_flow(_mp_list, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_scroll_dir(_mp_list, LV_DIR_VER);
+    lv_obj_set_style_width(_mp_list, 6, LV_PART_SCROLLBAR);
+    lv_obj_set_style_radius(_mp_list, 3, LV_PART_SCROLLBAR);
+    lv_obj_set_style_bg_color(_mp_list, lv_color_hex(C_DIM), LV_PART_SCROLLBAR);
+    lv_obj_set_style_bg_opa(_mp_list, LV_OPA_COVER, LV_PART_SCROLLBAR);
+    lv_obj_t *hint = make_label(_mp_page,
+        "Forget is for hardware that is gone or replaced:\n"
+        "a mount that is still on pairs itself again in about 5 s.",
+        &lv_font_montserrat_12, C_DIM);
+    lv_obj_set_pos(hint, 0, 288);
 
-    for (int i = 0; i < 5; i++) {
-        int y = 34 + i * 58;
-        char cam[8];
-        snprintf(cam, sizeof(cam), "CAM %d", i + 1);
-        lv_obj_t *c = make_label(_mp_panel, cam, &lv_font_montserrat_16, C_TEXT);
-        lv_obj_set_pos(c, 4, y + 8);
+    lv_obj_t *line = lv_obj_create(_mp_page);
+    lv_obj_remove_style_all(line);
+    lv_obj_set_size(line, 1, 334);
+    lv_obj_set_pos(line, 474, 0);
+    lv_obj_set_style_bg_color(line, lv_color_hex(C_BORDER), 0);
+    lv_obj_set_style_bg_opa(line, LV_OPA_COVER, 0);
 
-        _mp_mac_lbl[i] = make_label(_mp_panel, "", &lv_font_montserrat_12, C_TEXT);
-        lv_obj_set_pos(_mp_mac_lbl[i], 92, y + 2);
-
-        _mp_st_lbl[i] = make_label(_mp_panel, "", &lv_font_montserrat_12, C_DIM);
-        lv_obj_set_pos(_mp_st_lbl[i], 92, y + 22);
-
-        _mp_forget_btn[i] = make_button(_mp_panel, "FORGET", C_RED,
-                                        ev_mounts_forget, (void *)(uintptr_t)(i + 1));
-        lv_obj_set_size(_mp_forget_btn[i], 92, 36);
-        lv_obj_set_pos(_mp_forget_btn[i], 480, y);
-        lv_obj_add_flag(_mp_forget_btn[i], LV_OBJ_FLAG_HIDDEN);
+    t = make_label(_mp_page, "Connected to the Hub", &lv_font_montserrat_12, C_ACCENT2);
+    lv_obj_set_pos(t, 500, 0);
+    static const char *const KIND[2] = { "TCP", "WS" };
+    static const char *const WHAT[2] = { "PC apps on the network,\nand satellites",
+                                         "Web pages: phones, tablets" };
+    for (int k = 0; k < 2; k++) {
+        int y = 28 + k * 66;
+        lv_obj_t *n = make_label(_mp_page, KIND[k], &lv_font_montserrat_16, C_TEXT);
+        lv_obj_set_pos(n, 500, y + 8);
+        _mp_clients[k] = make_label(_mp_page, "", &lv_font_montserrat_16, C_TEXT);
+        lv_obj_set_pos(_mp_clients[k], 556, y + 8);
+        lv_obj_t *w = make_label(_mp_page, WHAT[k], &lv_font_montserrat_12, C_DIM);
+        lv_obj_set_pos(w, 500, y + 30);
     }
 
-    lv_obj_t *hint = make_label(_mp_panel,
-        "Forget unbinds a slot. A live mount re-pairs itself in ~5 s\n"
-        "- Forget is for retired or replaced hardware.",
-        &lv_font_montserrat_12, C_DIM);
-    lv_obj_set_pos(hint, 4, 334);
+    _mp_where = make_label(_mp_page, "", &lv_font_montserrat_12, C_ACCENT2);
+    lv_obj_set_pos(_mp_where, 500, 166);
+    for (int n = 0; n < LOC_MAX; n++) {
+        _mp_place[n] = make_button(_mp_page, "", C_SURF2, ev_mounts_here, (void *)(intptr_t)n);
+        lv_obj_set_size(_mp_place[n], 120, 44);
+        lv_obj_set_style_pad_all(_mp_place[n], 0, 0);
+        lv_obj_t *l = lv_obj_get_child(_mp_place[n], 0);
+        lv_label_set_long_mode(l, LV_LABEL_LONG_MODE_DOTS);
+        lv_obj_set_size(l, 112, 16);
+        lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
+    }
+    mounts_page_places();
+}
 
-    lv_obj_t *close = make_button(_mp_panel, "CLOSE", C_SURF2, ev_mounts_close);
-    lv_obj_set_size(close, 110, 40);
-    lv_obj_set_pos(close, 462, 340);
-
+static void build_pairing_overlays() {
     // ── Conflict prompt ──────────────────────────────────────────────────
     _pc_panel = lv_obj_create(lv_layer_top());
     lv_obj_set_size(_pc_panel, 520, 220);
@@ -3519,11 +3983,12 @@ static void build_pairing_overlays() {
 static PadJogMapper _pad_map;
 static PadSnapshot  _pad;                 // the controller, as last read
 static bool         _pad_enabled  = true;
-static uint8_t      _pad_cam      = 0;    // 0-4: the camera it drives off the detail screen
+static uint8_t      _pad_cam      = 0;    // the row it drives off the detail screen
 static uint32_t     _pad_btn_prev = 0;
 static bool         _pad_seen     = false;
 static int16_t      _pad_jog[4]   = {};   // the last jog it sent, for the panel
-static uint8_t      _pad_jog_to   = 0;    // and the camera it went to
+static uint8_t      _pad_jog_to   = 0;    // and the row it went to
+static bool         _pad_wait     = false;   // the rows have changed: not before its sticks are let go
 
 static lv_obj_t *_pp_panel = nullptr;
 static lv_obj_t *_pp_dev   = nullptr;
@@ -3542,13 +4007,12 @@ static bool pad_on_detail() { return _scr_detail && lv_scr_act() == _scr_detail;
 static uint8_t pad_target() { return pad_on_detail() ? _detail_cam : _pad_cam; }
 
 static void pad_send_jog(uint8_t cam, const int16_t j[4]) {
-    if (!_send_cb) return;
     uint8_t p[8];
     for (int i = 0; i < 4; i++) {
         p[2 * i]     = (uint8_t)((uint16_t)j[i] >> 8);
         p[2 * i + 1] = (uint8_t)j[i];
     }
-    _send_cb(cam + 1, CMD_JOG, p, 8);
+    to_cam(cam, CMD_JOG, p, 8);
     memcpy(_pad_jog, j, sizeof _pad_jog);
     _pad_jog_to = cam;
     // As flush_jog(): moving a look-at camera's head or rail drops its subject.
@@ -3573,31 +4037,34 @@ static void pad_light() {
     if (!_pad_enabled) { usb_pad_set_light(0, 0, 0, 0); return; }
     uint8_t cam = pad_target();
     uint32_t c = PAD_LIGHT[cam];
-    usb_pad_set_light((c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF, cam + 1);
+    usb_pad_set_light((c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF, cam + 1);   // the row: it has five
 }
 
-// The parts that say which camera it drives: top-bar buttons, the tile mark,
-// the detail screen's CAM tab, and the panel's own lines.
+// The parts that say which camera it drives: the top bar's icon, the marks on that
+// camera's tile and on its CAM tab, and the panel's own lines.
 static void pad_ui_refresh() {
     bool live = _pad.connected && _pad_enabled;
     uint8_t cam = pad_target();
     char buf[64];
     for (int t = 0; t < 3; t++) {
-        if (!_pad_btn[t] || !_pad_btn_lbl[t]) continue;
-        uint32_t bg = C_SURF2, fg = C_DIM;
-        if (!_pad.connected)    snprintf(buf, sizeof buf, "PAD");
-        else if (!_pad_enabled) { snprintf(buf, sizeof buf, "PAD OFF"); fg = C_ORANGE; }
-        else { snprintf(buf, sizeof buf, "PAD %u", cam + 1); bg = CAM_BTN_BG[cam]; fg = CAM_BTN_TEXT[cam]; }
-        lv_label_set_text(_pad_btn_lbl[t], buf);
-        lv_obj_set_style_text_color(_pad_btn_lbl[t], lv_color_hex(fg), 0);
-        lv_obj_set_style_bg_color(_pad_btn[t], lv_color_hex(bg), 0);
-        lv_obj_set_style_bg_color(_pad_btn[t], lv_color_hex(bg), LV_STATE_PRESSED);
+        if (!_pad_icon[t]) continue;
+        // In the camera's colour with its number; grey with none plugged in; orange and
+        // OFF while it is switched off.
+        uint32_t fg = C_DIM;
+        buf[0] = 0;
+        if (live && _row_cam[cam]) { snprintf(buf, sizeof buf, "%u", _row_cam[cam]); fg = CAM_BTN_TEXT[cam]; }
+        else if (live) { }                       // no camera here to drive
+        else if (_pad.connected) { snprintf(buf, sizeof buf, "OFF"); fg = C_ORANGE; }
+        lv_label_set_text(_pad_num[t], buf);
+        lv_obj_set_style_text_color(_pad_num[t], lv_color_hex(fg), 0);
+        lv_obj_set_style_image_recolor(_pad_icon[t], lv_color_hex(fg), 0);
     }
-    for (int i = 0; i < 5; i++) {
-        if (!_tile_pad[i]) continue;
-        if (live && i == cam) lv_obj_remove_flag(_tile_pad[i], LV_OBJ_FLAG_HIDDEN);
-        else                  lv_obj_add_flag(_tile_pad[i], LV_OBJ_FLAG_HIDDEN);
-    }
+    for (int i = 0; i < 5; i++)
+        for (lv_obj_t *mark : { _tile_pad[i], _det_cam_pad[i] }) {
+            if (!mark) continue;
+            if (live && i == cam) lv_obj_remove_flag(mark, LV_OBJ_FLAG_HIDDEN);
+            else                  lv_obj_add_flag(mark, LV_OBJ_FLAG_HIDDEN);
+        }
     // A Home tile's upper card: blue round the camera the controller drives,
     // dim grey round it while no controller is attached (or it is switched
     // off) — the camera it WILL drive — and the plain border on the rest.
@@ -3611,14 +4078,6 @@ static void pad_ui_refresh() {
         // that much less padding: the name stays put as the choice moves.
         lv_obj_set_style_pad_all(_tile_top[i], sel ? 8 : 10, 0);
     }
-    for (int i = 0; i < 5; i++) {
-        if (!_det_cam_btns[i]) continue;
-        lv_obj_t *l = lv_obj_get_child(_det_cam_btns[i], 0);
-        if (!l) continue;
-        if (live && i == cam) snprintf(buf, sizeof buf, "CAM %d " LV_SYMBOL_USB, i + 1);
-        else                  snprintf(buf, sizeof buf, "CAM %d", i + 1);
-        lv_label_set_text(l, buf);
-    }
     if (_pp_panel) {
         if (_pad.connected) {
             snprintf(buf, sizeof buf, "%s  (%04x:%04x)", _pad.name, _pad.vid, _pad.pid);
@@ -3626,7 +4085,8 @@ static void pad_ui_refresh() {
         } else {
             lv_label_set_text(_pp_dev, "No controller: plug one into the USB-A port");
         }
-        snprintf(buf, sizeof buf, "CAM %u", cam + 1);
+        if (_row_cam[cam]) snprintf(buf, sizeof buf, "CAM %u", _row_cam[cam]);
+        else               snprintf(buf, sizeof buf, "none");
         lv_label_set_text(_pp_cam, buf);
         lv_obj_set_style_text_color(_pp_cam, lv_color_hex(live ? CAM_BTN_TEXT[cam] : C_DIM), 0);
         if (_pad_enabled) lv_obj_add_state(_pp_sw, LV_STATE_CHECKED);
@@ -3693,8 +4153,8 @@ static void pad_step_cam(int step) {
             _jog_pan = _jog_tilt = _jog_sl = _jog_zoom = 0;
             flush_jog();
         }
-        if (_calib_state != 0 && _send_cb)
-            _send_cb(_detail_cam + 1, CMD_ADD_SUBJECT_ABORT, nullptr, 0);
+        if (_calib_state != 0)
+            to_cam(_detail_cam, CMD_ADD_SUBJECT_ABORT, nullptr, 0);
         _calib_state = 0;
         _calib_slot  = 0xFF;
         det_switch_cam((uint8_t)next);
@@ -3711,7 +4171,7 @@ static void pad_select_cam(uint8_t i) {
     if (i >= 5 || i == _pad_cam) return;
     pad_stop();
     _pad_cam = i;
-    Serial.printf("[PAD] CAM %u chosen for the controller\n", i + 1);
+    Serial.printf("[PAD] CAM %u chosen for the controller\n", _row_cam[i]);
     pad_light();
     pad_ui_refresh();
 }
@@ -3724,12 +4184,12 @@ static void ev_tile_pad_select(lv_event_t *e) {
 // mount's STATUS says it has.
 static void pad_speed(uint8_t cam, uint8_t group, int step) {
     uint8_t cur = group == GROUP_PAN_TILT ? _cam[cam].pt_preset : _cam[cam].sl_preset;
-    if (!_send_cb || !_cam[cam].connected || cur == 0) return;
+    if (!_cam[cam].connected || cur == 0) return;
     if (group == GROUP_SLIDER_ZOOM && !cam_has_slider(cam)) return;   // dormant, as the dial is
     int np = (int)cur + step;
     if (np < 1 || np > 4) return;
     uint8_t payload[2] = { group, (uint8_t)np };
-    _send_cb(cam + 1, CMD_SET_ACTIVE_PRESET, payload, 2);
+    to_cam(cam, CMD_SET_ACTIVE_PRESET, payload, 2);
 }
 
 static void pad_buttons(uint32_t pressed) {
@@ -3739,8 +4199,8 @@ static void pad_buttons(uint32_t pressed) {
     // The bottom face button (Cross / A): one autofocus, as the crosshair.
     // Not a stick click — R3 goes down by accident in the middle of a pan.
     if (pressed & PAD_BTN_SOUTH) {
-        if (cam_autofocus(cam)) Serial.printf("[PAD] autofocus CAM %u\n", cam + 1);
-        else Serial.printf("[PAD] autofocus: CAM %u has no camera linked\n", cam + 1);
+        if (cam_autofocus(cam)) Serial.printf("[PAD] autofocus CAM %u\n", _row_cam[cam]);
+        else Serial.printf("[PAD] autofocus: CAM %u has no camera linked\n", _row_cam[cam]);
     }
     if (pressed & PAD_BTN_UP)    pad_speed(cam, GROUP_PAN_TILT, +1);
     if (pressed & PAD_BTN_DOWN)  pad_speed(cam, GROUP_PAN_TILT, -1);
@@ -3761,7 +4221,7 @@ static void pad_timer_cb(lv_timer_t *) {
         // Plugged in while its camera is off: the first one that is on.
         if (_pad.connected && !pad_on_detail() && !_cam[_pad_cam].connected)
             for (int i = 0; i < 5; i++) if (_cam[i].connected) { _pad_cam = (uint8_t)i; break; }
-        if (_pad.connected) Serial.printf("[PAD] %s drives CAM %u\n", _pad.name, pad_target() + 1);
+        if (_pad.connected) Serial.printf("[PAD] %s drives CAM %u\n", _pad.name, _row_cam[pad_target()]);
         else                Serial.println("[PAD] controller gone");
         pad_light();
         pad_ui_refresh();
@@ -3789,7 +4249,13 @@ static void pad_timer_cb(lv_timer_t *) {
         }
         bool touch = _jog_pan || _jog_tilt || _jog_sl || _jog_zoom;
         int16_t j[4];
-        if (touch)                                     _pad_map.reset();   // the finger's jogs rule
+        if (_pad_wait) {
+            _pad_wait = false;
+            for (float v : { _pad.in.lx, _pad.in.ly, _pad.in.rx, _pad.in.ry })
+                if (fabs(v) >= PAD_DEADZONE) _pad_wait = true;
+            _pad_map.reset();
+        }
+        else if (touch)                                _pad_map.reset();   // the finger's jogs rule
         else if (!_pad_enabled || !_cam[cam].connected) pad_stop();
         else if (_pad_map.tick(_pad.in, j))              pad_send_jog(cam, j);
     }
@@ -3822,7 +4288,7 @@ static void ev_pad_cam(lv_event_t *e) {
     pad_step_cam((int)(intptr_t)lv_event_get_user_data(e));
 }
 
-// Built once, on lv_layer_top() like the Mounts panel, and the same size.
+// Built once, on lv_layer_top(), so it floats above whichever screen is active.
 static void build_pad_panel() {
     _pp_panel = lv_obj_create(lv_layer_top());
     lv_obj_set_size(_pp_panel, 620, 424);
@@ -3907,7 +4373,7 @@ static void lvgl_task_fn(void *arg) {
                 _pending_action = NavAction::NONE;
                 switch (act) {
                 case NavAction::GOTO_POSITIONS:
-                    if (lv_scr_act() == _scr_config) ev_send_config(nullptr);
+                    if (lv_scr_act() == _scr_config) cfg_save_changes();
                     destroy_detail_screen();
                     destroy_config_screen();
                     destroy_positions_screen();
@@ -3920,14 +4386,15 @@ static void lvgl_task_fn(void *arg) {
                 case NavAction::GOTO_CONFIG:
                     destroy_detail_screen();
                     destroy_positions_screen();
-                    _cfg_cam = 0;
+                    _cfg_cam = first_row();
                     if (!_scr_config) build_config_screen();
+                    if (!_row_cam[_cfg_cam]) cfg_show_page(true);     // no cameras: the mounts
                     lv_obj_update_layout(_scr_config);
                     lv_scr_load(_scr_config);
-                    if (_send_cb) _send_cb(1, CMD_GET_CONFIG, nullptr, 0);
+                    cfg_ask();
                     break;
                 case NavAction::GOTO_STATUS_FROM_POSITIONS:
-                    if (lv_scr_act() == _scr_config) ev_send_config(nullptr);
+                    if (lv_scr_act() == _scr_config) cfg_save_changes();
                     lv_scr_load(_scr_status);
                     destroy_positions_screen();
                     destroy_config_screen();
@@ -3939,7 +4406,7 @@ static void lvgl_task_fn(void *arg) {
                     }
                     break;
                 case NavAction::GOTO_STATUS_FROM_CONFIG:
-                    ev_send_config(nullptr);   // sliders still exist, save first
+                    cfg_save_changes();        // sliders still exist, save first
                     lv_scr_load(_scr_status);
                     destroy_config_screen();
                     if (!_scr_detail) {
@@ -3960,8 +4427,8 @@ static void lvgl_task_fn(void *arg) {
                     break;
                 }
                 case NavAction::DETAIL_BACK:
-                    if (_calib_state != 0 && _send_cb)
-                        _send_cb(_detail_cam + 1, CMD_ADD_SUBJECT_ABORT, nullptr, 0);
+                    if (_calib_state != 0)
+                        to_cam(_detail_cam, CMD_ADD_SUBJECT_ABORT, nullptr, 0);
                     _calib_state = 0;
                     _calib_slot  = 0xFF;
                     det_cancel_set();
@@ -4066,27 +4533,30 @@ static void lvgl_task_fn(void *arg) {
                 }
             }
 
-            // ── Pairing UI (stage 3) — panel actions + hub messages ───────
-            if (_mp_act_open) {
-                _mp_act_open = false;
-                mounts_panel_refresh();
-                lv_obj_remove_flag(_mp_panel, LV_OBJ_FLAG_HIDDEN);
-                disp_send_raw(DISP_MSG_GET_MOUNT_TABLE, nullptr, 0);  // fresh copy
-            }
-            if (_mp_act_close) {
-                _mp_act_close = false;
-                lv_obj_add_flag(_mp_panel, LV_OBJ_FLAG_HIDDEN);
-            }
+            // ── On-air marks ──────────────────────────────────────────────
+            air_tick();
+
+            // ── A camera's settings that have not come: ask again ─────────
+            // The question or the answer was lost, or the mount has only just come on.
+            if (_scr_config && lv_scr_act() == _scr_config && !_cfg_known && !_cfg_on_mounts &&
+                    _cam[_cfg_cam].connected && millis() - _cfg_asked_ms >= CFG_ASK_AGAIN_MS)
+                cfg_ask();
+
+            // ── Pairing UI (stage 3) — actions + hub messages ─────────────
             if (_mp_act_forget) {
                 uint8_t cam = _mp_act_forget;
                 _mp_act_forget = 0;
                 disp_send_raw(DISP_MSG_PAIR_FORGET, &cam, 1);
                 // hub replies with a MOUNT_TABLE push → row refreshes below
             }
-            if (_mounts_table_pending) {
-                _mounts_table_pending = false;
-                if (_mp_panel && !lv_obj_has_flag(_mp_panel, LV_OBJ_FLAG_HIDDEN))
-                    mounts_panel_refresh();
+            {
+                // At a new table or new counts, and once a second for the signal.
+                static uint32_t _mp_last_ms = 0;
+                if (_mounts_table_pending || millis() - _mp_last_ms >= 1000) {
+                    _mounts_table_pending = false;
+                    _mp_last_ms = millis();
+                    mounts_page_refresh();
+                }
             }
             if (_pc_show_pending) {
                 _pc_show_pending = false;
@@ -4145,9 +4615,12 @@ static void lvgl_task_fn(void *arg) {
                     h.rssi          = 0;
                     h.flags         = (anomaly && !periodic) ? 0x01 : 0x00;
                     h.node_u32      = 0;
-                    uint8_t p[24];
+                    const FwInfo fw = fw_info_now(FW_KIND_P4DISPLAY, FW_VERSION_P4DISPLAY,
+                                                  FW_BUILT);
+                    uint8_t p[24 + HEALTH_FW_LEN];
                     encode_health_payload(p, &h);
-                    disp_send_raw(DISP_MSG_HEALTH, p, 24);
+                    encode_fw_info(p + 24, &fw);
+                    disp_send_raw(DISP_MSG_HEALTH, p, sizeof(p));
                     _health_last_ms = nowh;
                     _tick_max_ms    = 0;
                     _health_first   = true;
@@ -4167,9 +4640,11 @@ static void lvgl_task_fn(void *arg) {
 // ============================================================
 
 void hub_display_init(hub_send_fn_t send_cb) {
+    Serial.println(FW_MARK("p4display", FW_VERSION_P4DISPLAY));
     Serial.println("[DISP] hub_display_init start");
     _send_cb  = send_cb;
     _lvgl_mux = xSemaphoreCreateMutex();
+    place_load();
 
     Serial.println("[DISP] init_hardware...");
     init_hardware();
@@ -4189,7 +4664,7 @@ void hub_display_init(hub_send_fn_t send_cb) {
     build_detail_screen();
     Serial.println("[DISP] detail screen built");
 
-    build_pairing_overlays();   // Mounts panel + conflict prompt (lv_layer_top)
+    build_pairing_overlays();   // the conflict prompt (lv_layer_top)
     build_pad_panel();          // (P4) the USB controller's panel (lv_layer_top)
 
     Serial.printf("[DISP] free heap before task: %u bytes\n", esp_get_free_heap_size());
@@ -4218,6 +4693,118 @@ void hub_display_init(hub_send_fn_t send_cb) {
 // (the 2026-10-09 concert).  The third timeout that the 5 s refresh broke.
 #define CAM_STALE_MS  (MOUNT_PRESENCE_TIMEOUT_MS + 5000UL)
 
+// ============================================================
+//  Where this display is, and with it which cameras it shows
+// ============================================================
+
+static Location _loc_in[LOC_MAX];          // what the hub has said: loop()'s own...
+static uint8_t  _loc_in_there = 0;
+static bool     _loc_news     = false;     // ...and it is not on the screens yet
+
+// The hub says all this at its own start, too: this display can be on before it or after.
+#define LOC_ASK_MS  3000UL     // asked again this often until they are all in, and not for
+#define LOC_ASKS    10         // ever: a hub from before the locations never says
+static uint32_t _loc_asked_ms = 0;
+static uint8_t  _loc_asks     = 0;
+
+// Nothing of row i's mount stays: it is offline, or the row is another camera's now.  The
+// caller holds the mutex.
+static void row_clear(int i);
+
+// The five cameras are these from now on: another location was chosen, or its cameras
+// were changed in one of the apps.  A row that keeps its camera keeps everything.  On
+// loop(), with the mutex held.
+static void set_rows(const uint8_t cams[5]) {
+    uint8_t other = 0;                      // the rows that change, as bits
+    for (int i = 0; i < 5; i++) if (cams[i] != _row_cam[i]) other |= (uint8_t)(1u << i);
+    if (!other) return;
+
+    // What is moving from here stops first, while its row is still that camera's.  A
+    // finger or a stick that is held moves nobody until it has been let go once.
+    if (other >> _pad_jog_to & 1) pad_stop();
+    _pad_wait = true;
+    if ((other >> _detail_cam & 1) && _calib_state != 0)
+        to_cam(_detail_cam, CMD_ADD_SUBJECT_ABORT, nullptr, 0);
+    for (lv_indev_t *d = lv_indev_get_next(nullptr); d; d = lv_indev_get_next(d))
+        lv_indev_wait_release(d);
+
+    for (int i = 0; i < 5; i++) {
+        if (!(other >> i & 1)) continue;
+        row_clear(i);                       // it leaves that camera's screen, too
+        _slots_dirty[i]       = false;
+        _active_la_subject[i] = _la_arrow_state[i] = -1;
+        _subject_mask[i]      = 0;
+        _cam[i]               = CamStatus();
+    }
+    memcpy(_row_cam, cams, 5);
+    Serial.printf("[DISP] cameras here: %u %u %u %u %u\n", cams[0], cams[1], cams[2], cams[3], cams[4]);
+
+    for (int i = 0; i < 5; i++) if (other >> i & 1) row_show(i);
+    if (_scr_positions) _pending_action = NavAction::GOTO_POSITIONS;       // built anew
+    if (_scr_config && (other >> _cfg_cam & 1)) {
+        cfg_next_cam(_row_cam[_cfg_cam] ? _cfg_cam : first_row());         // the LVGL task asks it
+        cfg_show_page(_cfg_on_mounts || !_row_cam[_cfg_cam]);
+    }
+    if (!_row_cam[_pad_cam]) _pad_cam = first_row();
+    pad_light();
+    pad_ui_refresh();
+    // Those that are on say how they are at once, not with their next STATUS.
+    for (int i = 0; i < 5; i++)
+        if ((other >> i & 1) && _row_cam[i] && _link[_row_cam[i] - 1].on)
+            to_cam(i, CMD_GET_STATUS, nullptr, 0);
+}
+
+// On loop(), every pass: a location chosen on the screen, and what the hub has said.
+static void location_tick(uint32_t now) {
+    bool all_in = _loc_in_there != 0;
+    for (int n = 0; n < LOC_MAX; n++) if (_loc_in_there >> n & 1 && !_loc_in[n].used) all_in = false;
+
+    const int8_t chosen = _mp_act_here;
+    if ((_loc_news && all_in) || chosen >= 0) {
+        if (!xSemaphoreTake(_lvgl_mux, 0)) return;            // the next pass, then
+        if (_loc_news && all_in) {
+            for (int n = 0; n < LOC_MAX; n++) _place[n] = _loc_in[n];
+            _there    = _loc_in_there;
+            _loc_news = false;
+        }
+        if (chosen >= 0) {
+            _here        = (uint8_t)chosen;
+            _mp_act_here = -1;
+            Serial.printf("[DISP] this display is at %s\n", place_name(_here));
+        }
+        static const uint8_t NONE[5] = {};
+        if (_there) set_rows(place_gone() ? NONE : _place[_here].cam);
+        if (_home_none) lv_label_set_text(_home_none, no_cams_text());
+        if (_pos_none)  lv_label_set_text(_pos_none, no_cams_text());
+        top_place_refresh();
+        mounts_page_places();
+        mounts_page_refresh();
+        xSemaphoreGive(_lvgl_mux);
+        place_keep();
+    } else if (!all_in && _loc_asks < LOC_ASKS && (!_loc_asks || now - _loc_asked_ms >= LOC_ASK_MS)) {
+        if (!xSemaphoreTake(_lvgl_mux, 0)) return;            // the LVGL task sends as well
+        disp_send_raw(DISP_MSG_GET_MOUNT_TABLE, nullptr, 0);
+        xSemaphoreGive(_lvgl_mux);
+        _loc_asked_ms = now;
+        _loc_asks++;
+    }
+}
+
+void hub_ui_update_location(const uint8_t *p, uint8_t len) {
+    if (len < 2 + LOC_CAMS || p[0] >= LOC_MAX) return;
+    Location &l = _loc_in[p[0]];
+    l = Location();
+    l.used = true;
+    for (int i = 0; i < LOC_CAMS; i++) l.cam[i] = p[2 + i] <= NUM_MOUNTS ? p[2 + i] : 0;
+    const int n = len - (2 + LOC_CAMS);
+    memcpy(l.name, p + 2 + LOC_CAMS, n < LOC_NAME_LEN ? n : LOC_NAME_LEN);
+    _loc_in_there = p[1];
+    for (int i = 0; i < LOC_MAX; i++) if (!(p[1] >> i & 1)) _loc_in[i].used = false;
+    _loc_news     = true;
+    _loc_asks     = 1;                     // it does say: one that got lost is asked for
+    _loc_asked_ms = millis();
+}
+
 void hub_ui_tick() {
     // lv_timer_handler() is driven by lvgl_task_fn — no LVGL work here.
     //
@@ -4228,19 +4815,23 @@ void hub_ui_tick() {
     // a tile not refreshed for CAM_STALE_MS is cleared here as well.
     static uint32_t _last_stale_check_ms = 0;
     uint32_t now = millis();
+    location_tick(now);
     if (now - _last_stale_check_ms < 1000) return;
     _last_stale_check_ms = now;
     for (int i = 0; i < 5; i++) {
         if (_cam[i].connected && now - _cam[i].last_seen_ms > CAM_STALE_MS)
-            hub_ui_set_disconnected(i + 1);
+            hub_ui_set_disconnected(_row_cam[i]);
     }
+    for (CamLink &l : _link) if (l.on && now - l.ms > CAM_STALE_MS) l.on = false;
 }
 
 void hub_ui_update_cam(uint8_t mount_id,
                        uint8_t state, uint8_t flags, int8_t rssi,
                        uint8_t cam_flags, uint8_t sat, uint8_t run) {
-    if (mount_id < 1 || mount_id > 5) return;
-    int i = mount_id - 1;
+    if (mount_id < 1 || mount_id > NUM_MOUNTS) return;
+    _link[mount_id - 1] = { millis(), rssi, sat, true };
+    const int i = row_of(mount_id);
+    if (i < 0) return;                      // at another location
     if (!xSemaphoreTake(_lvgl_mux, pdMS_TO_TICKS(100))) return;
 
     // Snapshot old values before overwriting — used to gate LVGL calls so we
@@ -4288,11 +4879,7 @@ void hub_ui_update_cam(uint8_t mount_id,
 
     // State / motion — only update border and label when state or flags change.
     if (state_changed) {
-        bool moving = (state == STATE_JOGGING || state == STATE_MOVING_TO_POS ||
-                       state == STATE_FINDING_LIMITS);
-        lv_obj_set_style_border_color(_tile_obj[i],
-            lv_color_hex(moving ? C_ORANGE : C_GREEN_LIT), 0);
-        lv_obj_set_style_border_width(_tile_obj[i], 2, 0);
+        tile_border_refresh(i);
         lv_label_set_text(_tile_state[i], state_name(state));
         lv_obj_set_style_text_color(_tile_state[i],
             lv_color_hex(state == STATE_ERROR   ? C_RED_LIT :
@@ -4357,19 +4944,24 @@ void hub_ui_update_sat_names(const uint8_t *names, uint8_t len) {
         snprintf(buf, sizeof(buf), "%d dBm%s", (int)_cam[i].rssi, via);
         lv_label_set_text(_tile_rssi[i], buf);
     }
-    mounts_panel_refresh();
+    mounts_page_refresh();
     xSemaphoreGive(_lvgl_mux);
 }
 
 void hub_ui_set_disconnected(uint8_t mount_id) {
-    if (mount_id < 1 || mount_id > 5) return;
-    int i = mount_id - 1;
+    if (mount_id < 1 || mount_id > NUM_MOUNTS) return;
+    _link[mount_id - 1].on = false;
+    const int i = row_of(mount_id);
     // Idempotence gate: the hub re-sends SET_DISCONNECTED for offline mounts
     // every 5 s (reconciliation sweep) — skip the LVGL re-render when the tile
     // is already showing OFFLINE.
-    if (!_cam[i].connected) return;
+    if (i < 0 || !_cam[i].connected) return;
     if (!xSemaphoreTake(_lvgl_mux, pdMS_TO_TICKS(100))) return;
+    row_clear(i);
+    xSemaphoreGive(_lvgl_mux);
+}
 
+static void row_clear(int i) {
     _cam[i].connected = false;
     pos_focus_refresh(i);   // an offline mount's crosshair goes grey
     // Nothing is known of an offline mount's run: RUN reads RUN, and a tap
@@ -4377,8 +4969,7 @@ void hub_ui_set_disconnected(uint8_t mount_id) {
     _cam[i].run = DISP_RUN_UNKNOWN;
     if (_detail_cam == i) det_refresh_run();
 
-    lv_obj_set_style_border_color(_tile_obj[i], lv_color_hex(C_BORDER), 0);
-    lv_obj_set_style_border_width(_tile_obj[i], 1, 0);
+    tile_border_refresh(i);
     lv_obj_set_style_bg_color(_tile_dot[i], lv_color_hex(C_DIM), 0);
     lv_label_set_text(_tile_cstat[i], "OFFLINE");
     lv_obj_set_style_text_color(_tile_cstat[i], lv_color_hex(C_DIM), 0);
@@ -4416,13 +5007,11 @@ void hub_ui_set_disconnected(uint8_t mount_id) {
         det_cancel_clear();
         _pending_action = NavAction::DISCONNECT_RETURN;   // task loop handles lv_scr_load
     }
-
-    xSemaphoreGive(_lvgl_mux);
 }
 
 void hub_ui_update_preset(uint8_t mount_id, uint8_t pt_preset, uint8_t sz_preset) {
-    if (mount_id < 1 || mount_id > 5) return;
-    int i = mount_id - 1;
+    const int i = row_of(mount_id);
+    if (i < 0) return;
     // Ignore preset updates for a camera we don't believe is connected.  The hub
     // emits disp_update_preset() on every JOG (incl. to the PC's default-selected
     // mount), so without this gate a jog aimed at an offline camera leaves a
@@ -4541,8 +5130,8 @@ static void apply_slots_locked(int i) {
 
 void hub_ui_update_slots(uint8_t mount_id, uint16_t slot_occupied,
                          uint16_t slot_at, uint8_t target_slot, uint8_t state) {
-    if (mount_id < 1 || mount_id > 5) return;
-    int i = mount_id - 1;
+    const int i = row_of(mount_id);
+    if (i < 0) return;
     // Same gate as hub_ui_update_preset(): ignore slot data for a camera we
     // don't believe is connected, so stray/stale frames can't paint phantom
     // saved-position dots that outlive the (idempotence-gated) disconnect.
@@ -4563,15 +5152,19 @@ void hub_ui_update_slots(uint8_t mount_id, uint16_t slot_occupied,
     xSemaphoreGive(_lvgl_mux);
 }
 
+// Shown on Config's Mounts page; the LVGL task puts them there.
 void hub_ui_update_clients(uint8_t tcp_count, uint8_t ws_count) {
     _tcp_clients = tcp_count;
     _ws_clients  = ws_count;
-    if (!xSemaphoreTake(_lvgl_mux, pdMS_TO_TICKS(100))) return;
-    char buf[32];
-    snprintf(buf, sizeof(buf), "TCP: %u   WS: %u", tcp_count, ws_count);
-    for (int t = 0; t < 3; t++)
-        if (_lbl_clients[t]) lv_label_set_text(_lbl_clients[t], buf);
-    xSemaphoreGive(_lvgl_mux);
+    _mounts_table_pending = true;
+}
+
+// Which cameras are on air and on preview.  The bytes first, the flag last; air_tick()
+// does the rest.
+void hub_ui_update_on_air(const uint8_t *marks, uint8_t len) {
+    if (len < sizeof(_air_in)) return;
+    memcpy(_air_in, marks, sizeof(_air_in));
+    _air_pending = true;
 }
 
 // ============================================================
@@ -4579,15 +5172,15 @@ void hub_ui_update_clients(uint8_t tcp_count, uint8_t ws_count) {
 //  Called when the hub forwards a CMD_CONFIG_REPORT to the display.
 //  payload:     CONFIG_REPORT payload (75 bytes: orientation + speeds + stall thresholds).
 //  payload_len: actual payload length — must be >= 75.
-//  Updates the cached _cfg_speeds / orientation flags, and refreshes the
-//  LVGL config screen widgets if the config screen is currently visible for
-//  this mount.
+//  Shows them on the Config screen if it is up on this mount's settings.
+//  Every report comes here, also of a mount another app has asked: those are
+//  not kept, because ev_send_config() works out this camera's accelerations
+//  from the numbers kept.
 // ============================================================
 
 void hub_ui_update_config(uint8_t mount_id, const uint8_t *payload, uint8_t payload_len) {
-    if (mount_id < 1 || mount_id > 5) return;
-    if (payload_len < 75) return;
-    uint8_t idx = mount_id - 1;
+    const int idx = row_of(mount_id);
+    if (idx < 0 || payload_len < 75) return;
 
     // Decode orientation flags
     uint8_t ori_flags   = payload[0];
@@ -4636,16 +5229,13 @@ void hub_ui_update_config(uint8_t mount_id, const uint8_t *payload, uint8_t payl
 
     if (!xSemaphoreTake(_lvgl_mux, pdMS_TO_TICKS(100))) return;
 
-    // Update cached values regardless of whether config screen is visible
-    for (int g = 0; g < 2; g++)
-        for (int p = 0; p < 4; p++) {
-            _cfg_speeds[g][p] = new_speeds[g][p];
-            if (new_accels[g][p] > 0)
-                _cfg_accels[g][p] = new_accels[g][p];
-        }
-
-    // Update orientation cache for this camera's index
     if (idx == _cfg_cam) {
+        for (int g = 0; g < 2; g++)
+            for (int p = 0; p < 4; p++) {
+                _cfg_speeds[g][p] = new_speeds[g][p];
+                if (new_accels[g][p] > 0)
+                    _cfg_accels[g][p] = new_accels[g][p];
+            }
         _cfg_pan_inv    = pan_inv;
         _cfg_slider_inv = slider_inv;
         _cfg_zoom_inv   = zoom_inv;
@@ -4704,6 +5294,10 @@ void hub_ui_update_config(uint8_t mount_id, const uint8_t *payload, uint8_t payl
         _cfg_tilt_show();
         // Sync Find Home button states with updated has_slider / lanc_zoom
         _cfg_update_find_btns();
+        // The screen is this mount's own settings now, and nothing on it is changed.
+        _cfg_known   = true;
+        _cfg_touched = false;
+        if (_cfg_btn_apply) lv_obj_remove_state(_cfg_btn_apply, LV_STATE_DISABLED);
     }
 
     xSemaphoreGive(_lvgl_mux);
@@ -4716,11 +5310,11 @@ void hub_ui_update_config(uint8_t mount_id, const uint8_t *payload, uint8_t payl
 // ============================================================
 
 void hub_ui_notify_home_complete(uint8_t mount_id, uint8_t axis) {
-    if (mount_id < 1 || mount_id > 5) return;
+    const int i = row_of(mount_id);
+    if (i < 0) return;
     if (!xSemaphoreTake(_lvgl_mux, pdMS_TO_TICKS(100))) return;
 
-    if (_scr_config && lv_scr_act() == _scr_config &&
-        (uint8_t)(mount_id - 1) == _cfg_cam) {
+    if (_scr_config && lv_scr_act() == _scr_config && i == _cfg_cam) {
         if (_cfg_find_lbl) {
             char buf[32];
             const char *axis_name = (axis == AXIS_SLIDER) ? "Slider" : "Zoom";
@@ -4747,8 +5341,8 @@ void hub_ui_notify_home_complete(uint8_t mount_id, uint8_t axis) {
 // ============================================================
 
 void hub_ui_notify_calib_prompt(uint8_t mount_id, uint8_t sub_state) {
-    if (mount_id < 1 || mount_id > 5) return;
-    int i = mount_id - 1;
+    const int i = row_of(mount_id);
+    if (i < 0) return;
     if (!xSemaphoreTake(_lvgl_mux, pdMS_TO_TICKS(100))) return;
 
     // Only act if the detail screen is showing this camera.
@@ -4772,8 +5366,7 @@ void hub_ui_notify_calib_prompt(uint8_t mount_id, uint8_t sub_state) {
                 break;
             case CALIB_SOLVED:
                 // Request an updated subject list so slot buttons reflect the new entry.
-                if (_send_cb)
-                    _send_cb(_detail_cam + 1, CMD_GET_SUBJECTS, nullptr, 0);
+                to_cam(_detail_cam, CMD_GET_SUBJECTS, nullptr, 0);
                 det_reset_calib();
                 break;
             case CALIB_ERROR:
@@ -4792,8 +5385,8 @@ void hub_ui_notify_calib_prompt(uint8_t mount_id, uint8_t sub_state) {
 // ============================================================
 
 void hub_ui_notify_look_at_status(uint8_t mount_id, uint8_t subject_id) {
-    if (mount_id < 1 || mount_id > 5) return;
-    uint8_t idx = mount_id - 1;
+    const int idx = row_of(mount_id);
+    if (idx < 0) return;
     // int8_t write is atomic on Xtensa — safe to do from loop() without the mutex.
     _active_la_subject[idx] = (subject_id <= 7) ? (int8_t)subject_id : -1;
     // Signal the LVGL task to refresh on its next tick (every 1-5 ms).
@@ -4808,8 +5401,8 @@ void hub_ui_notify_look_at_status(uint8_t mount_id, uint8_t subject_id) {
 // ============================================================
 
 void hub_ui_update_subject_mask(uint8_t mount_id, uint8_t mask) {
-    if (mount_id < 1 || mount_id > 5) return;
-    uint8_t idx = mount_id - 1;
+    const int idx = row_of(mount_id);
+    if (idx < 0) return;
 
     // Atomic byte write — safe on ESP32 without mutex.
     // Must happen before the semaphore attempt so the value is visible even
@@ -4833,10 +5426,11 @@ void hub_ui_update_subject_mask(uint8_t mount_id, uint8_t mask) {
 //  Pairing (stage 3) — public API (called from loop(), core 0)
 // ============================================================
 
-void hub_ui_update_mount_table(const uint8_t *macs30) {
+void hub_ui_update_mount_table(uint8_t first, const uint8_t *macs, uint8_t n) {
+    if (first < 1 || first - 1 + n > NUM_MOUNTS) return;
     // Payload copy first, flag last — the LVGL task's semaphore acquisition
     // provides the barrier (same pattern as _la_refresh_pending).
-    memcpy(_mount_table, macs30, sizeof(_mount_table));
+    memcpy(_mount_table[first - 1], macs, (size_t)n * 6);
     _mounts_table_pending = true;
 }
 
@@ -4846,7 +5440,7 @@ void hub_ui_notify_pair_conflict(uint8_t cam, const uint8_t *new_mac,
         _pc_clear_pending = true;
         return;
     }
-    if (cam > 5) return;
+    if (cam > NUM_MOUNTS) return;
     memcpy(_pc_new, new_mac, 6);
     memcpy(_pc_old, old_mac, 6);
     _pc_cam = cam;

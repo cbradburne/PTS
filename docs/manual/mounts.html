@@ -101,8 +101,9 @@
     <p>The bridge board carries a <strong>1.75″ round AMOLED touchscreen</strong>.
     At a glance it shows:</p>
     <ul>
-      <li>The <strong>camera number</strong> and a <strong>state ring</strong> —
-      its colour tells you the mount's link and activity at a distance.</li>
+      <li>The <strong>camera number</strong> and the <strong>ring</strong> round the
+      edge, whose colour can be told from across the room (<a href="#ring">what the
+      colours mean</a>).</li>
       <li>The <strong>active speed presets</strong> and the <strong>stored
       positions</strong>.</li>
       <li>A built-in <strong>spirit level</strong>, using the bridge's onboard
@@ -120,6 +121,25 @@
       empty).</figcaption>
     </figure>
 
+    <h3 id="ring">The ring's colours</h3>
+    <table>
+      <tr><th style="width:30%">Ring</th><th>Meaning</th></tr>
+      <tr><td><strong>Bright red</strong>, wide</td><td>This camera is <strong>on
+      air</strong>.</td></tr>
+      <tr><td><strong>Bright green</strong>, wide</td><td>It is <strong>on
+      preview</strong>.</td></tr>
+      <tr><td>Dark green</td><td>Connected to the hub, and standing still.</td></tr>
+      <tr><td>Blue</td><td>Moved by hand from a controller.</td></tr>
+      <tr><td>Orange</td><td>On its way to a stored position, homing, or finding its
+      limits.</td></tr>
+      <tr><td>Teal, purple</td><td>A look-at move; a subject being taught.</td></tr>
+      <tr><td>Dark red</td><td>The mount reports a fault.</td></tr>
+      <tr><td>Grey</td><td>No connection to the hub.</td></tr>
+    </table>
+    <p>On air and on preview go before the rest, once the hub knows the video
+    switcher (<a href="locations.html">On air &amp; locations</a>). The screen, and
+    the ring with it, dims after a minute without a touch.</p>
+
     <div class="shotpair">
       <figure class="shot round" data-file="mount-level.svg">
         <img src="../assets/img/mount-level.svg" alt="The mount's spirit level screen"
@@ -127,11 +147,12 @@
         <figcaption><strong>Level</strong> — the IMU bubble; centre it inside the
         green ring to level the head.</figcaption>
       </figure>
-      <figure class="shot round" data-file="mount-setup.svg">
-        <img src="../assets/img/mount-setup.svg" alt="The mount's setup screen"
+      <figure class="shot round" data-file="mount-setup.png">
+        <img src="../assets/img/mount-setup.png" alt="The mount's setup screen"
              onerror="this.closest('figure').classList.add('missing')">
-        <figcaption><strong>Setup</strong> — pick the camera number, choose a hub,
-        Save. The mount's own MAC is shown at the top.</figcaption>
+        <figcaption><strong>Setup</strong> — the camera number, which opens a number
+        pad from 1 to 20, then the hub, then Save. The mount's own MAC is shown at the
+        top.</figcaption>
       </figure>
     </div>
 

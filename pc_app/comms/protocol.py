@@ -30,7 +30,8 @@ log = logging.getLogger(__name__)
 PACKET_START_1 = 0xAA
 PACKET_START_2 = 0x55
 MOUNT_BROADCAST = 0x00
-NUM_MOUNTS = 5
+NUM_MOUNTS = 20          # camera numbers run from 1 to this; a screen shows up to five
+                         # of them, its location's (comms/locations.py)
 NUM_POSITIONS = 10
 
 # STATUS target_slot values (mirror of shared/protocol.h).
@@ -72,6 +73,9 @@ FIND_SPEED_SLIDER_MAX     = 50
 FIND_SPEED_ZOOM_DEFAULT   = 180
 FIND_SPEED_ZOOM_MIN       = 90
 FIND_SPEED_ZOOM_MAX       = 900
+# And the StallGuard thresholds that go with those two default speeds.
+STALL_THRESHOLD_SLIDER_DEFAULT = 40
+STALL_THRESHOLD_ZOOM_DEFAULT   = 70
 SLIDER_END_MARGIN_MM_DEFAULT = 30
 SLIDER_END_MARGIN_MM_MIN     = 3
 SLIDER_END_MARGIN_MM_MAX     = 200
@@ -232,7 +236,7 @@ class Cmd(IntEnum):
     MOUNT_EVENT       = 0xA6   # mount→clients, 14B: why it restarted/recovered
     RF_REPORT         = 0xA7   # mount→clients, 14B: rssi + noise + rx drops + tx attempts/failed
     SAT_DOWNLINK      = 0xA8   # satellite→clients, 25B: offered/attempts/sent/refused + top cmds
-    MOUNT_OUTAGE      = 0xA9   # hub→clients, 5×12B: how long each mount was uncontrollable
+    MOUNT_OUTAGE      = 0xA9   # hub→clients, 12B each: how long each mount was uncontrollable
     CAM_CONTROL        = 0xA1   # client→hub→mount: Blackmagic camera command, relayed verbatim
     CAM_STATUS         = 0xA2   # mount→clients: Blackmagic status, relayed verbatim
     # Camera and position names, held by the hub (see shared/names.h).
@@ -248,11 +252,20 @@ class Cmd(IntEnum):
     MC_JOG             = 0xB2   # client→hub, 7B: pan, tilt int16 BE, preset, tracker; a CMD_JOG 0x03 if held
     MC_RELEASED        = 0xB3   # hub→clients, 4B: why, from where, tracker (0: all) — the hub let it go
     MC_PC_TRACK        = 0xB4   # PC→hub (0xFE), 2B: camera, 1|0 — CV Track has it / is done
+    # A board's new firmware without a cable (firmware/shared/fw_update.h, fw_update.py)
+    FW_CTRL            = 0xB5   # client→board: ask, begin, poll, go, confirm, cancel
+    FW_DATA            = 0xB6   # client→board: one piece of the new firmware
+    FW_STATE           = 0xB7   # board→clients, 20B: how far it is, and what it wants
+    # The red and green borders (firmware/shared/on_air.h, comms/on_air.py)
+    ON_AIR             = 0xB8   # hub→clients, 9B: who says so, program(4), preview(4)
+    LOCATION           = 0xB9   # client→hub: ask, set, remove, test; hub→clients: one location
+    MULTIVIEW          = 0xBA   # hub→clients, 36B: what is where in one of a switcher's multiviews
 
 
 # CMD_HEALTH node_type values (payload byte [0])
+HEALTH_NODE_BRIDGE    = 1
 HEALTH_NODE_SATELLITE = 4
-HEALTH_NODE_NAMES = {0: "hub", 1: "bridge", 2: "teensy", 3: "display",
+HEALTH_NODE_NAMES = {0: "hub", HEALTH_NODE_BRIDGE: "bridge", 2: "teensy", 3: "display",
                      HEALTH_NODE_SATELLITE: "sat"}
 
 # PayloadHealth.flags bits — spare bits in a byte every node already sends
@@ -605,7 +618,7 @@ def encode_set_limits(axis: Axis, min_steps: int, max_steps: int) -> bytes:
     return struct.pack(">Bii", int(axis), min_steps, max_steps)
 
 
-def encode_find_settings(axis: Axis, stall_threshold: int = 80,
+def encode_find_settings(axis: Axis, stall_threshold: int,
                          find_speed: Optional[int] = None) -> bytes:
     """What FIND_LIMITS, FIND_HOME and SET_STALL_THRESHOLD all carry.  Without a
     find speed the mount keeps the one it has."""
@@ -1108,8 +1121,11 @@ def decode_health(payload: bytes) -> HealthPayload:
      loop_max_ms, tx_fail, rssi, flags, node_u32) = struct.unpack(
         ">BBIIIHHbBI", payload[:24])
     # The bridge tail grew with the NO_MEM ladder; each part is read when the
-    # payload is long enough for it, so a mount on 466477d still reads right.
+    # payload is long enough for it, so a mount on 466477d still reads right.  No
+    # other board has one: what follows their 24 bytes is which firmware they run
+    # (fw_versions.py), and whatever they add after that.
     tail = {}
+    payload = payload if node_type == HEALTH_NODE_BRIDGE else payload[:24]
     if len(payload) >= 24 + _HEALTH_BRIDGE_TAIL_V1:
         (tail["iram_free"], tail["iram_min"], tail["iram_largest"],
          tail["nomem_healed"], tail["nomem_healed_max_ms"]) = struct.unpack(
@@ -1247,12 +1263,12 @@ def pkt_set_speed_preset(mount_id: int, axis_group: AxisGroup, preset: int,
 def pkt_set_limits(mount_id: int, axis: Axis, min_steps: int, max_steps: int) -> bytes:
     return build_packet(mount_id, Cmd.SET_LIMITS, encode_set_limits(axis, min_steps, max_steps))
 
-def pkt_find_limits(mount_id: int, axis: Axis, stall_threshold: int = 80,
+def pkt_find_limits(mount_id: int, axis: Axis, stall_threshold: int,
                     find_speed: Optional[int] = None) -> bytes:
     return build_packet(mount_id, Cmd.FIND_LIMITS,
                         encode_find_settings(axis, stall_threshold, find_speed))
 
-def pkt_find_home(mount_id: int, axis: Axis, stall_threshold: int = 80,
+def pkt_find_home(mount_id: int, axis: Axis, stall_threshold: int,
                   find_speed: Optional[int] = None) -> bytes:
     return build_packet(mount_id, Cmd.FIND_HOME,
                         encode_find_settings(axis, stall_threshold, find_speed))
@@ -2200,9 +2216,12 @@ NAMES_REV_PAYLOAD_LEN     = 8
 # PACKET_MAX_PAYLOAD: the length byte counts the 4 header bytes too, so no
 # payload can pass 251, and 256 would wrap it into a corrupt packet.
 NAME_SET_BUDGET           = 250
-MOUNT_TABLE_PAYLOAD_LEN   = 30   # 5 × MAC(6)
+MOUNT_TABLE_PAYLOAD_LEN   = NUM_MOUNTS * 6   # MAC(6) each
 PAIR_CONFLICT_PAYLOAD_LEN = 13   # cam(1) + new_mac(6) + old_mac(6)
-MOUNT_ROUTE_PAYLOAD_LEN   = 5    # one byte per cam
+MOUNT_ROUTE_PAYLOAD_LEN   = NUM_MOUNTS       # one byte per cam
+# A hub from before there were camera numbers above 5 sends these two, and
+# CMD_MOUNT_OUTAGE, about its five: what it does not say is read as nothing there.
+OLD_HUB_MOUNTS            = 5
 
 # CMD_MOUNT_OUTAGE, 12 bytes per mount: count u16, total_s u32, min_s u16,
 # max_s u16, flags u8, reserved u8.
@@ -2329,6 +2348,9 @@ MOUNT_WEV_WIFI_OFF              = 7
 # then the heartbeats and probes sent since the last report and how many went
 # on a stale clock (to 32, since 2026-09-27).
 HEALTH_BRIDGE_TAIL_LEN        = 46
+# Which firmware the board runs, after the tail in a mount's bridge and straight
+# after the 24 bytes in every other board: fw_versions.py reads it.
+HEALTH_FW_LEN                 = 12
 _HEALTH_BRIDGE_TAIL_V1        = 16
 _HEALTH_BRIDGE_TAIL_V2        = 24
 _HEALTH_BRIDGE_TAIL_V3        = 32
@@ -2599,35 +2621,42 @@ def decode_names_rev(payload: bytes) -> dict:
 
 
 def pkt_pair_decide(cam: int, decision: int, mac: bytes) -> bytes:
-    """Resolve a pairing conflict on cam 1-5.  decision: 1 = replace (bind the
+    """Resolve a pairing conflict on a camera.  decision: 1 = replace (bind the
     new device to this slot), 0 = ignore (keep the current one)."""
     payload = bytes([cam & 0xFF, decision & 0x01]) + bytes(mac[:6]).ljust(6, b"\x00")
     return build_packet(HUB_SENTINEL, Cmd.PAIR_DECIDE, payload)
 
 
 def pkt_pair_forget(cam: int) -> bytes:
-    """Clear (unbind) the pairing for cam 1-5."""
+    """Clear (unbind) a camera's pairing."""
     return build_packet(HUB_SENTINEL, Cmd.PAIR_FORGET, bytes([cam & 0xFF]))
 
 
+def _per_mount(name: str, payload: bytes, each: int) -> bytes:
+    """A table with `each` bytes per camera, whole: filled up with nothing where it
+    comes from a hub with fewer camera numbers."""
+    if len(payload) < OLD_HUB_MOUNTS * each:
+        raise ParseError(f"{name} payload too short: {len(payload)}")
+    payload = payload[:len(payload) // each * each]
+    return bytes(payload[:NUM_MOUNTS * each]).ljust(NUM_MOUNTS * each, b"\x00")
+
+
 def decode_mount_table(payload: bytes) -> list[bytes]:
-    """CMD_MOUNT_TABLE → 5 × 6-byte MAC; an all-zero entry means unbound."""
-    if len(payload) < MOUNT_TABLE_PAYLOAD_LEN:
-        raise ParseError(f"MOUNT_TABLE payload too short: {len(payload)}")
-    return [bytes(payload[i * 6:i * 6 + 6]) for i in range(NUM_MOUNTS)]
+    """CMD_MOUNT_TABLE → a 6-byte MAC per camera number; an all-zero entry means
+    unbound."""
+    table = _per_mount("MOUNT_TABLE", payload, 6)
+    return [bytes(table[i * 6:i * 6 + 6]) for i in range(NUM_MOUNTS)]
 
 
 def decode_mount_route(payload: bytes) -> list[int]:
-    """CMD_MOUNT_ROUTE → 5 ints: 0 = the hub reaches that cam on its own radio,
-    N = relayed by satellite N.
+    """CMD_MOUNT_ROUTE → an int per camera number: 0 = the hub reaches that cam on
+    its own radio, N = relayed by satellite N.
 
     Worth surfacing because it is the missing half of RSSI.  Signal strength is
     measured wherever the frame actually arrived, so a mount reads -40 when a
     satellite is beside it and -85 when that satellite drops and it falls back
     to the hub — the same mount, unmoved, with no other indication why."""
-    if len(payload) < MOUNT_ROUTE_PAYLOAD_LEN:
-        raise ParseError(f"MOUNT_ROUTE payload too short: {len(payload)}")
-    return [int(payload[i]) for i in range(NUM_MOUNTS)]
+    return list(_per_mount("MOUNT_ROUTE", payload, 1))
 
 
 def decode_mount_outage(payload: bytes) -> dict[int, dict]:
@@ -2646,8 +2675,7 @@ def decode_mount_outage(payload: bytes) -> dict[int, dict]:
     MOUNT_OUTAGE_MIN_MS are invisible however they are measured.  A three-second
     dropout is real and will not appear here.
     """
-    if len(payload) < MOUNT_OUTAGE_PAYLOAD_LEN:
-        raise ParseError(f"MOUNT_OUTAGE payload too short: {len(payload)}")
+    payload = _per_mount("MOUNT_OUTAGE", payload, MOUNT_OUTAGE_PER_MOUNT)
     out: dict[int, dict] = {}
     for i in range(NUM_MOUNTS):
         e = payload[i * MOUNT_OUTAGE_PER_MOUNT:(i + 1) * MOUNT_OUTAGE_PER_MOUNT]

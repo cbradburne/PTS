@@ -28,29 +28,42 @@
 
     <h2>Pairing a mount</h2>
     <p>Pairing tells a mount two things: <strong>which camera number</strong> it is
-    (1–5) and <strong>which hub</strong> to talk to. It's done on the mount's own
+    (1–20) and <strong>which hub</strong> to talk to. It's done on the mount's own
     round touchscreen.</p>
     <ol class="steps">
       <li>Open <strong>Setup</strong> — a brand-new mount opens it automatically;
       otherwise <strong>touch and hold the screen for about 1.5 seconds</strong>.</li>
-      <li>Tap the <strong>camera number</strong> (1–5) that matches the mount's
-      label.</li>
+      <li>Tap the <strong>camera number</strong> on the number pad: the one on the
+      mount's label. A new mount starts with the pad; otherwise the wide
+      <strong>CAMERA</strong> button at the top of Setup opens it.</li>
       <li>The mount scans and lists the hubs it can see. Tap <strong>your
       hub</strong> (if only one is found, it's pre-selected). A mount that is
       already talking to a hub shows that one instead; tap <strong>Scan</strong>
       to look for others. It is out of reach for about ten seconds while it
       scans, so not while it's in use.</li>
       <li>Tap <strong>Save</strong>. The mount restarts and comes back paired — its
-      ring turns green when it's talking to the hub.</li>
+      ring turns dark green when it's talking to the hub.</li>
     </ol>
 
-    <figure class="shot round" data-file="mount-setup.svg">
-      <img src="../assets/img/mount-setup.svg" alt="The mount's Setup screen"
-           onerror="this.closest('figure').classList.add('missing')">
-      <figcaption>Setup on the mount — camera number along the top, the hub list
-      below, then Save. The mount's own MAC address is shown under the title, and
-      "No hubs found" simply means nothing answered the scan.</figcaption>
-    </figure>
+    <div class="shotpair">
+      <figure class="shot round" data-file="mount-number.png">
+        <img src="../assets/img/mount-number.png" alt="The number pad on the mount"
+             onerror="this.closest('figure').classList.add('missing')">
+        <figcaption>The number pad. One tap is the whole choice.</figcaption>
+      </figure>
+      <figure class="shot round" data-file="mount-setup.png">
+        <img src="../assets/img/mount-setup.png" alt="The mount's Setup screen"
+             onerror="this.closest('figure').classList.add('missing')">
+        <figcaption>Setup on the mount: the camera number, the hubs below it, then
+        Save. The mount's own MAC address is under the title. "No hubs found" simply
+        means nothing answered the scan.</figcaption>
+      </figure>
+    </div>
+    <p>Numbers above 5 need current firmware on the hub, its display, the mount's
+    screen and the satellites on the way
+    (<a href="locations.html#numbers">More than five cameras</a>). Each PC, phone and
+    display shows up to five cameras: those of its
+    <a href="locations.html#locations">location</a>.</p>
     <div class="note"><b>The hub needs no setup</b> The hub learns each mount the
     first time it hears from it — it binds on first contact. There's nothing to
     enter on the hub side. Repeat the steps above for each mount.</div>
@@ -72,7 +85,7 @@
     <h2>When two mounts pick the same number</h2>
     <p>If two mounts claim the same camera number, the hub notices and raises a
     <strong>conflict prompt on every controller at once</strong> — the hub
-    touchscreen, the web app's <strong>Mounts</strong> page, and the PC app — a
+    touchscreen, the web app, and the PC app — a
     one-tap <strong>Replace</strong> / <strong>Ignore</strong> choice on any of
     them. Replace binds the new device to that camera; Ignore keeps the current
     one. Or just give one mount a different number in Setup and the conflict
@@ -91,10 +104,10 @@
 
     <h2>Managing pairing from any surface</h2>
     <p>The hub owns the pairing table; every controller is just a window onto it.
-    The <strong>hub touchscreen</strong>, the web app's <strong>Mounts</strong>
-    page, and the PC app's <strong>Config → Paired Mounts</strong> all show the
-    same live table and can act on it — so a rig with just a hub and a phone (or a
-    PC) is fully manageable, no console required.</p>
+    The <strong>hub touchscreen</strong>, the web app and the PC app all show the
+    same live table under <strong>Config → Mounts</strong> and can act on it — so a
+    rig with just a hub and a phone (or a PC) is fully manageable, no console
+    required.</p>
 
     <h2>Forgetting a mount</h2>
     <p>Any of those surfaces can <strong>forget a mount</strong> the hub has

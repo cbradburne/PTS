@@ -11,6 +11,7 @@ const PAGES = [
   { href: "positions.html",     title: "Storing & recalling shots" },
   { href: "lookat.html",        title: "Look-at tracking" },
   { href: "cv.html",            title: "CV tracking" },
+  { href: "locations.html",     title: "On air & locations" },
   { href: "names.html",         title: "Camera & position names" },
 
   { group: "Control surfaces" },
@@ -21,6 +22,7 @@ const PAGES = [
 
   { group: "Setup & reference" },
   { href: "pairing.html",       title: "Pairing & identity" },
+  { href: "camera.html",        title: "Blackmagic camera control" },
   { href: "satellites.html",    title: "Wired hub & satellites" },
   { href: "config.html",        title: "Configuration reference" },
   { href: "building.html",      title: "Building the firmware" },

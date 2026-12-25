@@ -41,7 +41,6 @@ from .protocol import (PacketReader, Packet, Cmd, decode_health, bridge_reinits,
                        decode_mount_route, NUM_MOUNTS, CB_STALL_MS,
                        ESPNOW_TX_QUEUE_CEILING,
                        SAT_DOWNLINK_PAYLOAD_LEN, SAT_DOWNLINK_MIN_LEN,
-                       MOUNT_OUTAGE_PAYLOAD_LEN,
                        decode_mount_outage, EspnowRejectCode, HEALTH_PACE_OFF,
                        describe_cam_fail,
                        decode_sat_ips, decode_hub_net, HUB_NET_PAYLOAD_LEN,
@@ -52,6 +51,7 @@ from .protocol import (PacketReader, Packet, Cmd, decode_health, bridge_reinits,
                        HUB_NET_P_UDP6, HUB_NET_P_IP6, HUB_NET_P_OTHER)
 from .reboot_check import NodeReport, rebooted, wrapped
 from .startup_quiet import StartupQuiet, start_up_reason, START_UP_S
+from .fw_versions import FirmwareWatch, decode_fw_record
 
 log = logging.getLogger(__name__)
 
@@ -79,6 +79,11 @@ _TX_QUIET_CMDS = frozenset({
     # CV Track's claim on a camera: hub-scoped, never ACKed, and sent every
     # second while it tracks.  The tracking loop logs when it starts and ends.
     int(Cmd.MC_PC_TRACK),
+    # A board's new firmware: hundreds a second, answered with CMD_FW_STATE.
+    # updater.py logs each update.
+    int(Cmd.FW_CTRL), int(Cmd.FW_DATA),
+    # Answered with the settings; mount_manager.py logs a change of them.
+    int(Cmd.LOCATION),
 })
 # Hub-scoped and answered with the names themselves (CMD_NAMES, and the
 # NAMES_REV beacon moving) rather than an ACK.  Logged — the TX line is the
@@ -387,6 +392,24 @@ class Bridge:
         if s is None:
             s = self.__dict__["_startup"] = StartupQuiet()
         return s
+
+    @property
+    def firmware(self) -> FirmwareWatch:
+        """Which firmware every board runs, from the health reports: Settings >
+        Firmware shows it.  Made on first use, like startup above."""
+        w = self.__dict__.get("_firmware")
+        if w is None:
+            w = self.__dict__["_firmware"] = FirmwareWatch()
+        return w
+
+    @property
+    def updater(self):
+        """Gives the boards new firmware without a cable: updater.Updater."""
+        u = self.__dict__.get("_updater")
+        if u is None:
+            from .updater import Updater
+            u = self.__dict__["_updater"] = Updater(self)
+        return u
 
     def __init__(self):
         self._transport: Optional[_SerialTransport | _TcpTransport] = None
@@ -863,10 +886,10 @@ class Bridge:
                             "until reconnect")
 
     def _dispatch(self, pkt: Packet) -> None:
-        # Any packet from a real mount (1-5) proves it's present — used by the
+        # Any packet from a real mount proves it's present — used by the
         # wedge detector so a from-the-start wedge (mount never ACKs) is still
         # detected.  The hub sentinel (0xFE) and broadcast (0) are excluded.
-        if 1 <= pkt.mount_id <= 5:
+        if 1 <= pkt.mount_id <= NUM_MOUNTS:
             self._rx_mounts.add(pkt.mount_id)
             self._mount_last_rx[pkt.mount_id] = time.monotonic()
         self._note_rx_ack(pkt)
@@ -951,7 +974,7 @@ class Bridge:
         the one with a number in it, and five "0 outages" lines a minute would
         bury it.
         """
-        if pkt.cmd != Cmd.MOUNT_OUTAGE or len(pkt.payload) < MOUNT_OUTAGE_PAYLOAD_LEN:
+        if pkt.cmd != Cmd.MOUNT_OUTAGE:
             return
         try:
             stats = decode_mount_outage(pkt.payload)
@@ -1561,6 +1584,11 @@ class Bridge:
         else:
             who = f"cam{pkt.mount_id}/{h.node_name}"
             mount = pkt.mount_id
+        # Which firmware it runs: one line when it is first heard, and when it changes.
+        news = self.firmware.note(f"cam{mount}" if mount else who, pkt.mount_id,
+                                  h.node_type, pkt.payload, time.monotonic())
+        if news:
+            log.info(news)
         # BLE camera state, on builds that have it.  A mount on a rig has no
         # readable serial port, so this is the only place its BLE link is
         # visible — and it sits next to txfail, which is exactly what it has to
@@ -1616,7 +1644,7 @@ class Bridge:
             # firing into a link that is not there.  A plain dict read by the
             # UI on a timer: health arrives every 10 s, so a signal would add
             # plumbing for an update rate nothing can perceive.
-            if 1 <= pkt.mount_id <= 5:
+            if 1 <= pkt.mount_id <= NUM_MOUNTS:
                 self._cam_ble[pkt.mount_id] = "unpaired" if unpaired else linked
         # A bridge packs two counters into the node-specific u32: refusals in the
         # high half, ESP-NOW reinits in the low half.  Refusals are sends that
@@ -1839,6 +1867,11 @@ class Bridge:
         # this session has not seen counts too — the app opened mid-flash, or
         # the mount switched on while it ran — if it is recent.
         start = start_up_reason(h.node_name, h.reset_reason) if mount else None
+        # So is one that has just restarted on a wireless update, and says so.
+        rec = decode_fw_record(pkt.payload)
+        if rec is not None and rec.on_trial:
+            start, why = ("updated" if mount and h.uptime_s < START_UP_S else start), \
+                         (why if mount else None)
         if start and (why or prev is None) and h.uptime_s < START_UP_S:
             self.startup.boot(mount, cur.at, h.uptime_s, start,
                               datetime.fromtimestamp(time.time() - h.uptime_s)
@@ -1851,7 +1884,7 @@ class Bridge:
         if why:
             log.warning("NODE REBOOTED — %s uptime %.2fh -> %.2fh | reset reason: %s | %s",
                         who, prev.uptime_s / 3600.0, h.uptime_s / 3600.0, rname, why)
-        elif prev is None and not start:
+        elif prev is None and not start and not (rec is not None and rec.on_trial):
             # First report this session.  Compare against what was persisted,
             # allowing for the wall-clock time since: a node up X seconds then,
             # and still running, must be up at least X + elapsed now.

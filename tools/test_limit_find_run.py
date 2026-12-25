@@ -248,9 +248,10 @@ def check(got, name, gap):
             assert (d["crossings"], d["runs"]) == ((2, 6) if name == "slider" else (4, 10)), f"{name}, {what}: {d['crossings']} crossings, {d['runs']} runs at a stop"
             assert (d["late"], d["strays"], d["latest"], d["off"]) == (0, 0, 0, 0) and d["spread"] < 130, f"{name}, {what}: every stop was noticed at once, and yet: {d}"
         assert d["told"] == d["runs"] and d["movingWhenTold"] == 0, f"{name}, {what}: {d['told']} runs told of, there were {d['runs']}; the axis turned at {d['movingWhenTold']} of them"
-        assert d["threshold"] == 80, f"{name}, {what}: it ran at a threshold of 80, and says {d['threshold']}"
+        usual, trip = (40, 80) if name == "slider" else (70, 28)     # nobody has set anything on this mount
+        assert d["threshold"] == usual, f"{name}, {what}: it ran at a threshold of {usual}, and says {d['threshold']}"
         for leg in d["legs"]:
-            assert leg[0] == 1 and leg[4] == {"slider": 160}.get(name, 32), f"{name}, {what}: a leg's report: {leg}"
+            assert leg[0] == 1 and leg[4] == trip, f"{name}, {what}: a leg's report: {leg}"
             assert travel * 0.99 < leg[1] < travel * 1.02 + v * gap, f"{name}, {what}: the longest run at a stop was {leg[1]} steps"
             assert 200 <= leg[2] <= 240, f"{name}, {what}: the lowest reading while it moved freely is {leg[2]}; it read 200 to 240"
     assert got[f"{name}: find, commands meanwhile"]["others"] == got[f"{name}: find"]["others"], \

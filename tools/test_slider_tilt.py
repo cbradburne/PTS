@@ -131,7 +131,7 @@ assert re.search(r"if \(len >= 3\) \{", seg), \
     "the mount no longer guards the optional tilt — a 1-byte Apply may wipe it"
 assert not re.search(r"else\s*\{?\s*_cfg\.slider_tilt_deg\s*=\s*0", seg), \
     "the mount zeroes the tilt when the sender omits it"
-assert "_send_cb(mount_id, CMD_SET_ORIENTATION, &ori, 1);" in DISPLAY, \
+assert "to_cam(_cfg_cam, CMD_SET_ORIENTATION, &ori, 1);" in DISPLAY, \
     "the display's Apply changed shape — re-check it cannot clobber the tilt"
 print("   mount keeps its tilt when the packet is 1 byte      OK")
 

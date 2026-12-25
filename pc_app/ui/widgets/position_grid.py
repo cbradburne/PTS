@@ -1,7 +1,8 @@
 """
-PositionGrid — 5-row × 10-column position recall/store grid.
+PositionGrid — the position recall/store grid: a row for each camera of this PC's
+location, up to five, with ten positions each.
 
-Each row is colour-coded to its camera.  Each position button border shows:
+Each row has its colour.  Each position button border shows:
   Grey         — no position stored (slot empty on mount)
   Red          — position stored, camera NOT currently there
   Green        — position stored, camera IS currently there (mount reports AT_POSITION)
@@ -32,11 +33,13 @@ from PyQt6.QtWidgets import (
     QLabel, QSizePolicy, QInputDialog,
     QStyleOptionButton, QStylePainter, QStyle
 )
-from PyQt6.QtCore import pyqtSignal, Qt, QTimer
-from PyQt6.QtGui import QColor, QPalette, QPaintEvent, QPainter
+from PyQt6.QtCore import pyqtSignal, Qt, QTimer, QRectF
+from PyQt6.QtGui import QColor, QPalette, QPaintEvent, QPainter, QPainterPath
 
 from .rotary_dial import RotaryDial
 from .focus_button import FocusButton
+from comms import on_air
+from comms.protocol import NUM_MOUNTS
 from config.position_store import PositionStore
 from ui import virtual_keyboard
 from ui.ask import yes_or_no
@@ -72,13 +75,29 @@ class WrappingButton(QPushButton):
 # row_bg = the per-camera row strip.  Kept brighter than the original near-black
 # tints so an active (online) camera's strip reads more vividly against the
 # overlay-dimmed offline rows — while staying darker than btn_bg below it.
-CAM_COLORS = {
-    1: {"row_bg": "#112B16", "btn_bg": "#1B3A1D", "btn_text": "#A5D6A7", "accent": QColor("#4CAF50")},
-    2: {"row_bg": "#112338", "btn_bg": "#1A2E45", "btn_text": "#90CAF9", "accent": QColor("#4A7DA8")},
-    3: {"row_bg": "#2A2200", "btn_bg": "#332B00", "btn_text": "#D4B800", "accent": QColor("#A89200")},
-    4: {"row_bg": "#00231F", "btn_bg": "#002E2A", "btn_text": "#80CBC4", "accent": QColor("#00796B")},
-    5: {"row_bg": "#230F34", "btn_bg": "#2E1040", "btn_text": "#CE93D8", "accent": QColor("#8B44A8")},
-}
+#
+# By row, from the top: whichever five cameras a location has, no two look alike, and
+# all screens there agree (web_app.h, hub_display.cpp).
+ROW_COLORS = (
+    {"row_bg": "#112B16", "btn_bg": "#1B3A1D", "btn_text": "#A5D6A7", "accent": QColor("#4CAF50")},
+    {"row_bg": "#112338", "btn_bg": "#1A2E45", "btn_text": "#90CAF9", "accent": QColor("#4A7DA8")},
+    {"row_bg": "#2A2200", "btn_bg": "#332B00", "btn_text": "#D4B800", "accent": QColor("#A89200")},
+    {"row_bg": "#00231F", "btn_bg": "#002E2A", "btn_text": "#80CBC4", "accent": QColor("#00796B")},
+    {"row_bg": "#230F34", "btn_bg": "#2E1040", "btn_text": "#CE93D8", "accent": QColor("#8B44A8")},
+)
+# Of the cameras shown, by their numbers and in the order of their rows.
+CAM_COLORS: dict[int, dict] = {}
+
+
+def colour_rows(rows) -> None:
+    """The camera on each row, 0 for none."""
+    CAM_COLORS.clear()
+    CAM_COLORS.update((cam, ROW_COLORS[i]) for i, cam in enumerate(rows) if cam)
+
+
+colour_rows((1, 2, 3, 4, 5))
+
+ALL_CAMS = range(1, NUM_MOUNTS + 1)
 
 BORDER_EMPTY          = "#4A4A4A"
 BORDER_AT             = "#4CAF50"
@@ -177,11 +196,48 @@ class _InactiveOverlay(QWidget):
         p.fillRect(self.rect(), self._FILL)
 
 
+class _OnAirFrame(QWidget):
+    """
+    The red or the green border round a camera's row: on air, or on preview.
+
+    Red is the thicker one, so the two differ in more than their colour.  It lies on
+    top of the grey of an offline mount too, since that camera can still be on air,
+    and lets every press through to what is under it.
+    """
+    # Colour, and thickness on a row 178 px high.  Both are brighter than the red and
+    # the green round the positions.
+    LOOK   = {on_air.PROGRAM: (QColor("#FF1A1A"), 11), on_air.PREVIEW: (QColor("#00E05A"), 6)}
+    CORNER = 6                       # the row's own
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.what = on_air.OFF
+        self.hide()
+
+    def show_what(self, what: int) -> None:
+        if what != self.what:
+            self.what = what
+            self.setVisible(what in self.LOOK)
+            self.update()
+
+    def paintEvent(self, event: QPaintEvent) -> None:  # type: ignore[override]
+        colour, px = self.LOOK[self.what]
+        w = max(px / 2, px * self.height() / 178)
+        outer = QRectF(self.rect())
+        path = QPainterPath()                          # the area between the two
+        path.addRoundedRect(outer, self.CORNER, self.CORNER)
+        path.addRoundedRect(outer.adjusted(w, w, -w, -w), self.CORNER, self.CORNER)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.fillPath(path, colour)
+
+
 class _RowContainer(QWidget):
     """
     Thin wrapper that stacks the camera row widget with a floating
-    _InactiveOverlay child.  The overlay covers the full row geometry
-    and is kept in sync via resizeEvent.
+    _InactiveOverlay child, and the _OnAirFrame on top of that.  Both cover
+    the full row geometry and are kept in sync via resizeEvent.
     """
 
     def __init__(self, row: QWidget, parent=None) -> None:
@@ -192,13 +248,14 @@ class _RowContainer(QWidget):
         vl.addWidget(row)
 
         self._overlay = _InactiveOverlay(self)
-        self._overlay.raise_()          # always on top of the row widget
+        self.on_air   = _OnAirFrame(self)
 
-    # keep overlay covering the full container
+    # keep both covering the full container, in this order
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        self._overlay.setGeometry(self.rect())
-        self._overlay.raise_()
+        for w in (self._overlay, self.on_air):
+            w.setGeometry(self.rect())
+            w.raise_()
 
     @property
     def overlay(self) -> _InactiveOverlay:
@@ -234,7 +291,7 @@ class PositionGrid(QWidget):
     # One autofocus on that mount's camera, from the crosshair at the row's end.
     focus_requested             = pyqtSignal(int)       # mount_id
 
-    def __init__(self, position_store: PositionStore, parent=None):
+    def __init__(self, position_store: PositionStore, parent=None, rows=(1, 2, 3, 4, 5)):
         super().__init__(parent)
         self._store  = position_store
         self._mode   = MODE_MOVE
@@ -249,31 +306,35 @@ class PositionGrid(QWidget):
         self._font_px = round(self._REF_ROW_H * _BTN_FONT_FRAC)
         self._border  = round(self._REF_ROW_H * _BTN_BORDER_FRAC)
 
+        # What is known of every camera there can be, shown or not, so that a row
+        # is right from its first moment.  The widgets further down are only those
+        # of the cameras shown.
+
         # Slot state from mount (bitmasks, bits 0-9)
-        self._slot_occupied: dict[int, int] = {mid: 0 for mid in range(1, 6)}
-        self._slot_at:       dict[int, int] = {mid: 0 for mid in range(1, 6)}
+        self._slot_occupied: dict[int, int] = {mid: 0 for mid in ALL_CAMS}
+        self._slot_at:       dict[int, int] = {mid: 0 for mid in ALL_CAMS}
         # Every mount starts offline, so a freshly-opened app looks exactly like
         # a disconnect rather than a third, half-lit state of its own.
-        self._connected:     dict[int, bool] = {mid: False for mid in range(1, 6)}
+        self._connected:     dict[int, bool] = {mid: False for mid in ALL_CAMS}
         # The presets the mount actually has active.  Held separately from the
         # dials because an offline row shows 0 while these keep the real value:
         # main_window compares get_*_preset() against the mount's reported
         # preset to decide whether to send a change, and a blanked DISPLAY must
         # not be mistaken for the mount having changed speed.
-        self._pt_preset:     dict[int, int]  = {mid: 0 for mid in range(1, 6)}
-        self._sl_preset:     dict[int, int]  = {mid: 0 for mid in range(1, 6)}
+        self._pt_preset:     dict[int, int]  = {mid: 0 for mid in ALL_CAMS}
+        self._sl_preset:     dict[int, int]  = {mid: 0 for mid in ALL_CAMS}
 
         # Which slot each mount is moving toward (None = not moving)
-        self._target_slot: dict[int, int | None] = {mid: None for mid in range(1, 6)}
+        self._target_slot: dict[int, int | None] = {mid: None for mid in ALL_CAMS}
 
         # Slots selected for clearing in MODE_CLEAR (set of slot indices per mount)
-        self._clear_selected: dict[int, set[int]] = {mid: set() for mid in range(1, 6)}
+        self._clear_selected: dict[int, set[int]] = {mid: set() for mid in ALL_CAMS}
 
         # v2 — slider mounts repurpose buttons 0-7 as subjects, 8-9 as jog arrows
-        self._has_slider:       dict[int, bool] = {mid: False for mid in range(1, 6)}
-        self._look_at_mode:     dict[int, bool] = {mid: False for mid in range(1, 6)}
-        self._subjects:         dict[int, list] = {mid: [None] * 8 for mid in range(1, 6)}
-        self._active_la_subj:   dict[int, int]  = {mid: -1 for mid in range(1, 6)}
+        self._has_slider:       dict[int, bool] = {mid: False for mid in ALL_CAMS}
+        self._look_at_mode:     dict[int, bool] = {mid: False for mid in ALL_CAMS}
+        self._subjects:         dict[int, list] = {mid: [None] * 8 for mid in ALL_CAMS}
+        self._active_la_subj:   dict[int, int]  = {mid: -1 for mid in ALL_CAMS}
 
         # Arrow button (slots 8/9) visual state for look-at moves.
         # None             → both grey  (idle, not at a limit)
@@ -281,7 +342,7 @@ class PositionGrid(QWidget):
         # 'right_moving'   → ▶ flashes yellow  (look-at move toward max running)
         # 'left_done'      → ◀ green  (slider arrived at / is at min limit)
         # 'right_done'     → ▶ green  (slider arrived at / is at max limit)
-        self._la_arrow_state: dict[int, str | None] = {mid: None for mid in range(1, 6)}
+        self._la_arrow_state: dict[int, str | None] = {mid: None for mid in ALL_CAMS}
 
         self._flash_on = False
         self._flash_timer = QTimer(self)
@@ -297,17 +358,54 @@ class PositionGrid(QWidget):
         self._focus_pads: dict[int, tuple[QSpacerItem, QSpacerItem]] = {}
         # Whether each mount's camera can take a command.  Starts False, so the
         # crosshair is grey until the first health report says otherwise.
-        self._cam_ready: dict[int, bool] = {mid: False for mid in range(1, 6)}
+        self._cam_ready: dict[int, bool] = {mid: False for mid in ALL_CAMS}
         # The focus buttons are a Config option (AppConfig.focus_buttons), off
         # unless the rig has Blackmagic cameras.  See set_focus_buttons().
         self._show_focus = False
         self._row_containers: dict[int, _RowContainer] = {}
 
-        self._build()
+        root = QVBoxLayout(self)
+        root.setSpacing(8)
+        root.setContentsMargins(6, 6, 6, 6)
+        self._nothing = QLabel(self)             # what it says without a camera
+        self._nothing.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._nothing.setStyleSheet("color: #90A4AE; font-size: 22px;")
+        self.show_rows(rows)
 
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
+
+    def show_rows(self, rows, nothing: str = "") -> None:
+        """These cameras from now on, from the top.  A 0 is a row left out: the ones
+        below it keep their colours.  Without any there is a text, `nothing`."""
+        colour_rows(rows)
+        root = self.layout()
+        while root.count():
+            root.takeAt(0)
+        for old in self._row_containers.values():
+            old.hide()
+            old.deleteLater()
+        for widgets in (self._row_containers, self._row_layouts, self._buttons,
+                        self._pt_dials, self._sl_dials, self._focus_btns, self._focus_pads):
+            widgets.clear()
+
+        for cam in CAM_COLORS:
+            self._row_containers[cam] = _RowContainer(self._build_camera_row(cam))
+            root.addWidget(self._row_containers[cam], 1)
+            self.set_mount_connected(cam, self._connected[cam])
+        self._nothing.setText(nothing)
+        self._nothing.setVisible(not CAM_COLORS)
+        left_out = len(ROW_COLORS) - len(CAM_COLORS)
+        if not CAM_COLORS:
+            root.addWidget(self._nothing)
+        elif left_out:
+            # Fewer than five are as high as five would be: it is the width that
+            # limits the buttons, and a higher row would only be emptier.
+            root.addSpacing(left_out * root.spacing())
+            root.addStretch(left_out)
+        self._row_h = 0          # _relayout() skips a height it has already done
+        self._relayout()
 
     def set_mode(self, mode: str) -> None:
         self._mode = mode
@@ -376,8 +474,8 @@ class PositionGrid(QWidget):
 
     def reset_clear_selection(self) -> None:
         """Clear all selections and refresh borders (called when exiting clear mode)."""
-        for mid in range(1, 6):
-            self._clear_selected[mid].clear()
+        for selected in self._clear_selected.values():
+            selected.clear()
         self._refresh_all_borders()
 
     def set_mount_connected(self, mount_id: int, connected: bool) -> None:
@@ -386,19 +484,20 @@ class PositionGrid(QWidget):
         # Repaint either way: coming online reveals the masks that arrived while
         # offline, going offline blanks whatever was on screen.
         self._refresh_row_borders(mount_id)
-        if connected:
-            # Reveal the speeds that arrived while the row was blanked.
-            self._pt_dials[mount_id].preset = self._pt_preset[mount_id]
-            self._sl_dials[mount_id].preset = self._sl_preset[mount_id]
-        else:
-            self._pt_dials[mount_id].preset = 0
-            self._sl_dials[mount_id].preset = 0
+        if not connected:
             # Clear arrow flash state so stale yellow/green doesn't persist after
             # a reconnect.  State will be re-derived from the first STATUS packet.
             self.set_la_arrow_state(mount_id, None)
         container = self._row_containers.get(mount_id)
         if container:
+            # Online, the speeds that arrived while the row was blanked.
+            self._pt_dials[mount_id].preset = self._pt_preset[mount_id] if connected else 0
+            self._sl_dials[mount_id].preset = self._sl_preset[mount_id] if connected else 0
             container.overlay.setVisible(not connected)
+
+    def set_on_air(self, mount_id: int, what: int) -> None:
+        """The border round its row: on_air.PROGRAM red, on_air.PREVIEW green."""
+        self._row_containers[mount_id].on_air.show_what(what)
 
     def set_focus_buttons(self, show: bool) -> None:
         """Show or hide the focus crosshair on every row, and re-lay the rows.
@@ -431,12 +530,12 @@ class PositionGrid(QWidget):
 
     def set_pt_preset(self, mount_id: int, preset: int) -> None:
         self._pt_preset[mount_id] = preset
-        if self._connected.get(mount_id, False):
+        if self._connected[mount_id] and mount_id in self._pt_dials:
             self._pt_dials[mount_id].preset = preset
 
     def set_sl_preset(self, mount_id: int, preset: int) -> None:
         self._sl_preset[mount_id] = preset
-        if self._connected.get(mount_id, False):
+        if self._connected[mount_id] and mount_id in self._sl_dials:
             self._sl_dials[mount_id].preset = preset
 
     def get_pt_preset(self, mount_id: int) -> int:
@@ -523,16 +622,6 @@ class PositionGrid(QWidget):
     # Build layout
     # ------------------------------------------------------------------
 
-    def _build(self) -> None:
-        root = QVBoxLayout(self)
-        root.setSpacing(8)
-        root.setContentsMargins(6, 6, 6, 6)
-        for mid in range(1, 6):
-            row = self._build_camera_row(mid)
-            container = _RowContainer(row)
-            self._row_containers[mid] = container
-            root.addWidget(container)
-
     # Never narrower than this, whatever the screen: below it the two-digit
     # labels start to crowd their border radius.
     _BTN_MIN_W = 64
@@ -554,8 +643,8 @@ class PositionGrid(QWidget):
             return
         m = self.layout().contentsMargins()
         avail = self.height() - m.top() - m.bottom() \
-                - self.layout().spacing() * (len(self._row_containers) - 1)
-        row_h = max(self._MIN_ROW_H, avail // len(self._row_containers))
+                - self.layout().spacing() * (len(ROW_COLORS) - 1)
+        row_h = max(self._MIN_ROW_H, avail // len(ROW_COLORS))
         if row_h == self._row_h:
             return                      # nothing moved; don't churn stylesheets
         self._row_h   = row_h
@@ -650,7 +739,7 @@ class PositionGrid(QWidget):
         self._row_layouts[mount_id] = hl
 
         for slot in range(10):
-            btn = WrappingButton(str(slot + 1))
+            btn = WrappingButton(self._label_text(mount_id, slot))
             # Expanding, not fixed: the ten buttons and the two dials divide
             # whatever width the row has, so the grid fills the screen the same
             # way whatever its resolution.  A fixed width left the surplus as
@@ -822,7 +911,7 @@ class PositionGrid(QWidget):
         self._refresh_row_labels(mount_id)
 
     def _refresh_all_borders(self) -> None:
-        for mid in range(1, 6):
+        for mid in self._row_containers:
             self._refresh_row_borders(mid)
 
     # ------------------------------------------------------------------
@@ -831,7 +920,7 @@ class PositionGrid(QWidget):
 
     def _on_flash(self) -> None:
         self._flash_on = not self._flash_on
-        for mid in range(1, 6):
+        for mid in self._row_containers:
             if self._target_slot[mid] is not None or \
                self._la_arrow_state[mid] in ('left_moving', 'right_moving'):
                 self._refresh_row_borders(mid)

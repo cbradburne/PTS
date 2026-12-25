@@ -73,19 +73,23 @@ def on_screen(w) -> QRect:
 
 
 def main_window(row_x=None, gap=10, height=64):
-    """A main window whose Cam 1-5 row is MainWindow's own — then given a gap
+    """A main window whose row of cameras is MainWindow's own — then given a gap
     and a height of its own, so the dialog has to copy them, not happen to
     share them."""
     m = QWidget()
     m.setGeometry(0, 0, 1920, 1080)
-    m._config = type("C", (), {"mount_label": lambda self, i:
+    m._config = type("C", (), {"cams": [1, 2, 3, 4, 5], "mount_label": lambda self, i:
                                "Balcony Wide Shot" if i == 2 else f"Cam {i}"})()
-    m._active_mount = 1
+    m._mm = type("MM", (), {"state": lambda self, i: type("St", (), {"connected": False})})()
+    m._active_mount, m._run_mode = 1, False
+    m._run_states = {i: {"active": False} for i in m._config.cams}
     m._make_cam_select = lambda mid: (lambda *a: None)
+    for name in ("_fill_cam_selector", "_update_run_cam_btn"):
+        setattr(m, name, getattr(mw.MainWindow, name).__get__(m))
     row = mw.MainWindow._build_cam_selector(m)
     row.setParent(m)
     row.layout().setSpacing(gap)
-    for b in m._cam_btns:
+    for b in m._cam_btns.values():
         b.setFixedHeight(height)
     row.adjustSize()
     row.move((1920 - row.width()) // 2 if row_x is None else row_x, 6)

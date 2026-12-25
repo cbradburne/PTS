@@ -66,7 +66,7 @@ print("1. the display's sweep:")
 sweep = DISP[DISP.index("void hub_ui_tick()"):]
 sweep = sweep[:sweep.index("\n}\n")]
 assert re.search(r"if \(_cam\[i\]\.connected && now - _cam\[i\]\.last_seen_ms > CAM_STALE_MS\)"
-                 r"\s*\n\s*hub_ui_set_disconnected\(i \+ 1\);", sweep), \
+                 r"\s*\n\s*hub_ui_set_disconnected\(_row_cam\[i\]\);", sweep), \
     "the display's sweep does not clear a stale tile against CAM_STALE_MS"
 print("   clears a stale tile against CAM_STALE_MS, not a figure of its own  OK")
 

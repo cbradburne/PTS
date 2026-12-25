@@ -238,6 +238,7 @@ fake._mm = _FakeMM({1: True, 2: True, 3: True, 4: True, 5: False})
 fake._bridge = _FakeBridge({1: True, 2: False, 3: "unpaired", 4: None, 5: True})
 fake._grid = _FakeGrid()
 fake._nudge_overlay = _FakeOverlay()
+fake._cam_btns = dict.fromkeys(range(1, 6))
 mw.MainWindow._refresh_cam_links(fake)
 assert fake._grid.ready == {1: True, 2: False, 3: False, 4: False, 5: False}, \
     f"ready should be connected AND linked, nothing else: {fake._grid.ready}"
@@ -266,6 +267,7 @@ with tempfile.TemporaryDirectory() as td:
     dlg = ConfigDialog.__new__(ConfigDialog)
     QWidget.__init__(dlg)
     dlg._config, dlg._store, dlg._mm, dlg._bridge = cfg, PositionStore(), _Any(), _Any()
+    dlg._location_box, dlg._cam_tabs = _Any(), {}
     tab = dlg._build_general_tab()    # held: its checkbox dies with it
     assert not dlg._focus_check.isChecked(), "the checkbox does not show the setting"
     dlg._focus_check.setChecked(True)

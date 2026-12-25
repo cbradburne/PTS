@@ -79,6 +79,7 @@ from .protocol import (
 )
 
 
+from . import locations, on_air
 from .bridge import Bridge, _kb, _PKT_OFF_MOUNT, _PKT_OFF_CMD
 from .cam_power import CamPower
 from .limit_find import axis_word, find_speed_unit, describe_limit_find, describe_find_run
@@ -701,13 +702,15 @@ class MountManager(QObject):
     not_sent               = pyqtSignal(bool)
 
     # Pairing management (hub-owned mount table; nothing stored locally)
-    mount_table_updated    = pyqtSignal(list)          # [5 × 6-byte MAC]; all-zero = unbound
-    mount_route_updated    = pyqtSignal(list)          # [5 × int]; 0 = direct, N = via satellite N
+    mount_table_updated    = pyqtSignal(list)          # a 6-byte MAC per camera; all-zero = unbound
+    mount_route_updated    = pyqtSignal(list)          # an int per camera; 0 = direct, N = via satellite N
     sat_names_updated      = pyqtSignal(dict)          # {slot: name} for slots that gave one
     pair_conflict          = pyqtSignal(object)        # PairConflictPayload; cam 0 = dismiss
     # Camera and position names, held by the hub (config/name_sync.py owns them)
     names_received         = pyqtSignal(int, str, list)  # cam, its name, [position names]; "" = none
     names_rev_received     = pyqtSignal(dict)          # decode_names_rev(): rev, named, limits
+    on_air_changed         = pyqtSignal()              # on_air_of() has something new
+    location_heard         = pyqtSignal(object)        # locations.Location, each time the hub says it
 
     def __init__(self, bridge: Bridge, parent=None):
         super().__init__(parent)
@@ -715,13 +718,17 @@ class MountManager(QObject):
         self._states: dict[int, MountState_] = {
             i: MountState_(mount_id=i) for i in range(1, NUM_MOUNTS + 1)
         }
-        # Last mount table pushed by the hub (5 × 6-byte MAC; all-zero = unbound).
+        # Last mount table pushed by the hub (a 6-byte MAC each; all-zero = unbound).
         # Mirror only — the hub is the source of truth.
         self._mount_table: list[bytes] = [b"\x00" * 6 for _ in range(NUM_MOUNTS)]
         # 0 = the hub reaches that cam directly, N = relayed by satellite N.
         self._mount_route: list[int] = [0] * NUM_MOUNTS
         self._route_logged = False
         self._asked_for_table = False
+        self._on_air = on_air.Heard()
+        self.locations = locations.Known()             # as the hub last described them
+        # The cameras this PC shows (config/here.py), the only ones it goes on asking.
+        self.cams: list[int] = [1, 2, 3, 4, 5]
         self._sat_names: dict[int, str] = {}
         # slot -> (name, ip), as last logged.  None until the first report, so
         # that report happens even when there is nothing to report — see
@@ -808,12 +815,12 @@ class MountManager(QObject):
                                preset: int, max_speed: int, accel: int) -> None:
         self._send(pkt_set_speed_preset(mount_id, axis_group, preset, max_speed, accel))
 
-    def send_find_limits(self, mount_id: int, axis: Axis, stall_threshold: int = 80,
+    def send_find_limits(self, mount_id: int, axis: Axis, stall_threshold: int,
                          find_speed: int | None = None) -> bool:
         self._log_find_asked("find limits", mount_id, axis, stall_threshold, find_speed)
         return self._send(pkt_find_limits(mount_id, axis, stall_threshold, find_speed))
 
-    def send_find_home(self, mount_id: int, axis: Axis, stall_threshold: int = 80,
+    def send_find_home(self, mount_id: int, axis: Axis, stall_threshold: int,
                        find_speed: int | None = None) -> None:
         self._log_find_asked("home", mount_id, axis, stall_threshold, find_speed)
         self._send(pkt_find_home(mount_id, axis, stall_threshold, find_speed))
@@ -849,7 +856,7 @@ class MountManager(QObject):
         self._send(pkt_get_mount_table())
 
     def send_pair_decide(self, cam: int, replace: bool, mac: bytes) -> None:
-        """Resolve a conflict on cam 1-5: replace=True binds the new device to
+        """Resolve a conflict on a camera: replace=True binds the new device to
         the slot (set); replace=False ignores the claim (keep current)."""
         self._send(pkt_pair_decide(cam, 1 if replace else 0, mac))
 
@@ -857,8 +864,30 @@ class MountManager(QObject):
         """Clear (unbind) a camera's pairing on the hub."""
         self._send(pkt_pair_forget(cam))
 
+    # The red and green borders: comms/on_air.py.
+    def on_air_of(self, cam: int) -> int:
+        """on_air.OFF, PREVIEW or PROGRAM.  Without the hub nobody knows."""
+        return self._on_air.marks().of(cam) if self._bridge.connected else on_air.OFF
+
+    # The locations, each with its cameras and its switcher: comms/locations.py.
+    def ask_locations(self) -> None:
+        if self._bridge.connected:
+            self._send(locations.pkt_ask())
+
+    def set_location(self, loc: locations.Location) -> None:
+        if self._send(locations.pkt_set(loc)):
+            log.info("LOCATION sent to the hub: %s", loc)
+
+    def remove_location(self, number: int) -> None:
+        if self._send(locations.pkt_remove(number)):
+            log.info("LOCATION %d: the hub was asked to remove it", number + 1)
+
+    def test_on_air(self, number: int) -> None:
+        if self._send(locations.pkt_test(number)):
+            log.info("ON AIR test asked for at location %d", number + 1)
+
     def mount_table(self) -> list[bytes]:
-        """Last table the hub pushed (5 × 6-byte MAC; all-zero = unbound)."""
+        """Last table the hub pushed, a 6-byte MAC per camera; all-zero = unbound."""
         return list(self._mount_table)
 
     @property
@@ -1606,6 +1635,33 @@ class MountManager(QObject):
                 log.error(f"NAMES_REV decode failed: {e}")
             return
 
+        # A line for each change: which camera was on air is what a fault at a show is
+        # looked up against afterwards.
+        if pkt.cmd == Cmd.ON_AIR:
+            try:
+                marks = on_air.decode_marks(pkt.payload)
+                if self._on_air.hear(marks):
+                    log.info("ON AIR: %s", marks)
+                    self.on_air_changed.emit()
+            except Exception as e:
+                log.error(f"ON_AIR decode failed: {e}")
+            return
+        if pkt.cmd == Cmd.LOCATION:
+            try:
+                loc = locations.decode(pkt.payload)
+                before = self.locations.all
+                if self.locations.hear(loc):
+                    for n in sorted(set(before) - set(self.locations.all)):
+                        log.info("LOCATION %d is no longer there", n + 1)
+                    if str(before.get(loc.number)) != str(loc):
+                        log.info("LOCATION %d: %s", loc.number + 1, loc)
+                self.location_heard.emit(loc)
+            except Exception as e:
+                log.error(f"LOCATION decode failed: {e}")
+            return
+        if pkt.cmd == Cmd.MULTIVIEW:
+            return                                     # for the multicam tracker
+
         mid = pkt.mount_id
         if mid < 1 or mid > NUM_MOUNTS:
             return
@@ -2090,6 +2146,8 @@ class MountManager(QObject):
             # underneath us, and repeating it costs one line.
             self._asked_for_table = False
             self._route_logged    = False
+            self._on_air.forget()
+            self.locations.forget()
 
         # With or without a hub.  Until 2026-12-24 this was left out without one,
         # so every mount went on showing active for as long as the hub was away.
@@ -2131,6 +2189,7 @@ class MountManager(QObject):
         if not self._asked_for_table:
             self._asked_for_table = True
             self.request_mount_table()
+            self.ask_locations()
 
         self._send(pkt_ping(MOUNT_BROADCAST))
 
@@ -2139,8 +2198,8 @@ class MountManager(QObject):
         # fires when no tracked command has gone out recently, so it adds nothing
         # during active operation.  GET_CONFIG is read-only and ack-tracked.
         if self._bridge.seconds_since_tracked_tx() >= IDLE_PROBE_INTERVAL_S:
-            for mid, st in self._states.items():
-                if st.connected:
+            for mid in self.cams:
+                if self._states[mid].connected:
                     self.send_get_config(mid)
 
     # ------------------------------------------------------------------

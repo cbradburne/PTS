@@ -6,8 +6,11 @@
  * (The WebSocket below uses location.hostname, so it follows whatever IP the
  *  page was loaded from — no hard-coded address to keep in sync.)
  *
- * Portrait  : cam select (1-5), 10 position buttons, SET / EDIT / E-STOP
- * Landscape : cam select (1-5) + E-STOP bar, dual virtual joysticks
+ * It shows the cameras of one location, up to five (locations.h).  Which location, it
+ * asks once, and the browser remembers.
+ *
+ * Portrait  : camera select, 10 position buttons, SET / EDIT / E-STOP
+ * Landscape : camera select + E-STOP bar, dual virtual joysticks
  *               Left  joystick → SLIDER (X) / ZOOM (Y)
  *               Right joystick → PAN   (X) / TILT (Y)
  *
@@ -91,10 +94,30 @@ html,body{width:100%;height:100%;overflow:hidden;background:var(--bg);color:var(
 .cam-btn .cam-nm{display:inline-block;max-width:calc(100% - 12px);overflow:hidden;
   text-overflow:ellipsis;white-space:nowrap;vertical-align:middle;}
 .cam-btn .dot.on{background:var(--green-lit);}
+.cam-none{flex:1;align-self:center;padding:8px;font-size:12px;line-height:1.4;
+  color:var(--dim);text-align:center;}
 /* Run, in the PC app's colours: the armed Run button green; a camera whose
    run the MOUNT reports as going wears an amber border and reads "■ STOP". */
 .run-btn.run-on{background:#1A3A1A;border-color:#4CAF50;color:#A5D6A7;}
 .cam-btn.running{border:2px solid #FF9800;color:#FFF9C4;background:#3a2a00;}
+
+/* ---- on air (red) and on preview (green): shared/on_air.h ----
+   Round everything that stands for one camera, and round the whole of a phone
+   screen for the camera it moves.  Red is the thicker one, so the two differ in
+   more than their colour, and both are brighter than the red and the green round
+   the positions.  Shadows and a frame on top: nothing moves when they come. */
+.on-pvw{--air:#00e05a;--air-w:3px;}
+.on-pgm{--air:#ff1a1a;--air-w:5px;}
+.cam-btn.on-pvw,.cam-btn.on-pgm,
+.camc-pick button.on-pvw,.camc-pick button.on-pgm{
+  box-shadow:inset 0 0 0 var(--air-w) var(--air);}
+.ext-pos-row.on-pvw,.ext-pos-row.on-pgm{border-radius:5px;
+  box-shadow:0 0 0 var(--air-w) var(--air);}
+.camc-row.on-pvw,.camc-row.on-pgm{box-shadow:0 0 0 var(--air-w) var(--air);}
+#air-frame{display:none;position:fixed;inset:0;z-index:46;pointer-events:none;}
+#air-frame.on-pvw,#air-frame.on-pgm{display:block;
+  border:calc(var(--air-w) + 2px) solid var(--air);}
+#cam-sheet.show ~ #air-frame{display:none;}   /* all the cameras, not the chosen one */
 
 /* ---- portrait position grid ---- */
 /* Grid keeps its natural (2-row) height and never shrinks, so the position
@@ -137,8 +160,48 @@ html,body{width:100%;height:100%;overflow:hidden;background:var(--bg);color:var(
 #calib-set-btn{background:var(--blue);border-color:var(--blue-lit);}
 #calib-cancel-btn.ok{background:var(--green);border-color:var(--green-lit);color:#fff;}
 
-/* ---- mounts (pairing) page ---- */
-.mnt-wrap{max-width:560px;margin:0 auto;width:100%;}
+/* ---- Config: its two pages, and the second one, Mounts ---- */
+#ext-page-config{touch-action:pan-x pan-y;}
+.cfg-pages{display:flex;gap:4px;justify-content:center;flex-shrink:0;}
+.cfg-pages button{padding:6px 20px;border-radius:6px;border:1px solid var(--border);
+  background:var(--surf2);color:var(--dim);font-size:12px;font-weight:500;cursor:pointer;}
+.cfg-pages button.active{background:var(--blue);border-color:var(--blue-lit);color:#fff;}
+#cfg-mounts{display:none;gap:16px 40px;justify-content:center;align-items:start;
+  grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),560px));}
+#cfg-mounts.show{display:grid;}
+#ext-config-cams.hide{display:none;}
+.loc-tabs{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px;}
+.loc-tabs button{height:40px;padding:0 16px;border-radius:8px;border:1px solid var(--border);
+  background:var(--surf2);color:var(--dim);font-size:13px;font-weight:600;cursor:pointer;}
+.loc-tabs button.active{background:var(--blue);border-color:var(--blue-lit);color:#fff;}
+.loc-tabs button.add{background:transparent;border-style:dashed;}
+.loc-line{display:flex;align-items:center;gap:8px;margin-bottom:12px;min-height:44px;
+  font-size:13px;color:var(--text);}
+.loc-line[hidden]{display:none;}
+.loc-line>span:first-child{width:92px;flex-shrink:0;line-height:1.3;}
+.loc-line input[type=text],.loc-cams input{background:var(--surf2);
+  border:1px solid var(--border);border-radius:8px;color:var(--text);font-size:16px;
+  height:44px;min-width:0;user-select:text;-webkit-user-select:text;}
+.loc-line input[type=text]{flex:1;padding:0 12px;}
+.loc-line label{flex:1;display:flex;align-items:center;gap:10px;min-height:44px;}
+.loc-line input[type=checkbox]{width:22px;height:22px;accent-color:var(--blue-lit);}
+.loc-cams{display:grid;grid-template-columns:92px repeat(5,minmax(0,1fr));gap:8px;
+  align-items:center;margin-bottom:12px;font-size:13px;}
+.loc-cams b{font-size:12px;text-align:center;overflow:hidden;text-overflow:ellipsis;
+  white-space:nowrap;}
+.loc-cams input{width:100%;text-align:center;-moz-appearance:textfield;}
+.loc-cams input::-webkit-inner-spin-button,
+.loc-cams input::-webkit-outer-spin-button{-webkit-appearance:none;margin:0;}
+@media (max-width:639px){
+  .loc-line>span:first-child{width:62px;}
+  .loc-cams{grid-template-columns:62px repeat(5,minmax(0,1fr));gap:6px;}
+}
+.loc-line input[type=text]:focus,.loc-cams input:focus{outline:1px solid var(--blue-lit);
+  border-color:var(--blue-lit);}
+.loc-line input[type=text]:disabled,.loc-cams input:disabled{opacity:.35;}
+.loc-line>#loc-state{flex:1;width:auto;line-height:1.4;}
+.mnt-where{font-size:13px;font-weight:600;color:var(--dim);margin:18px 0 8px;}
+.mnt-wrap{max-width:560px;width:100%;}
 .mnt-h{font-size:16px;font-weight:600;color:var(--text);margin:4px 0 8px;}
 .mnt-note{font-size:12px;color:var(--dim);line-height:1.6;margin:0 0 16px;}
 .mnt-row{display:flex;align-items:center;gap:10px;padding:12px;margin-bottom:8px;
@@ -148,7 +211,8 @@ html,body{width:100%;height:100%;overflow:hidden;background:var(--bg);color:var(
   flex-shrink:0;}
 .mnt-cam small{display:block;font-size:11px;font-weight:400;color:var(--dim);
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
-.mnt-mac{flex:1;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:13px;color:var(--text);}
+.mnt-mid{flex:1;min-width:0;display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px;}
+.mnt-mac{flex:1 0 auto;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:13px;color:var(--text);}
 .mnt-mac.un{color:var(--dim);font-family:inherit;font-style:italic;}
 .mnt-forget{padding:8px 16px;border-radius:8px;border:1px solid var(--red);
   background:transparent;color:var(--red);font-size:13px;font-weight:600;cursor:pointer;}
@@ -158,8 +222,26 @@ html,body{width:100%;height:100%;overflow:hidden;background:var(--bg);color:var(
    fault.  A mount reads -40 with a satellite beside it and -85 without,
    and this is the only thing on screen that says which. */
 .mnt-via{font-size:11px;font-weight:600;letter-spacing:.04em;color:var(--dim);
-  border:1px solid var(--dim);border-radius:6px;padding:3px 7px;margin-right:10px;
+  border:1px solid var(--dim);border-radius:6px;padding:3px 7px;
   white-space:nowrap;flex-shrink:0;}
+/* ---- where this device is ---- */
+/* With several locations the line that says "Connected to hub" says which one this is,
+   looks like the buttons beside it, and asks when tapped. */
+.place.pick{padding:5px 10px;border-radius:6px;border:1px solid var(--border);
+  background:var(--surf2);color:var(--text);font-size:11px;cursor:pointer;}
+.place.pick span:last-child::after,#ext-place::after{content:' \25BE';color:var(--dim);}
+#ext-place{color:var(--text);max-width:150px;overflow:hidden;text-overflow:ellipsis;}
+#place-sheet{position:fixed;inset:0;background:rgba(0,0,0,.75);display:none;
+  align-items:center;justify-content:center;z-index:55;padding:16px;}
+#place-sheet.show{display:flex;}
+#place-card{background:var(--surf);border:1px solid var(--border);border-radius:14px;
+  padding:20px 18px;max-width:420px;width:100%;}
+#place-card h2{font-size:18px;font-weight:600;color:var(--text);margin-bottom:6px;}
+.place-btn{display:block;width:100%;min-height:60px;margin-top:10px;padding:8px 14px;
+  border-radius:10px;border:1px solid var(--border);background:var(--surf2);
+  color:var(--text);text-align:left;font-size:16px;cursor:pointer;}
+.place-btn.on{border-color:var(--blue-lit);}
+.place-btn small{display:block;margin-top:2px;font-size:12px;color:var(--dim);}
 /* ---- pairing-conflict sheet (shows over any page, like the hub display) ---- */
 #pair-sheet{position:fixed;inset:0;background:rgba(0,0,0,.7);display:none;
   flex-direction:column;align-items:center;justify-content:center;z-index:60;padding:16px;}
@@ -309,6 +391,14 @@ canvas.hsl-c{display:block;touch-action:none;}
 .ext-hdr-btn.armed{background:var(--orange);border-color:var(--orange);color:#fff;}
 .ext-estop-btn{padding:7px 14px;border-radius:6px;border:none;
   background:var(--red);color:#fff;font-size:13px;font-weight:600;cursor:pointer;flex-shrink:0;}
+/* A phone held upright: the tabs on a line of their own, and nothing off the edge. */
+@media (max-width:639px){
+  .ext-header{flex-wrap:wrap;}
+  .ext-nav{order:1;flex:1 0 100%;}
+  .ext-hdr-r{flex:1;min-width:0;justify-content:flex-end;}
+  .ext-hdr-r .ext-hdr-btn{padding:7px 12px;}
+  .ext-hdr-r #ext-place{flex-shrink:1;min-width:0;}
+}
 .ext-body{flex:1;overflow:hidden;position:relative;}
 .ext-page{display:none;width:100%;height:100%;overflow-y:auto;padding:10px;
   flex-direction:column;gap:10px;}
@@ -317,10 +407,10 @@ canvas.hsl-c{display:block;touch-action:none;}
 .ext-dial-wrap{display:flex;flex-direction:column;align-items:center;gap:3px;}
 
 /* --- Positions page --- */
-/* The 5 rows share the grid-area height (flex:1 each) so all five always fit,
-   shrinking on short windows instead of overflowing and hiding CAM 5. */
+/* The rows share the grid-area height (flex:1 each) so all five always fit,
+   shrinking on short windows instead of overflowing and hiding the last one. */
 .ext-pos-table{display:flex;flex-direction:column;gap:6px;flex:1;min-height:0;height:100%;}
-.ext-pos-row{display:flex;gap:4px;align-items:stretch;flex:1 1 0;min-height:0;}
+.ext-pos-row{display:flex;gap:4px;align-items:stretch;flex:1 1 0;min-height:0;max-height:34%;}
 .ext-pos-cam-lbl{width:64px;flex-shrink:0;font-size:11px;font-weight:700;
   text-align:right;padding-right:8px;align-self:center;line-height:1.2;
   overflow:hidden;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:2;
@@ -347,7 +437,7 @@ canvas.hsl-c{display:block;touch-action:none;}
 .ext-pos-dial-lbl{font-size:9px;color:var(--dim);text-transform:uppercase;letter-spacing:.04em;}
 /* Positions page — grid top, control strip bottom */
 #ext-page-positions{flex-direction:column;padding:0;gap:0;overflow:hidden;}
-.ext-pos-grid-area{flex:1;min-height:0;overflow:hidden;padding:6px 8px;}
+.ext-pos-grid-area{flex:1;min-height:0;overflow:hidden;padding:6px 8px;}   /* room for a row's border */
 /* Bottom control strip is a static share of the page height; the joystick
    inside resizes to it (sizeExtPosControls, re-run on window resize). */
 .ext-pos-ctrl-strip{flex-shrink:0;height:38%;border-top:1px solid var(--border);
@@ -398,15 +488,14 @@ canvas.hsl-c{display:block;touch-action:none;}
    bottom edge and the home indicator (they sit right where it is), and the same
    space again above the camera buttons, down from the positions: the operator
    asked for the two to match.  The strip's top padding is that less the 7 px
-   already between them: its 1 px border and the camera bar's 6 px padding
-   (the positions' own bottom padding is taken out here). */
+   already between them, its 1 px border and the camera bar's 6 px padding, and
+   less the positions' own 6 px. */
 #btn-ext-gc.on{background:var(--blue);border-color:var(--blue-lit);color:#fff;}
 #ext-view.gc{--gc-edge:max(32px,calc(env(safe-area-inset-bottom) + 16px));}
 #ext-view.gc .ext-pos-sliders,
 #ext-view.gc .ext-pos-joy-wrap{display:none;}
-#ext-view.gc .ext-pos-grid-area{padding-bottom:0;}
 #ext-view.gc .ext-pos-ctrl-strip{height:auto;
-  padding:calc(var(--gc-edge) - 7px) clamp(32px,6vw,96px) var(--gc-edge);}
+  padding:calc(var(--gc-edge) - 13px) clamp(32px,6vw,96px) var(--gc-edge);}
 #ext-view.gc .ext-pos-middle{display:grid;flex:1;min-width:0;padding:0;border-right:none;
   grid-template-columns:auto 1fr auto auto auto 1fr auto;
   align-items:center;gap:clamp(32px,7vh,56px) 16px;}
@@ -722,7 +811,7 @@ canvas.hsl-c{display:block;touch-action:none;}
     </div>
   </div>
   <div class="stat-bar" style="display:flex;align-items:center;justify-content:space-between;">
-    <div><span class="ws-dot" id="p-dot"></span><span id="p-stat">Connecting…</span></div>
+    <div class="place"><span class="ws-dot" id="p-dot"></span><span id="p-stat">Connecting…</span></div>
     <div style="display:flex;gap:6px;">
       <button class="view-toggle-btn" id="btn-cam-p">&#9678; Camera</button>
       <button class="view-toggle-btn" id="btn-to-ext-p">&#8862; Extended</button>
@@ -766,7 +855,7 @@ canvas.hsl-c{display:block;touch-action:none;}
   </div>
   <div class="stat-bar" style="display:flex;align-items:center;justify-content:space-between;">
     <button class="view-toggle-btn" id="btn-to-gc-l">&#127918; GC</button>
-    <div><span class="ws-dot" id="l-dot"></span><span id="l-stat">Connecting…</span></div>
+    <div class="place"><span class="ws-dot" id="l-dot"></span><span id="l-stat">Connecting…</span></div>
     <div style="display:flex;gap:6px;">
       <button class="view-toggle-btn" id="btn-cam-l">&#9678; Camera</button>
       <button class="view-toggle-btn" id="btn-to-ext-l">&#8862; Extended</button>
@@ -801,7 +890,7 @@ canvas.hsl-c{display:block;touch-action:none;}
     <div class="gc-mid">
       <!-- The on-screen jog controls this screen leaves out, when wanted -->
       <button class="ctrl-btn" id="gc-move">MOVE</button>
-      <div class="gc-stat"><span class="ws-dot" id="gc-dot"></span><span id="gc-stat">Connecting…</span></div>
+      <div class="gc-stat place"><span class="ws-dot" id="gc-dot"></span><span id="gc-stat">Connecting…</span></div>
       <button class="ctrl-btn run-btn" id="gc-run">RUN</button>
     </div>
     <button class="ctrl-btn" id="gc-estop">E-STOP</button>
@@ -827,6 +916,17 @@ canvas.hsl-c{display:block;touch-action:none;}
       <button class="pair-btn pair-replace" id="pair-replace-btn">Replace</button>
       <button class="pair-btn" id="pair-ignore-btn">Ignore</button>
     </div>
+  </div>
+</div>
+
+<!-- Where this device is: asked when there are several locations and it has not been
+     told, and by a tap on the name of the one it shows. -->
+<div id="place-sheet">
+  <div id="place-card">
+    <h2>Where are you?</h2>
+    <p class="mnt-note" style="margin-bottom:6px;">This device shows the cameras of one
+      location. It remembers which.</p>
+    <div id="place-list"></div>
   </div>
 </div>
 
@@ -964,9 +1064,9 @@ canvas.hsl-c{display:block;touch-action:none;}
       <button class="ext-tab active" data-page="positions">Home</button>
       <button class="ext-tab" data-page="camera">Camera</button>
       <button class="ext-tab" data-page="config">Config</button>
-      <button class="ext-tab" data-page="mounts">Mounts</button>
     </nav>
-    <div style="display:flex;align-items:center;gap:8px;">
+    <div class="ext-hdr-r" style="display:flex;align-items:center;gap:8px;">
+      <button class="view-toggle-btn" id="ext-place" hidden></button>
       <button class="ext-hdr-btn" id="btn-edit-ext">EDIT</button>
       <span class="ws-dot" id="ext-ws-dot"></span>
       <button class="ext-estop-btn" id="btn-estop-ext">E-STOP</button>
@@ -1028,24 +1128,54 @@ canvas.hsl-c{display:block;touch-action:none;}
 
     <!-- ---- Config page ---- -->
     <div class="ext-page" id="ext-page-config">
+      <div class="cfg-pages" id="cfg-pages">
+        <button class="active" data-sub="cameras">Cameras</button>
+        <button data-sub="mounts">Mounts</button>
+      </div>
       <div class="ext-config-cams" id="ext-config-cams"></div>
-    </div>
-
-    <div class="ext-page" id="ext-page-mounts">
-      <div class="mnt-wrap">
-        <h2 class="mnt-h">Paired mounts</h2>
-        <p class="mnt-note">Each mount picks its camera number and hub on its own
-          screen; the hub binds it on first contact. This is the hub's live
-          pairing table &mdash; <b>Forget</b> frees a slot (a live mount re-pairs
-          itself within ~5&nbsp;s, so use it for a retired unit). If two mounts
-          claim the same number, a conflict prompt appears here to Replace or
-          Ignore.</p>
-        <div id="ext-mnt-list"></div>
+      <div id="cfg-mounts">
+        <div class="mnt-wrap">
+          <h2 class="mnt-h">Paired mounts</h2>
+          <p class="mnt-note">Each mount picks its camera number and hub on its own
+            screen; the hub binds it on first contact. This is the hub's live
+            pairing table &mdash; <b>Forget</b> frees a slot (a live mount re-pairs
+            itself within ~5&nbsp;s, so use it for a retired unit). If two mounts
+            claim the same number, every page asks whether to Replace or
+            Ignore.</p>
+          <div id="ext-mnt-list"></div>
+        </div>
+        <div class="mnt-wrap">
+          <h2 class="mnt-h">Location</h2>
+          <p class="mnt-note">The cameras shown here, and the input of the switcher each of
+            them is on. From the switcher, a Blackmagic ATEM on the hub's network, every
+            screen has its red border round the camera on air and its green one round the
+            camera on preview. Without its address Companion can tell the hub, over OSC.</p>
+          <p class="mnt-note">A foyer, say, with cameras and a switcher of its own is
+            another location. Every PC, phone and display is told once at which one it is.</p>
+          <div class="loc-tabs" id="loc-tabs"></div>
+          <div class="loc-line" id="loc-several" hidden>
+            <label><input type="checkbox" id="loc-here">This device is here</label>
+            <button class="camc-btn" id="loc-remove">Remove</button>
+          </div>
+          <label class="loc-line"><span>Name</span>
+            <input id="loc-name" type="text" maxlength="16" autocomplete="off" disabled></label>
+          <label class="loc-line"><span>Switcher's IP address</span>
+            <input id="loc-ip" type="text" inputmode="decimal" autocomplete="off"
+                   placeholder="none" disabled></label>
+          <div class="loc-cams" id="loc-cams"></div>
+          <div class="loc-line">
+            <span id="loc-state"></span>
+            <button class="camc-btn" id="loc-test" disabled>Test</button>
+          </div>
+        </div>
       </div>
     </div>
 
   </div><!-- .ext-body -->
 </div><!-- #ext-view -->
+
+<!-- The chosen camera, on air or on preview: round a whole phone screen. -->
+<div id="air-frame"></div>
 
 <script>
 // ============================================================
@@ -1097,11 +1227,11 @@ const SLOT_LA_LEFT_END       = 8;   // slot_at bit: slider parked at the left en
 const SLOT_LA_RIGHT_END      = 9;   // slot_at bit: slider parked at the right end
 // Pairing management (hub owns the mount table; these view/set/clear it)
 const CMD_GET_MOUNT_TABLE    = 0x9B;  // →hub, no payload: request a MOUNT_TABLE push
-const CMD_MOUNT_TABLE        = 0x9C;  // hub→: 30B = 5 × MAC(6); all-zero slot = unbound
+const CMD_MOUNT_TABLE        = 0x9C;  // hub→: MAC(6) per camera; all zero = unbound
 const CMD_PAIR_CONFLICT      = 0x9D;  // hub→: 13B = cam(1)+new_mac(6)+old_mac(6); cam=0 = dismiss
 const CMD_PAIR_DECIDE        = 0x9E;  // →hub: 8B = cam(1)+decision(1: 1=replace, 0=ignore)+new_mac(6)
 const CMD_PAIR_FORGET        = 0x9F;  // →hub: 1B = cam — clear (unbind) that slot
-const CMD_MOUNT_ROUTE        = 0xA0;  // hub→: 5B = per-cam 0 = direct, N = via satellite N
+const CMD_MOUNT_ROUTE        = 0xA0;  // hub→: 1B per camera: 0 = direct, N = via satellite N
 const CMD_SAT_NAMES          = 0xA4;  // hub→: SAT_SLOTS × SAT_NAME_LEN, in slot order
 const SAT_SLOTS              = 6;     // mirrors protocol.h
 const SAT_NAME_LEN           = 13;    // SAT_NAME_MAX + NUL
@@ -1117,6 +1247,8 @@ const CMD_NAMES_GET          = 0xAB;  // →hub: camera numbers, 1B each
 const CMD_NAME_SET           = 0xAC;  // →hub: {cam, slot | 0xFF, len, UTF-8} repeated
 const CMD_NAMES              = 0xAD;  // hub→: one camera's names, its own first
 const CMD_NAMES_REV          = 0xAE;  // hub→: rev(u32 BE) + named + the hub's limits
+const CMD_ON_AIR             = 0xB8;  // hub→, 9B: who says so, program(4), preview(4)
+const CMD_LOCATION           = 0xB9;  // →hub: ask, set, remove, test; hub→: one of them
 const NAMES_SLOTS            = 10;    // position names per camera
 const NAME_MAX_BYTES         = 20;    // UTF-8 bytes per name
 const NAME_SLOT_CAMERA       = 0xFF;  // NAME_SET slot: the camera's own name
@@ -1152,7 +1284,8 @@ const ORI_ZOOM_INV   = 0x08;
 const ORI_LANC_ZOOM  = 0x10;
 const ORI_TILT_INV   = 0x20;
 const ORI_LOOK_AT    = 0x40;
-const NUM_MOUNTS = 5;
+const NUM_MOUNTS = 20;      // the highest camera number
+const NUM_ROWS   = 5;       // cameras one screen shows
 // How long without a STATUS before this app calls a mount disconnected.
 // Mirrors MOUNT_PRESENCE_TIMEOUT_MS in shared/protocol.h — see the note there.
 // Was a bare 3000, written when a mount sent STATUS at 10 Hz.  It now sends on
@@ -1430,15 +1563,15 @@ class Confirmed {
 // most NAME_MAX_BYTES of UTF-8 — cut at a whole character, never through one.
 // The hub does the same to whatever it is sent; doing it here as well means
 // the name shown while the edit is in flight is the one that comes back.
-function fitName(s) {
+function fitName(s, most = NAME_MAX_BYTES) {
     let b = Array.from(new TextEncoder().encode(String(s)))
         .filter(x => x >= 0x20 && x !== 0x7F);
     let a = 0, m = b.length;
     while (a < m && b[a] === 0x20) a++;
     while (m > a && b[m - 1] === 0x20) m--;
     b = b.slice(a, m);
-    if (b.length > NAME_MAX_BYTES) {
-        let cut = NAME_MAX_BYTES;
+    if (b.length > most) {
+        let cut = most;
         while (cut > 0 && (b[cut] & 0xC0) === 0x80) cut--;   // mid-character: back off
         b = b.slice(0, cut);
         while (b.length && b[b.length - 1] === 0x20) b.pop();
@@ -1482,10 +1615,34 @@ function parseNamesRev(p) {
 }
 // END names-pure
 
-// Per-mount accent colours — match the AMOLED MOUNT_ACCENT_HEX array (bright, for arcs)
-const CAM_ACCENT = ['', '#A5D6A7', '#90CAF9', '#D4B800', '#80CBC4', '#CE93D8'];
-// Per-mount dark tile colours — match the hub display C_CAM_BG array (muted, for button fills)
-const CAM_BG     = ['', '#1B3A1D', '#1A2E45', '#332B00', '#002E2A', '#2E1040'];
+// ---- which cameras this page shows ----
+// Those of the location this device is at, one to a row ("Locations", below).  What they
+// last were is kept beside it, so that the page opens with the right ones before the hub
+// has said a word.
+const PLACE_KEY = 'pts.location';
+let myLoc     = null;                   // the location chosen on this device
+let shownRows = [1, 2, 3, 4, 5];        // 0 for an empty row
+try {
+    const k = JSON.parse(localStorage.getItem(PLACE_KEY)) || {};
+    if (Number.isInteger(k.at)) myLoc = k.at;
+    if (Array.isArray(k.cams) && k.cams.length === NUM_ROWS
+            && k.cams.every(c => Number.isInteger(c) && c >= 0 && c <= NUM_MOUNTS))
+        shownRows = k.cams;
+} catch (e) {}
+function savePlace() {
+    try { localStorage.setItem(PLACE_KEY, JSON.stringify({at: myLoc, cams: shownRows})); }
+    catch (e) {}
+}
+const shownCams = () => shownRows.filter(c => c);
+const isShown   = cam => cam > 0 && shownRows.indexOf(cam) >= 0;
+
+// A camera's colour goes by its row, so the top one is green at every location.  Bright
+// for arcs and names, as the mounts' own screens (MOUNT_ACCENT_HEX); dark for tiles, as
+// the hub's display (C_CAM_BG).
+const ROW_ACCENT = ['#A5D6A7', '#90CAF9', '#D4B800', '#80CBC4', '#CE93D8'];
+const ROW_BG     = ['#1B3A1D', '#1A2E45', '#332B00', '#002E2A', '#2E1040'];
+const camAccent  = cam => isShown(cam) ? ROW_ACCENT[shownRows.indexOf(cam)] : '#888888';
+const camBg      = cam => isShown(cam) ? ROW_BG[shownRows.indexOf(cam)]     : '#222222';
 
 let _ptPreset = 2, _szPreset = 2;
 
@@ -1600,7 +1757,7 @@ function mkStartLookAtMove(id, subjId, direction, speedPreset, repeat) {
 function mkGetConfig(id)  { return buildPkt(id, CMD_GET_CONFIG, null); }
 
 // ---- Pairing management (reads/writes the hub's mount table; nothing local) ----
-let mountTable   = [];      // 5 × [6 MAC bytes]; empty until the first MOUNT_TABLE
+let mountTable   = [];      // per camera [6 MAC bytes]; empty until the first MOUNT_TABLE
 let mountRoute = [];      // per-cam: 0 = direct, N = relayed by satellite N
 // Satellite slot -> location name, so a relayed mount reads "via Foyer" rather
 // than "via SAT 2".  The hub has broadcast these all along -- CMD_SAT_NAMES,
@@ -1626,29 +1783,341 @@ function pairDecide(cam, decision) {
 function refreshMounts() {
     const el = document.getElementById('ext-mnt-list');
     if (!el) return;
-    let h = '';
-    for (let i = 1; i <= NUM_MOUNTS; i++) {
-        const mac = macStr(mountTable[i - 1]);
-        h += '<div class="mnt-row">'
-           +   '<span class="mnt-dot" style="background:' + (CAM_ACCENT[i] || '#888') + '"></span>'
+    const row = i => {
+        const mac = macStr(mountTable[i - 1]), via = mountRoute[i - 1];
+        return '<div class="mnt-row">'
+           +   '<span class="mnt-dot" style="background:' + camAccent(i) + '"></span>'
            // The number first: pairing is about which mount is which number.
            +   '<span class="mnt-cam">CAM ' + i
            +     (camNames[i] && camNames[i].name
                     ? '<small>' + escHtml(camNames[i].name) + '</small>' : '')
            +   '</span>'
-           +   '<span class="mnt-mac' + (mac ? '' : ' un') + '">'
+           +   '<span class="mnt-mid"><span class="mnt-mac' + (mac ? '' : ' un') + '">'
            +     (mac || '— unpaired —') + '</span>'
-           +   (mountRoute[i - 1] ? '<span class="mnt-via">via '
-                                        + (satNames[mountRoute[i - 1]]
-                                           || ('SAT ' + mountRoute[i - 1]))
-                                        + '</span>' : '')
+           +     (via ? '<span class="mnt-via">via ' + escHtml(satNames[via] || 'SAT ' + via)
+                        + '</span>' : '')
+           +   '</span>'
            +   (mac ? '<button class="mnt-forget" data-cam="' + i + '">Forget</button>'
                     : '<span class="mnt-forget-sp"></span>')
            + '</div>';
+    };
+    // This location's cameras, and then every other mount the hub knows, under the
+    // location it is at.
+    let h = (locList().length > 1 ? '<p class="mnt-where">' + escHtml(locLabel(locs[shownLoc])) + '</p>' : '')
+          + shownCams().map(row).join('');
+    let more = mountTable.map((mac, i) => i + 1).filter(i => macStr(mountTable[i - 1]) && !isShown(i));
+    const group = (title, cams) => {
+        if (cams.length) h += '<p class="mnt-where">' + escHtml(title) + '</p>' + cams.map(row).join('');
+        more = more.filter(i => cams.indexOf(i) < 0);
+    };
+    locList().forEach(l => group(locLabel(l), more.filter(i => l.cams.indexOf(i) >= 0)));
+    group('At no location yet', more);
+    if (setHtml(el, h))
+        el.querySelectorAll('.mnt-forget').forEach(b =>
+            b.addEventListener('click', () => pairForget(parseInt(b.dataset.cam, 10))));
+}
+
+// ============================================================
+//  On air (red) and on preview (green)
+// ============================================================
+// The hub says it, from the switcher or from OSC: shared/on_air.h has the layouts.
+const AIR_PREVIEW = 1, AIR_PROGRAM = 2;
+const AIR_OLD_MS  = 15000;              // not heard for this long: no borders
+const AIR_ATEM    = 1, AIR_OSC = 2;     // who says so, one or more; 4 is the test
+let onAir = null;                       // {who, pgm, pvw, at}
+
+function airOf(cam) {
+    if (!onAir || !onAir.who || cam < 1 || Date.now() - onAir.at >= AIR_OLD_MS) return 0;
+    return (onAir.pgm >>> (cam - 1)) & 1 ? AIR_PROGRAM
+         : (onAir.pvw >>> (cam - 1)) & 1 ? AIR_PREVIEW : 0;
+}
+function _airMark(el, what) {
+    el.classList.toggle('on-pgm', what === AIR_PROGRAM);
+    el.classList.toggle('on-pvw', what === AIR_PREVIEW);
+}
+// data-air="N" stands for camera N.  The phone screens move the chosen camera, so
+// they have a frame round the whole of them for that one.
+function refreshAir() {
+    document.querySelectorAll('[data-air]').forEach(
+        el => _airMark(el, airOf(parseInt(el.dataset.air, 10))));
+    _airMark(document.getElementById('air-frame'), _extActive ? 0 : airOf(selCam));
+}
+setInterval(refreshAir, 1000);          // too old to be true is a change as well
+
+// ============================================================
+//  Locations: a concert hall, its foyer (shared/locations.h)
+// ============================================================
+// The hub keeps them for every screen: a name, the switcher's address, and up to five
+// cameras with the input each is on.  Which of them this device is at, it keeps itself.
+const LOC_ASK = 0, LOC_SET = 1, LOC_REMOVE = 2, LOC_TEST = 3;
+const LOC_MAX = 4, LOC_NAME_BYTES = 16, LOC_FIXED = 19;     // FIXED: settings before the name
+const ATEM_CALLING = 1, ATEM_FULL = 2, ATEM_CONNECTED = 3;  // the hub's link to the switcher
+let locs      = {};         // number -> as the hub last said it
+let shownLoc  = null;       // the one whose cameras are shown
+let _locThere = 0;          // which ones there are, bit 0 for number 0
+let _locKnown = false;      // they have all been heard, once since the page opened
+let _locTries = 0;          // questions since this connection was made
+let _locSince = 0;          // the first of them, until the hub answers
+
+const locList  = () => Object.values(locs);                 // by their numbers
+const locAll   = () => _locThere && locList().reduce((m, l) => m | 1 << l.no, 0) === _locThere;
+const locLabel = l => l.name || 'Location ' + (l.no + 1);
+
+function locParse(p) {
+    const a = 6 + p[5];                         // the settings, behind the switcher's name
+    if (p.length < 6 || p.length < a + LOC_FIXED || p[0] >= LOC_MAX) return null;
+    const words = (from, to) => new TextDecoder().decode(p.subarray(from, to));
+    const ip = Array.from(p.subarray(a, a + 4)), inputs = [];
+    for (let i = 0; i < NUM_ROWS; i++) inputs.push((p[a + 9 + 2 * i] << 8) | p[a + 10 + 2 * i]);
+    return {no: p[0], there: p[1], state: p[3], who: p[4], switcher: words(6, a),
+            ip: ip.some(b => b) ? ip.join('.') : '', cams: Array.from(p.subarray(a + 4, a + 9)),
+            inputs: inputs, name: words(a + LOC_FIXED)};
+}
+
+function locHeard(l) {
+    locs[l.no] = l;
+    _locThere = l.there;
+    _locSince = 0;
+    for (const n in locs) if (!(_locThere >> n & 1)) delete locs[n];
+    if (!locAll()) return;                      // the others are on their way
+    const gone = shownLoc !== null && !locs[shownLoc];
+    if (locs[myLoc])          shownLoc = myLoc;
+    else if (!locs[shownLoc]) shownLoc = locList()[0].no;
+    showRows(locs[shownLoc].cams);
+    refreshPlace();
+    // Several, and nobody has told this device at which one it is.  Not when a second one
+    // is set up while the page is in use: the question covers the controls.
+    const ask = !locs[myLoc] && (gone || !_locKnown);
+    if (ask || placesOpen()) openPlaces();
+    _locKnown = true;
+    if (locs[_locAdded]) { const n = _locAdded; _locAdded = null; lookAtLoc(n); }
+    else if (locs[_locLook]) fillLocBox();
+    else lookAtLoc(shownLoc);
+    if (mountsShown()) { refreshMounts(); askMoreNames(); }
+}
+
+// Asked at the start until the hub has said them all, which a hub from before the
+// locations never does, and while somebody looks at them.
+function locAsk() {
+    if (!_locSince) _locSince = Date.now();
+    _locTries++;
+    wsSend(buildPkt(HUB_SENTINEL, CMD_LOCATION, [LOC_ASK]));
+    refreshLocBox();
+}
+setInterval(() => {
+    if (mountsShown() || (_up && !locAll() && _locTries < 8)) locAsk();
+}, 2000);
+
+// ---- where this device is ----
+function chooseLoc(no) {
+    myLoc = shownLoc = no;
+    savePlace();
+    closePlaces();
+    showRows(locs[no].cams);
+    refreshPlace();
+    refreshLocBox();
+    if (mountsShown()) refreshMounts();
+}
+let _up = false;            // connected to the hub
+function refreshPlace() {
+    const l = _up && locList().length > 1 && locs[shownLoc];
+    ['p-stat', 'l-stat', 'gc-stat'].forEach(id => {
+        const el = document.getElementById(id);
+        el.textContent = !_up ? 'Reconnecting…' : l ? locLabel(l) : 'Connected to hub';
+        el.parentElement.classList.toggle('pick', !!l);
+    });
+    const b = document.getElementById('ext-place');
+    b.textContent = l ? locLabel(l) : '';
+    b.hidden = !l;
+}
+function placesOpen() { return document.getElementById('place-sheet').classList.contains('show'); }
+function openPlaces() {
+    if (locList().length < 2) { closePlaces(); return; }
+    if (!placesOpen()) letGo();             // it covers the sticks
+    const box = document.getElementById('place-list');
+    const h = locList().map(l => {
+        const cams = l.cams.filter(c => c).join(', ');
+        return '<button class="place-btn' + (l.no === myLoc ? ' on' : '') + '" data-no="' + l.no
+             + '">' + escHtml(locLabel(l))
+             + '<small>' + (cams ? 'Camera ' + cams : 'No cameras yet') + '</small></button>';
+    }).join('');
+    if (setHtml(box, h))
+        box.querySelectorAll('button').forEach(b =>
+            b.addEventListener('click', () => chooseLoc(parseInt(b.dataset.no, 10))));
+    document.getElementById('place-sheet').classList.add('show');
+}
+function closePlaces() { document.getElementById('place-sheet').classList.remove('show'); }
+
+// Everything that moves the chosen camera lets go of it, and so it stops.
+function letGo() {
+    [pHslZoom, pHslSlider, pJoy, hslZoom, hslSlider, joyRight, extPosHslZoom, extPosHslSlider,
+     extPosJoy, mvHslZoom, mvHslSlider, mvJoy].forEach(w => w && w.cancel && w.cancel());
+    _padRest = true;
+    _padDrive = false;
+    _jr.x = _jr.y = _jl.x = _jl.y = 0;
+    _stopJogLoop();
+}
+
+// Other cameras on this page: their rows, buttons and pages.  Nothing that was meant for
+// one of the old ones goes on with one of the new.
+function showRows(cams) {
+    if (String(cams) === String(shownRows)) { savePlace(); return; }
+    const stays = selCam > 0 && cams.indexOf(selCam) >= 0;
+    setUiMode('move');
+    setRunMode(false);
+    _extSetMode = _extClearMode = _extLaSetMode = false;
+    if (!stays) { letGo(); hideCalibSheet(); }
+    shownRows = cams.slice();
+    savePlace();
+    if (!stays) selCam = shownCams().find(i => camSt[i].connected) || shownCams()[0] || 0;
+    CAM_BARS.forEach(makeCamBtns);
+    buildExtPositionsTable();
+    buildExtConfig();
+    buildCamRows();
+    buildCamPicker();
+    selectCam(selCam);
+    if (!isShown(_advCam)) advSelect(selCam);
+    if (_extActive) showExtPage(_extPage);
+    if (camPanelShown()) camShowMode(_camMode);
+    askNames(shownCams());
+}
+
+// ---- the box in Config > Mounts ----
+let _locLook  = null;       // the one in the fields
+let _locAdded = null;       // one just asked for, to be shown when it is there
+let _locWrong = '';         // why what is in the fields was not sent
+
+function mountsShown() { return _extActive && _extPage === 'config' && _cfgSub === 'mounts'; }
+
+// Name, address, five cameras, five inputs.
+function locFields() {
+    return Array.from(document.querySelectorAll('#loc-name, #loc-ip, #loc-cams input'));
+}
+function buildLocBox() {
+    const box = document.getElementById('loc-cams');
+    const line = (label, most) => {
+        box.insertAdjacentHTML('beforeend', '<span>' + label + '</span>');
+        for (let i = 0; i < NUM_ROWS; i++)
+            box.insertAdjacentHTML('beforeend', '<input type="number" min="0" max="' + most
+                + '" inputmode="numeric" placeholder="none" aria-label="' + label + ', row '
+                + (i + 1) + '" disabled>');
+    };
+    box.innerHTML = '<span></span>' + ROW_ACCENT.map(c => '<b style="color:' + c + '"></b>').join('');
+    line('Camera number', NUM_MOUNTS);
+    line('On input', 99);
+    locFields().forEach(el => {
+        el.addEventListener('input',  () => { el.typing = true; });
+        el.addEventListener('change', locSend);
+    });
+    document.getElementById('loc-here').addEventListener('change', () => chooseLoc(_locLook));
+    document.getElementById('loc-remove').addEventListener('click', () => {
+        const l = locs[_locLook];
+        if (l && confirm('Remove ' + locLabel(l) + ' from the hub, for every screen?\n'
+                         + 'Its cameras stay paired, and can be put at another one.'))
+            wsSend(buildPkt(HUB_SENTINEL, CMD_LOCATION, [LOC_REMOVE, l.no]));
+    });
+    document.getElementById('loc-test').addEventListener('click',
+        () => wsSend(buildPkt(HUB_SENTINEL, CMD_LOCATION, [LOC_TEST, _locLook])));
+    refreshLocBox();
+}
+// Another one into the fields.
+function lookAtLoc(no) {
+    _locLook  = no;
+    _locWrong = '';
+    locFields().forEach(el => { el.typing = false; });
+    fillLocBox();
+    if (mountsShown()) askMoreNames();
+}
+// What the hub said, into the fields: not over one somebody is typing in, nor over one
+// whose content could not be sent.
+function fillLocBox() {
+    const l = locs[_locLook], els = locFields();
+    if (l)
+        [l.name, l.ip].concat(l.cams, l.inputs).forEach((v, i) => {
+            if (!els[i].typing) els[i].value = v || '';
+        });
+    refreshLocBox();
+}
+function addLoc() {
+    let no = 0;
+    while (locs[no]) no++;
+    _locAdded = no;
+    wsSend(buildPkt(HUB_SENTINEL, CMD_LOCATION,
+                    [LOC_SET, no].concat(locBytes({ip: '', cams: [0, 0, 0, 0, 0],
+                                                   inputs: [0, 0, 0, 0, 0], name: ''}))));
+}
+
+// Four bytes, 0.0.0.0 for an empty field, or null.
+function ipBytes(text) {
+    const t = text.trim().replace(/,/g, '.');      // a number pad may have only the comma
+    if (!t) return [0, 0, 0, 0];
+    const b = /^\d{1,3}(\.\d{1,3}){3}$/.test(t) ? t.split('.').map(Number) : [256];
+    return b.every(v => v < 256) ? b : null;
+}
+// The settings as the hub keeps them.
+function locBytes(l) {
+    const p = ipBytes(l.ip).concat(l.cams);
+    l.inputs.forEach(n => p.push(n >> 8, n & 0xFF));
+    return p.concat(fitName(l.name, LOC_NAME_BYTES));
+}
+// What the fields say goes to the hub, if it is something new.
+function locSend() {
+    const was = locs[_locLook], els = locFields();
+    if (was) {
+        const no = (el, most) => Math.max(0, Math.min(most, parseInt(el.value, 10) || 0));
+        const l = {name: els[0].value, ip: els[1].value,
+                   cams:   els.slice(2, 2 + NUM_ROWS).map(el => no(el, NUM_MOUNTS)),
+                   inputs: els.slice(2 + NUM_ROWS).map(el => no(el, 99))};
+        const twice = l.cams.find((c, i) => c && l.cams.indexOf(c) !== i);
+        _locWrong = !ipBytes(l.ip) ? 'That is not an address: four numbers with dots between them.'
+                  : twice          ? 'Camera ' + twice + ' is there twice.' : '';
+        if (!_locWrong) {
+            els.forEach(el => { el.typing = false; });
+            if (String(locBytes(l)) !== String(locBytes(was)))
+                wsSend(buildPkt(HUB_SENTINEL, CMD_LOCATION, [LOC_SET, was.no].concat(locBytes(l))));
+        }
     }
-    el.innerHTML = h;
-    el.querySelectorAll('.mnt-forget').forEach(b =>
-        b.addEventListener('click', () => pairForget(parseInt(b.dataset.cam, 10))));
+    refreshLocBox();
+}
+
+// Everything round the fields.
+function refreshLocBox() {
+    const l = locs[_locLook], all = locList(), $ = id => document.getElementById(id);
+    // A field that is left by a tap on one of these has sent its change before that tap.
+    const tab = (cls, no, text) =>
+        '<button class="' + cls + '" data-no="' + no + '">' + escHtml(text) + '</button>';
+    const tabs = all.map(o => tab(o.no === _locLook ? 'active' : '', o.no, locLabel(o))).join('')
+               + (all.length && all.length < LOC_MAX ? tab('add', -1, '+ Add') : '');
+    if (setHtml($('loc-tabs'), tabs))
+        $('loc-tabs').querySelectorAll('button').forEach(b => {
+            const no = parseInt(b.dataset.no, 10);
+            b.addEventListener('click', () => no < 0 ? addLoc() : lookAtLoc(no));
+        });
+    $('loc-several').hidden = all.length < 2;
+    $('loc-here').checked = $('loc-here').disabled = !!l && l.no === shownLoc;
+    $('loc-name').placeholder = l ? 'Location ' + (l.no + 1) : '';
+    document.querySelectorAll('#loc-cams b').forEach((b, i) => {
+        b.textContent = l && l.cams[i] ? camName(l.cams[i]) : '—';
+    });
+    locFields().forEach(el => { el.disabled = !l; });
+    $('loc-test').disabled = !l || !!(l.who & (AIR_ATEM | AIR_OSC));    // never over what really is
+
+    const [text, col] = locSays(l);
+    $('loc-state').textContent = text;
+    $('loc-state').style.color = col;
+}
+function locSays(l) {
+    const DIM = 'var(--dim)', RED = 'var(--red-lit)', GREEN = 'var(--green-lit)', AMBER = '#e0a030';
+    if (!_up) return ['No connection to the hub.', DIM];
+    if (!l) return _locSince && Date.now() - _locSince > 5000
+        ? ['The hub does not answer this. It needs newer firmware.', AMBER] : ['', DIM];
+    if (_locWrong) return [_locWrong, RED];
+    if (l.state === ATEM_CONNECTED) return ['Connected to ' + (l.switcher || 'the switcher') + '.', GREEN];
+    if (l.state === ATEM_CALLING) return ['No answer from ' + l.ip + '. The hub goes on asking.', AMBER];
+    if (l.state === ATEM_FULL)
+        return [l.ip + ' has no connection free: too many programs and panels use it at once.', RED];
+    if (l.who & AIR_OSC) return ['Told over OSC.', GREEN];
+    return ['Nobody says what is on air here: no borders.', DIM];
 }
 
 function renderConflict() {
@@ -1687,19 +2156,22 @@ function mkSetOrientation(id, oriByte, tiltDeg) {
     return buildPkt(id, CMD_SET_ORIENTATION, p);
 }
 
+// The mount's own threshold, as its CONFIG_REPORT said.  0 leaves it to the mount: that
+// report has not come yet.
+function stallThreshold(id, axis) {
+    return (axis === AXIS_SLIDER ? camSt[id].slThresh : camSt[id].zmThresh) || 0;
+}
+
 // CMD_FIND_LIMITS: 2 bytes — axis (1B) + stall threshold (1B).  Measures the
 // full travel of the axis (both ends), where Find Home only seeks the min end.
 function mkFindLimits(id, axis) {
-    const stored = axis === AXIS_SLIDER ? camSt[id].slThresh : camSt[id].zmThresh;
-    const p = new Uint8Array(2); p[0] = axis; p[1] = (stored !== null) ? stored : 80;
+    const p = new Uint8Array(2); p[0] = axis; p[1] = stallThreshold(id, axis);
     return buildPkt(id, CMD_FIND_LIMITS, p);
 }
 
 // CMD_FIND_HOME: 2 bytes — axis (1B) + stall threshold (1B)
-// Uses the stored per-mount threshold from CONFIG_REPORT; falls back to 80.
 function mkFindHome(id, axis) {
-    const stored = axis === AXIS_SLIDER ? camSt[id].slThresh : camSt[id].zmThresh;
-    const p = new Uint8Array(2); p[0] = axis; p[1] = (stored !== null) ? stored : 80;
+    const p = new Uint8Array(2); p[0] = axis; p[1] = stallThreshold(id, axis);
     return buildPkt(id, CMD_FIND_HOME, p);
 }
 
@@ -1745,7 +2217,7 @@ function clamp(v) { return Math.max(-1000, Math.min(1000, Math.round(v))); }
 // ============================================================
 //  State
 // ============================================================
-let selCam = 1;
+let selCam = shownCams()[0] || 0;
 let uiMode = 'move';  // 'move' | 'set' | 'edit' | 'clear'
 
 function makeCamState() {
@@ -1788,8 +2260,10 @@ function camHasSlider(cam) {
     return !!(camSt[cam].flags & FLAG_HAS_SLIDER);
 }
 
+// Of every camera, shown or not.  Number 0 is no camera: never connected, and what
+// selCam is at a location that has none.
 const camSt = {};
-for (let i = 1; i <= NUM_MOUNTS; i++) camSt[i] = makeCamState();
+for (let i = 0; i <= NUM_MOUNTS; i++) camSt[i] = makeCamState();
 
 const _stTime = {};
 
@@ -1808,7 +2282,7 @@ function makeCamCtl() {
     };
 }
 const camCtl = {};
-for (let i = 1; i <= NUM_MOUNTS; i++) camCtl[i] = makeCamCtl();
+for (let i = 0; i <= NUM_MOUNTS; i++) camCtl[i] = makeCamCtl();
 
 function camKnown(m) {
     const c = camCtl[m], known = Object.assign({}, c.sent);
@@ -1842,11 +2316,8 @@ function camLinkState(m) {
 // so two phones and the PC could call one shot three things.  The hub keeps
 // them now (shared/names.h) and tells every client each change.
 //
-// Keyed by camera NUMBER.  SHOWN_CAMS is what this page shows and asks the hub
-// for; names the hub sends for any other camera are kept and not drawn, so a
-// page showing a different set of cameras needs only a different list.
-const SHOWN_CAMS = [];
-for (let i = 1; i <= NUM_MOUNTS; i++) SHOWN_CAMS.push(i);
+// Keyed by camera NUMBER.  The page asks for those of the cameras it shows, and
+// keeps whatever the hub sends for any other.
 const camNames = {};            // cam -> {name, slots[]} as the hub last said
 let _namesRev = null;           // the hub's rev, from CMD_NAMES_REV
 let _namesWant = new Set();     // cameras asked for and not yet heard
@@ -1857,7 +2328,10 @@ function _namesOf(cam) {
     return camNames[cam] || (camNames[cam] = {name: '', slots: new Array(NAMES_SLOTS).fill('')});
 }
 function loadLabel(cam, slot) { const c = camNames[cam]; return (c && c.slots[slot]) || ''; }
-function camName(cam)         { const c = camNames[cam]; return (c && c.name) || ('CAM ' + cam); }
+function camName(cam) {
+    const c = camNames[cam];
+    return (c && c.name) || (cam ? 'CAM ' + cam : 'No camera');
+}
 function saveLabel(cam, slot, label) { setName(cam, slot, label); }
 function clearLabel(cam, slot)       { setName(cam, slot, ''); }
 
@@ -1874,9 +2348,15 @@ function setName(cam, slot, name) {
     namesChanged();
 }
 function askNames(cams) {
+    if (!cams.length) return;
     cams.forEach(c => _namesWant.add(c));
     _namesAskedAt = Date.now();
     wsSend(buildPkt(HUB_SENTINEL, CMD_NAMES_GET, cams));
+}
+// Config > Mounts names cameras of the other locations as well.
+function askMoreNames() {
+    const all = [].concat(...locList().map(l => l.cams), mountTable.map((m, i) => macStr(m) ? i + 1 : 0));
+    askNames(Array.from(new Set(all)).filter(c => c && !camNames[c] && !_namesWant.has(c)));
 }
 function renameCamera(cam) {
     const cur = (camNames[cam] && camNames[cam].name) || '';
@@ -1902,6 +2382,12 @@ function _takeLocalNames() {
     return out;
 }
 
+// Only if it is something new: a tap on a button that is being replaced is lost.
+function setHtml(el, h) {
+    if (el._html === h) return false;
+    el.innerHTML = el._html = h;
+    return true;
+}
 function escHtml(s) {
     return String(s).replace(/[&<>"']/g, ch =>
         ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'})[ch]);
@@ -1910,12 +2396,11 @@ function escHtml(s) {
 // Redraw every place a name shows.
 function namesChanged() {
     refreshCamBtnLabels();
-    for (let i = 1; i <= NUM_MOUNTS; i++) {
+    for (const i of shownCams())
         ['ext-pos-cam-lbl-', 'camc-nm-', 'ext-cfg-nm-'].forEach(p => {
             const el = document.getElementById(p + i);
             if (el) el.textContent = camName(i);
         });
-    }
     const pick = document.getElementById('camc-pick');
     if (pick) pick.querySelectorAll('button').forEach(b => {
         b.textContent = camName(parseInt(b.dataset.cam, 10));
@@ -1923,7 +2408,7 @@ function namesChanged() {
     refreshPosGrid();
     if (_extActive) {
         if (_extPage === 'positions') refreshExtPositions();
-        else if (_extPage === 'mounts') refreshMounts();
+        else if (mountsShown()) { refreshMounts(); refreshLocBox(); }
     }
     if (camPanelShown() && _camMode === 'adv') advRefreshLink();
 }
@@ -1936,7 +2421,7 @@ setInterval(() => {
     _flashOn = !_flashOn;
     // Repaint if any mount has an active target or a moving look-at arrow.
     let any = false;
-    for (let i = 1; i <= NUM_MOUNTS; i++) {
+    for (const i of shownCams()) {
         const la = camSt[i].laArrow;
         if (camSt[i].targetSlot >= 0 || la === 'left' || la === 'right') { any = true; break; }
     }
@@ -1955,14 +2440,18 @@ setInterval(() => {
 let ws = null;
 let _wsRetryTimer = null;
 
+// Number 0 on the wire is every mount there is.  Only the E-STOP is meant for them all;
+// selCam is 0 too, where there is no camera.
+function _forAll(buf) { return buf[3] === 0 && buf[6] !== CMD_E_STOP; }
+
 function wsSend(buf) {
-    if (ws && ws.readyState === WebSocket.OPEN) ws.send(buf.buffer);
+    if (ws && ws.readyState === WebSocket.OPEN && !_forAll(buf)) ws.send(buf.buffer);
 }
 // Jog-only variant: drop if send buffer is building up.
 // Prevents runaway bufferedAmount that causes the ESP32 to kill the connection,
 // while tolerating brief WiFi delays without dropping every packet.
 function wsSendJog(buf) {
-    if (ws && ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 512)
+    if (ws && ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 512 && !_forAll(buf))
         ws.send(buf.buffer);
 }
 
@@ -1981,7 +2470,13 @@ function wsConnect() {
         sock.binaryType = 'arraybuffer';
         // Capture `sock` (not `ws`) in each handler so a stale socket's events
         // never operate on a newer socket that has already replaced `ws`.
-        sock.onopen    = () => { if (ws === sock) { setWsSt(true); reqMountTable(); askNames(SHOWN_CAMS); } };
+        sock.onopen    = () => {
+            if (ws !== sock) return;
+            setWsSt(true);
+            locAsk();
+            reqMountTable();
+            askNames(shownCams());
+        };
         sock.onclose   = () => { if (ws === sock) { setWsSt(false); _wsScheduleRetry(); } };
         sock.onerror   = () => sock.close();   // close THIS socket, not whatever ws points to now
         sock.onmessage = e => onPkt(new Uint8Array(e.data));
@@ -2001,14 +2496,20 @@ window.addEventListener('pageshow', e => {
 });
 
 function setWsSt(ok) {
+    _up = ok;
     ['p-dot','l-dot','gc-dot','ext-ws-dot'].forEach(id => {
         const el = document.getElementById(id);
         if (el) el.className = 'ws-dot' + (ok ? ' on' : '');
     });
-    const txt = ok ? 'Connected to hub' : 'Reconnecting…';
-    ['p-stat','l-stat','gc-stat'].forEach(id => {
-        const el = document.getElementById(id); if (el) el.textContent = txt;
-    });
+    if (!ok) {
+        onAir = null;
+        locs = {};
+        _locThere = _locTries = _locSince = 0;
+        refreshAir();
+        closePlaces();
+        refreshLocBox();
+    }
+    refreshPlace();
 }
 
 function onPkt(buf) {
@@ -2135,21 +2636,22 @@ function _onOnePkt(buf, off) {
             else                                          cs.laArrow = null;
         }
 
-        refreshCamBtns();
-        if (mountId === selCam) refreshPosGrid();
-        if (_extActive) refreshExtAll();
+        if (isShown(mountId)) {
+            refreshCamBtns();
+            if (mountId === selCam) refreshPosGrid();
+            if (_extActive) refreshExtAll();
+        }
     }
 
     // The mount's answer to Set Ref.  Nothing on screen moves when a reference
     // is set, so say so.
-    if (cmd === CMD_REF_CONFIRMED && plen >= 8 && mountId >= 1 && mountId <= NUM_MOUNTS)
+    if (cmd === CMD_REF_CONFIRMED && plen >= 8 && isShown(mountId))
         toast(camName(mountId) + ': reference set');
 
     // A refusal.  NO_REF is the one with something to do about it: a look-at
     // calibration or move needs Set Ref 0/0 after every reboot or flash, and
     // refused in silence it looked like a button that did nothing (2026-10-15).
-    if (cmd === CMD_NACK && plen >= 3 && mountId >= 1 && mountId <= NUM_MOUNTS
-            && buf[off + 9] === NACK_NO_REF)
+    if (cmd === CMD_NACK && plen >= 3 && isShown(mountId) && buf[off + 9] === NACK_NO_REF)
         toast(camName(mountId) + ': Set Ref 0/0 first — a reboot or flash clears it');
 
     if (cmd === CMD_LOOK_AT_STATUS && plen >= 13 && mountId >= 1 && mountId <= NUM_MOUNTS) {
@@ -2238,9 +2740,9 @@ function _onOnePkt(buf, off) {
     }
 
     if (cmd === CMD_MOUNT_ROUTE && plen >= 5) {
-        const base = off + 7;
-        mountRoute = Array.from(buf.subarray(base, base + NUM_MOUNTS));
-        if (_extActive && _extPage === 'mounts') refreshMounts();
+        const base = off + 7;           // a hub from before camera 6 sends five
+        mountRoute = Array.from(buf.subarray(base, base + Math.min(plen, NUM_MOUNTS)));
+        if (mountsShown()) refreshMounts();
     }
 
     if (cmd === CMD_SAT_NAMES && plen >= SAT_SLOTS * SAT_NAME_LEN) {
@@ -2256,15 +2758,26 @@ function _onOnePkt(buf, off) {
             const name = new TextDecoder().decode(raw.subarray(0, end)).trim();
             if (name) satNames[i + 1] = name;
         }
-        if (_extActive && _extPage === 'mounts') refreshMounts();
+        if (mountsShown()) refreshMounts();
     }
 
     if (cmd === CMD_MOUNT_TABLE && plen >= 30) {
         const base = off + 7;
         mountTable = [];
-        for (let i = 0; i < NUM_MOUNTS; i++)
+        for (let i = 0; i < NUM_MOUNTS && (i + 1) * 6 <= plen; i++)
             mountTable.push(Array.from(buf.subarray(base + i * 6, base + i * 6 + 6)));
-        if (_extActive && _extPage === 'mounts') refreshMounts();
+        if (mountsShown()) { refreshMounts(); askMoreNames(); }
+    }
+
+    if (cmd === CMD_ON_AIR && plen >= 9) {
+        const v = new DataView(buf.buffer, buf.byteOffset + off + 7);
+        onAir = {who: v.getUint8(0), pgm: v.getUint32(1), pvw: v.getUint32(5), at: Date.now()};
+        refreshAir();
+    }
+
+    if (cmd === CMD_LOCATION) {
+        const l = locParse(buf.subarray(off + 7, off + 7 + plen));
+        if (l) locHeard(l);
     }
 
     if (cmd === CMD_PAIR_CONFLICT && plen >= 13) {
@@ -2308,7 +2821,7 @@ function _onOnePkt(buf, off) {
             c.name = r.name;
             for (let s = 0; s < NAMES_SLOTS; s++) c.slots[s] = r.slots[s] || '';
             _namesWant.delete(r.cam);
-            if (SHOWN_CAMS.indexOf(r.cam) >= 0) namesChanged();
+            if (isShown(r.cam) || mountsShown()) namesChanged();
         }
     }
 
@@ -2328,7 +2841,7 @@ function _onOnePkt(buf, off) {
         // waiting on that one would miss a change to a different camera.
         if (info && info.rev !== _namesRev) {
             _namesRev = info.rev;
-            askNames(SHOWN_CAMS);
+            askNames(shownCams());
         }
     }
 }
@@ -2369,15 +2882,26 @@ function checkPresence() {
 setInterval(checkPresence, 500);
 
 // ============================================================
-//  Cam buttons  (built once, shared between views)
+//  Cam buttons  (shared between views; built again for other cameras)
 // ============================================================
+const CAM_BARS = ['p-cam-bar', 'l-cam-bar', 'gc-cam-bar', 'ext-pos-cam-bar'];
+
+// Where the cameras would be, at a location without any.
+function noCams(box) {
+    if (!shownCams().length)
+        box.innerHTML = '<div class="cam-none">No cameras here yet. They are chosen '
+            + (document.getElementById('ext-view').contains(box) ? '' : 'in the Extended view, ')
+            + 'under Config, Mounts.</div>';
+}
+
 function makeCamBtns(containerId) {
     const bar = document.getElementById(containerId);
     bar.innerHTML = '';
-    for (let i = 1; i <= NUM_MOUNTS; i++) {
+    noCams(bar);
+    for (const i of shownCams()) {
         const btn = document.createElement('button');
         btn.className = 'cam-btn';
-        btn.dataset.cam = i;
+        btn.dataset.cam = btn.dataset.air = i;
         btn.innerHTML = `<span class="cam-nm"></span><span class="dot" id="${containerId}-dot${i}"></span>`;
         btn.querySelector('.cam-nm').textContent = camBtnLabel(i);   // text, never markup
         btn.addEventListener('click', () => {
@@ -2399,19 +2923,22 @@ function makeCamBtns(containerId) {
             // PC app's camera buttons do — a running camera's button stops it
             // even with Run disarmed, rather than selecting it.
             if (_runMode || camRunning(i)) { toggleRun(i); return; }
-            selCam = i;
-            const col = CAM_ACCENT[i];
-            document.documentElement.style.setProperty('--cam-color', col);
-            document.documentElement.style.setProperty('--cam-bg', CAM_BG[i]);
-            refreshCamBtns();
-            refreshPosGrid();
-            showSelPresets();
-            if (arcPT) arcPT.setColor(col);
-            if (arcSZ) arcSZ.setColor(col);
-            if (_extActive && _extPage === 'positions') refreshExtPositions();
+            selectCam(i);
         });
         bar.appendChild(btn);
     }
+}
+
+function selectCam(i) {
+    selCam = i;
+    document.documentElement.style.setProperty('--cam-color', camAccent(i));
+    document.documentElement.style.setProperty('--cam-bg', camBg(i));
+    refreshCamBtns();
+    refreshPosGrid();
+    showSelPresets();
+    if (arcPT) arcPT.setColor(camAccent(i));
+    if (arcSZ) arcSZ.setColor(camAccent(i));
+    if (_extActive && _extPage === 'positions') refreshExtPositions();
 }
 
 function refreshCamBtns() {
@@ -2419,8 +2946,8 @@ function refreshCamBtns() {
         const id = parseInt(btn.dataset.cam);
         btn.classList.toggle('sel', id === selCam);
     });
-    ['p-cam-bar','l-cam-bar','gc-cam-bar','ext-pos-cam-bar'].forEach(barId => {
-        for (let i = 1; i <= NUM_MOUNTS; i++) {
+    CAM_BARS.forEach(barId => {
+        for (const i of shownCams()) {
             const dot = document.getElementById(`${barId}-dot${i}`);
             if (dot) dot.className = 'dot' + (camSt[i].connected ? ' on' : '');
         }
@@ -2428,6 +2955,7 @@ function refreshCamBtns() {
     // A focus button follows the selected camera and whether its mount is up.
     refreshFocusBtns();
     refreshCamBtnLabels();
+    refreshAir();
 }
 
 // What a camera button says: its name — or, as on the PC app, "■ STOP" while
@@ -2785,7 +3313,7 @@ class ArcPreset {
         this.which  = which;
         this.mirror = mirror;
         this.preset = 0;       // off until a connected mount reports its speed
-        this.color  = CAM_ACCENT[1];
+        this.color  = camAccent(selCam);
         this._dpr   = window.devicePixelRatio || 1;
         this._w = 0; this._h = 0;
         this._R = 0; this._cx = 0; this._cy = 0;
@@ -3193,6 +3721,7 @@ function _stopJogLoop() {
 // ============================================================
 let _padRaf   = null;    // non-null while polling a connected pad
 let _padDrive = false;   // pad is commanding motion (owes a zero-stop on release)
+let _padRest  = false;   // held while other cameras came: it must come to rest first
 
 // Per-axis deadzone with edge rescaling (same shape as the on-screen sticks).
 function _padDead(v, dz) {
@@ -3222,7 +3751,9 @@ function _padPoll() {
         const zoom   = rt - lt;                          // both fully pressed = 0
         if (!camHasSlider(selCam)) slider = 0;           // this mount has no rail
 
-        if (pan || tilt || slider || zoom) {
+        const held = pan || tilt || slider || zoom;
+        if (!held) _padRest = false;
+        if (held && !_padRest) {
             _jr.x = pan;    _jr.y = tilt;
             _jl.x = slider; _jl.y = zoom;
             _padDrive = true;
@@ -3478,6 +4009,18 @@ function setExtView(on) {
         document.getElementById('ext-view').classList.remove('show');
         checkOrientation();
     }
+    refreshAir();
+}
+
+// Config's two pages: "cameras", and "mounts" with the pairing and the borders.
+let _cfgSub = 'cameras';
+function showCfgSub(sub) {
+    _cfgSub = sub;
+    document.querySelectorAll('#cfg-pages button').forEach(b =>
+        b.classList.toggle('active', b.dataset.sub === sub));
+    document.getElementById('ext-config-cams').classList.toggle('hide', sub !== 'cameras');
+    document.getElementById('cfg-mounts').classList.toggle('show', sub === 'mounts');
+    if (sub === 'mounts') { reqMountTable(); refreshMounts(); askMoreNames(); locAsk(); }
 }
 
 function showExtPage(page) {
@@ -3494,11 +4037,11 @@ function showExtPage(page) {
     else if (page === 'config') {
         // Request fresh CONFIG_REPORT from every connected mount so orientation
         // toggle chips reflect current hardware state (oriByte stays null until received).
-        for (let i = 1; i <= NUM_MOUNTS; i++)
+        for (const i of shownCams())
             if (camSt[i].connected) wsSend(mkGetConfig(i));
         refreshExtConfig();
+        showCfgSub(_cfgSub);
     }
-    else if (page === 'mounts') { reqMountTable(); refreshMounts(); }
 }
 
 // ---- Status tiles ----
@@ -3511,14 +4054,16 @@ function buildExtPositionsTable() {
     const table = document.getElementById('ext-pos-table');
     if (!table) return;
     table.innerHTML = '';
-    for (let i = 1; i <= NUM_MOUNTS; i++) {
+    noCams(table);
+    for (const i of shownCams()) {
         const row = document.createElement('div');
         row.className = 'ext-pos-row';
+        row.dataset.air = i;
         const lbl = document.createElement('div');
         lbl.className = 'ext-pos-cam-lbl';
         lbl.id = 'ext-pos-cam-lbl-' + i;
         lbl.textContent = camName(i);
-        lbl.style.color = CAM_ACCENT[i];
+        lbl.style.color = camAccent(i);
         // EDIT armed: the row's name renames the camera, like its CAM button.
         lbl.addEventListener('click', () => { if (uiMode === 'edit') renameCamera(i); });
         row.appendChild(lbl);
@@ -3671,10 +4216,10 @@ function refreshExtPositions() {
     if (clearBtn) clearBtn.classList.toggle('clear-armed', _extClearMode);
 
     // Position cells and per-row speed dials
-    for (let i = 1; i <= NUM_MOUNTS; i++) {
+    for (const i of shownCams()) {
         const cs    = camSt[i];
         const la    = camIsLookAt(i);
-        const color = CAM_ACCENT[i];
+        const color = camAccent(i);
         for (let s = 0; s < NUM_SLOTS; s++) {
             const cell = document.getElementById('ext-pcell-' + i + '-' + s);
             if (!cell) continue;
@@ -3748,8 +4293,9 @@ function buildExtConfig() {
         ['zm', 'Zoom',       GROUP_ZOOM,         1, 'spd',    'acc'   ],
     ];
 
-    for (let i = 1; i <= NUM_MOUNTS; i++) {
-        const accent = CAM_ACCENT[i];
+    noCams(container);
+    for (const i of shownCams()) {
+        const accent = camAccent(i);
         const card = document.createElement('div');
         card.className = 'ext-config-cam';
         card.style.borderLeftColor = accent;
@@ -3998,7 +4544,7 @@ function _extToggleOri(cam, mask) {
 }
 
 function refreshExtConfig() {
-    for (let i = 1; i <= NUM_MOUNTS; i++) {
+    for (const i of shownCams()) {
         const cs        = camSt[i];
         const connected = cs.connected;
         const oriKnown  = cs.oriByte !== null;
@@ -4349,10 +4895,12 @@ function _stepHtml(id, caption) {
 function buildCamRows() {
     const box = document.getElementById('camc-rows');
     box.innerHTML = '';
-    for (let m = 1; m <= NUM_MOUNTS; m++) {
+    noCams(box);
+    for (const m of shownCams()) {
         const row = document.createElement('div');
         row.className = 'camc-row';
-        row.style.setProperty('--acc', CAM_ACCENT[m]);
+        row.dataset.air = m;
+        row.style.setProperty('--acc', camAccent(m));
         row.innerHTML =
             '<div class="camc-id"><span class="camc-name" id="camc-nm-' + m + '">'
           +   escHtml(camName(m)) + '</span>'
@@ -4419,20 +4967,20 @@ function camRefreshRow(m) {
     rec.textContent = r ? 'Stop' : 'Record';
     rec.classList.toggle('rolling', !!r);
 }
-function camRefreshRows() { for (let m = 1; m <= NUM_MOUNTS; m++) camRefreshRow(m); }
+function camRefreshRows() { shownCams().forEach(camRefreshRow); }
 
 // ---- advanced: the full surface for one camera ----
 // Commands go as a control is used; there is no Apply, because with no
 // acknowledgement an Apply would offer a confidence the system cannot give.
 // Sliders send on release (the change event) while the number follows the
 // finger; a tap on the groove sends at once.
-let _advCam = 1;
+let _advCam = selCam;
 let _advTouched = {};          // control -> when the operator last moved it
 let _advIrisSeeded = false;
 let _advIrisDown = false, _advZoomDown = false;
 let _advIsoList = ISO_STEPS.slice();
 const _advFStop  = {}, _advZoomMm = {};
-for (let i = 1; i <= NUM_MOUNTS; i++) {
+for (let i = 0; i <= NUM_MOUNTS; i++) {
     _advFStop[i]  = new Confirmed(true);    // the camera reports normalised iris
     _advZoomMm[i] = new Confirmed(false);   // it never reports normalised zoom
 }
@@ -4475,19 +5023,23 @@ function _rangeFill(el) {
     el.style.setProperty('--fill', (hi > lo ? (el.value - lo) / (hi - lo) * 100 : 0) + '%');
 }
 
-function buildCamAdvanced() {
-    // Camera picker, in the same colours as the CAM buttons.
+// The camera picker, in the same colours as the CAM buttons.
+function buildCamPicker() {
     const pick = _el('camc-pick');
-    for (let m = 1; m <= NUM_MOUNTS; m++) {
+    pick.innerHTML = '';
+    for (const m of shownCams()) {
         const b = document.createElement('button');
         b.textContent = camName(m);
-        b.dataset.cam = m;
-        b.style.background = CAM_BG[m];
-        b.style.color = CAM_ACCENT[m];
+        b.dataset.cam = b.dataset.air = m;
+        b.style.background = camBg(m);
+        b.style.color = camAccent(m);
         b.addEventListener('click', () => advSelect(m));
         pick.appendChild(b);
     }
+}
 
+function buildCamAdvanced() {
+    buildCamPicker();
     advFillIso();
     const iso = _el('camc-iso');
     iso.addEventListener('change', () => {
@@ -4752,7 +5304,7 @@ function advSelect(m) {
 function advPaintPicker() {
     _el('camc-pick').querySelectorAll('button').forEach(b => {
         const m = parseInt(b.dataset.cam, 10);
-        b.style.borderColor = (m === _advCam) ? CAM_ACCENT[m] : '#333';
+        b.style.borderColor = (m === _advCam) ? camAccent(m) : '#333';
     });
 }
 const ADV_LINK_TEXT = {
@@ -4972,9 +5524,7 @@ let pJoy = null;
 let pHslSlider = null, pHslZoom = null;
 
 window.addEventListener('DOMContentLoaded', () => {
-    makeCamBtns('p-cam-bar');
-    makeCamBtns('l-cam-bar');
-    makeCamBtns('gc-cam-bar');
+    CAM_BARS.forEach(makeCamBtns);
     buildPosGrid();
     refreshPosGrid();
     refreshCamBtns();
@@ -5108,9 +5658,17 @@ window.addEventListener('DOMContentLoaded', () => {
     });
 
     // ---- Extended view: build DOM structures ----
-    makeCamBtns('ext-pos-cam-bar');
     buildExtPositionsTable();
     buildExtConfig();
+    buildLocBox();
+    document.querySelectorAll('.place').forEach(el =>
+        el.addEventListener('click', () => { if (el.classList.contains('pick')) openPlaces(); }));
+    document.getElementById('ext-place').addEventListener('click', openPlaces);
+    document.getElementById('place-sheet').addEventListener('click', e => {
+        if (e.target === e.currentTarget && locs[myLoc]) closePlaces();     // beside the card
+    });
+    document.querySelectorAll('#cfg-pages button').forEach(b =>
+        b.addEventListener('click', () => showCfgSub(b.dataset.sub)));
 
     // ---- Camera control ----
     buildCamRows();

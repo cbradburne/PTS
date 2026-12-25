@@ -1,6 +1,6 @@
 """
-Name sets — the 50 position names (10 × 5 cameras) plus the 5 camera names,
-saved as JSON files in the user's Documents folder.
+Name sets — the names of the cameras this PC shows, and of their ten positions
+each, saved as JSON files in the user's Documents folder.
 
 Since 2026-09-26 the names themselves are the HUB's, shared by every PC app
 and phone (config/name_sync.py).  What is left here:
@@ -24,6 +24,10 @@ A name set on disk:
     "cameras":   {"1": "Cam 1", ..., "5": "Cam 5"},
     "positions": {"1": {"1": "1", ..., "10": "10"}, ..., "5": {...}}
   }
+
+Only the cameras of this PC's location are in it.  The others' names are not
+this PC's to say: it may never have heard them, and a set that called them
+"Cam 7" would take their names from them where it is loaded.
 """
 from __future__ import annotations
 
@@ -33,8 +37,7 @@ from pathlib import Path
 
 log = logging.getLogger(__name__)
 
-NUM_MOUNTS    = 5
-NUM_POSITIONS = 10
+from comms.protocol import NAME_SLOT_CAMERA, NUM_MOUNTS, NUM_POSITIONS
 
 # ~/Documents/PTS — created on demand.  Kept in a PTS subfolder so the generic
 # Default.json / temp.json names don't collide with anything in Documents root.
@@ -58,12 +61,12 @@ def collect(store, config) -> dict:
     """Read the current names from the PositionStore + AppConfig into a dict."""
     return {
         "cameras": {
-            str(m): config.mount_label(m) for m in range(1, NUM_MOUNTS + 1)
+            str(m): config.mount_label(m) for m in config.cams
         },
         "positions": {
             str(m): {str(s + 1): store.get_label(m, s)
                      for s in range(NUM_POSITIONS)}
-            for m in range(1, NUM_MOUNTS + 1)
+            for m in config.cams
         },
     }
 
@@ -121,14 +124,13 @@ def save_default(store, config) -> None:
     save_to(DEFAULT_PATH, store, config)
 
 
-def entries(store, config, cams=range(1, NUM_MOUNTS + 1)) -> list[tuple]:
+def entries(store, config, cams) -> list[tuple]:
     """Every name for these cameras as (cam, slot, name) for the hub.
 
     A default goes as "" — the hub keeps no name, and every client shows its
     own default — so a camera still called "Cam 2", or a slot still called
     "3", does not become a stored name that happens to look like one.
     """
-    from comms.protocol import NAME_SLOT_CAMERA
     out = []
     for m in cams:
         lbl = config.mount(m).label.strip()
