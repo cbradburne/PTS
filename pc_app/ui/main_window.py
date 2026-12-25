@@ -42,7 +42,7 @@ from .widgets.slider_travel_anim import SliderTravelAnim
 from .dialogs.config_dialog import ConfigDialog
 from . import virtual_keyboard
 from . import ui_scale
-from .ask import message_box
+from .ask import message_box, tell
 from comms import limit_find
 from comms.bridge import Bridge
 from comms.mount_manager import MountManager
@@ -1482,7 +1482,28 @@ class MainWindow(QMainWindow):
         self._cc_dialog.raise_()
 
     def _open_cv(self) -> None:
-        from .cv_window import CVWindow
+        """What CV Track needs is looked for before any of it is loaded: pip can only
+        put it right then (cv/libraries.py)."""
+        from cv import libraries
+        ask = getattr(self, "_library_dialog", None)
+        if ask is None and not libraries.in_use() and libraries.missing():
+            from .dialogs.library_dialog import LibraryDialog
+            ask = self._library_dialog = LibraryDialog(self)
+            ask.open_cv.connect(self._show_cv)
+            ask.destroyed.connect(lambda: setattr(self, "_library_dialog", None))
+        if ask is not None:
+            ask.show()
+            ask.raise_()
+        else:
+            self._show_cv()
+
+    def _show_cv(self) -> None:
+        try:
+            from .cv_window import CVWindow
+        except ImportError as e:
+            log.error("CV Track cannot open: %s", e)
+            tell(self, "CV Track", f"CV Track cannot open on this computer: {e}")
+            return
         # Store reference — local variable would be GC'd immediately after show()
         if not hasattr(self, "_cv_window") or not self._cv_window:
             mid = self._config.cv_mount_id

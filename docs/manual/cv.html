@@ -27,15 +27,16 @@
     <strong>only in the PC app</strong> (it needs the video feed and the
     processing).</p>
 
-    <h2>Two trackers</h2>
+    <h2>What it follows</h2>
     <table>
-      <tr><th style="width:26%">Tracker</th><th>How it works</th></tr>
-      <tr><td><strong>Optical flow</strong></td><td>Click any point or object in
-      the feed to lock on. The tracker follows that patch of image frame to frame —
-      good for a specific object or a spot on a subject.</td></tr>
-      <tr><td><strong>YOLO person detection</strong></td><td>Detects people
-      automatically and follows a presenter, using the <code>ultralytics</code>
-      YOLO model. Good when you just want "keep the person in frame".</td></tr>
+      <tr><th style="width:26%">Subject</th><th>How you pick it</th></tr>
+      <tr><td><strong>A person</strong></td><td>Everybody in the picture gets a
+      numbered blue box. <strong>Click one</strong> and the camera follows that person;
+      click another to change over. A YOLO model finds the people (the library
+      <code>ultralytics</code>).</td></tr>
+      <tr><td><strong>Anything you draw round</strong></td><td>Without
+      <code>ultralytics</code> nobody is found by itself. <strong>Drag a box</strong>
+      around the subject and press <strong>Start Tracking</strong>.</td></tr>
     </table>
 
     <h2>Human + machine at once</h2>
@@ -56,21 +57,25 @@
     <ol class="steps">
       <li>Set which camera CV drives — <strong>Config → CV tracking
       mount</strong>. Its video feed needs to be reachable by the PC.</li>
-      <li>Open the <strong>CV tracking window</strong> in the PC app.</li>
-      <li>Either <strong>click a point/object</strong> to lock optical-flow
-      tracking, or enable <strong>YOLO</strong> to follow a detected person.</li>
+      <li>Press <strong>CV Track</strong> in the PC app, choose the capture device and
+      press <strong>Start Feed</strong>.</li>
+      <li><strong>Click the person</strong> it should follow. <strong>Stop
+      Tracking</strong>, or a touch of pan or tilt on the joystick, ends it.</li>
       <li>Fly the <strong>slider and zoom</strong> by hand as the shot develops —
       pan/tilt track automatically.</li>
     </ol>
 
     <h2>What you need installed</h2>
-    <p>CV needs a couple of extra Python packages on the PC (they're in the app's
-    requirements):</p>
-    <pre><code>python3 -m pip install opencv-contrib-python   # trackers
-python3 -m pip install ultralytics             # YOLO person detection</code></pre>
-    <p>The YOLO model (~6 MB) downloads automatically the first time you enable
-    person detection. Optical-flow tracking works without it. See
-    <a href="pc-app.html">PC app</a> for the full setup.</p>
+    <p><code>ultralytics</code> finds the people, and <code>opencv-contrib-python</code>
+    follows the one you click. Both come with the
+    <a href="pc-app.html">app's requirements</a>. If one is missing all the same, the app
+    says so when you press <strong>CV Track</strong>, and installs it for you. That needs
+    the internet, and so does the first <strong>Start Feed</strong>, which downloads the
+    YOLO model (~7 MB).</p>
+    <div class="note"><b>Missing, though you have installed it?</b>
+    <code>ultralytics</code> can bring along <code>opencv-python</code>, a plain OpenCV
+    that goes into the same place and cannot follow anybody. Let the app put it
+    right.</div>
 
     <div class="note"><b>The same safety net</b> CV output is just a jog stream, so
     it lives under the same dead-man as everything else: lose the PC, the video
@@ -106,11 +111,6 @@ python3 -m pip install ultralytics             # YOLO person detection</code></p
     would drift, but YOLO re-anchors the box onto a fresh detection about three
     times a second — so drift never has time to accumulate. That is what makes
     trading accuracy for speed a good deal here.</div>
-
-    <div class="tip"><b>Which tracker when</b> Use <strong>optical flow</strong> for
-    a specific object or a non-person subject, and when you want to choose exactly
-    what's tracked. Use <strong>YOLO</strong> for hands-off "follow the presenter".
-    Both leave the slider and zoom to you.</div>
 
     <p>Next, the surfaces you drive all this from — starting with the
     <a href="pc-app.html">PC app</a>.</p>

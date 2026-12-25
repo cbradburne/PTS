@@ -519,16 +519,16 @@ class TrackingLoop(QObject):
         self._target_cy  = cy
         self._target_set = True
 
-    def select_person(self, bbox: tuple[int, int, int, int]) -> None:
+    def select_person(self, bbox: tuple[int, int, int, int]) -> bool:
         """
-        Start tracking, or switch to, the person with this bbox.
+        Start tracking, or switch to, the person with this bbox.  False if that failed.
         Called when the operator clicks a detection box in the CV window.
         Switching while already tracking gives a smooth subject transition —
         the P-controller simply sees a new (large) error and ramps toward it.
         """
         frame = self._capture.get_frame()
         if frame is None:
-            return
+            return False
 
         self._frame_h, self._frame_w = frame.shape[:2]
 
@@ -577,6 +577,7 @@ class TrackingLoop(QObject):
                 self.tracking_active.emit(True)
         else:
             log.warning("Failed to initialise correlation tracker on selected person")
+        return ok
 
     def start_tracking(self, bbox: tuple[int, int, int, int]) -> bool:
         """

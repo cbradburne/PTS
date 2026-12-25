@@ -28,9 +28,9 @@
     <pre><code>cd pc_app
 python3 -m pip install -r requirements.txt
 python3 main.py</code></pre>
-    <p>Python 3.11+ is recommended. The requirements cover the core app plus CV
-    tracking (OpenCV and the YOLO model). See <a href="cv.html">CV tracking</a> for
-    the tracking-specific packages.</p>
+    <p>Python 3.11+ is recommended. The requirements cover the core app and
+    <a href="cv.html">CV tracking</a>. If CV tracking still misses a library, the app
+    says so when you press <strong>CV Track</strong> and installs it.</p>
 
     <h2 id="connecting">Connecting</h2>
     <p>Open <strong>Config → Hub Connection</strong> and pick one:</p>
@@ -84,8 +84,8 @@ python3 main.py</code></pre>
       (<a href="camera.html#grid-focus">Blackmagic camera control</a>).</li>
       <li>Run the <strong>look-at</strong> calibration wizard and moves
       (<a href="lookat.html">Look-at tracking</a>).</li>
-      <li>Open <strong>CV tracking</strong> — optical-flow or YOLO — while you ride
-      the slider and zoom (<a href="cv.html">CV tracking</a>).</li>
+      <li>Press <strong>CV Track</strong> and click the person a camera should follow,
+      while you ride the slider and zoom (<a href="cv.html">CV tracking</a>).</li>
       <li>Name cameras and positions (<a href="names.html">Camera &amp; position
       names</a>).</li>
       <li>Manage pairing in <strong>Config → Mounts</strong> — view the

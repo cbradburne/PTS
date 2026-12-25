@@ -5,7 +5,7 @@ PersonDetector  wraps YOLOv8-nano for real-time person detection — the POSE
                 model where it can load it, which also says where each
                 person's head is (head_from_keypoints), and the plain one
                 where it cannot.
-                Requires: pip install ultralytics
+                Requires ultralytics, which CV Track offers to install.
                 Downloads the nano model (~7 MB) on first use.
                 Degrades gracefully if ultralytics is not installed.
 
@@ -182,10 +182,7 @@ class PersonDetector:
                      self.model_name, self._imgsz,
                      "" if self.has_pose else " — no pose model, aiming down the box")
         except ImportError:
-            log.warning(
-                "ultralytics not installed — auto-detection unavailable.  "
-                "Run:  pip install ultralytics"
-            )
+            log.warning("ultralytics not installed — auto-detection unavailable")
         except Exception as exc:
             log.error(f"Failed to load YOLO model: {exc}")
 
@@ -273,6 +270,11 @@ _FALLBACK_ORDER = [TrackerKind.MOSSE, TrackerKind.MEDIANFLOW,
                    TrackerKind.KCF, TrackerKind.CSRT]
 
 
+def can_follow() -> bool:
+    """Whether this OpenCV has any of them.  The plain one has none."""
+    return any(_attr_exists(name) for made in _FACTORIES.values() for name, _ in made)
+
+
 def _factories_for(kind: TrackerKind) -> list:
     ordered = [kind] + [k for k in _FALLBACK_ORDER if k != kind]
     out = []
@@ -337,8 +339,7 @@ class Tracker:
             ] if _attr_exists(s)]
             log.error(
                 "All correlation tracker constructors failed. "
-                "Available cv2 tracker symbols: %s. "
-                "If empty: pip uninstall opencv-python && pip install opencv-contrib-python",
+                "Available cv2 tracker symbols: %s",
                 _available or ["(none)"],
             )
 

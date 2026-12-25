@@ -23,9 +23,9 @@ Companion, and QLab cue stacks.
   camera keeps aiming at it while the slider travels, and you can switch
   subjects mid-move from any controller
 - **CV tracking** — the PC app watches the camera's feed and drives pan/tilt
-  to keep a subject framed (optical-flow point tracking, or YOLO person
-  detection with `ultralytics`); the operator keeps manual control of slider
-  and zoom at the same time via a dedicated axis-mask jog mode
+  to keep a person framed: click one of the people it finds (YOLO, with
+  `ultralytics`); the operator keeps manual control of slider and zoom at the
+  same time via a dedicated axis-mask jog mode
 - **10 stored positions per mount** — recall from any surface at any speed
   preset; positions live on the mounts, so controllers can come and go
 - **Zero-config pairing** — no MAC addresses, no per-unit firmware builds:
@@ -131,9 +131,12 @@ needs no action. See the pairing sections in the firmware sources.
 ```sh
 cd pc_app
 python3 -m pip install -r requirements.txt
-python3 -m pip install opencv-contrib-python   # + `ultralytics` for YOLO tracking
 python3 main.py
 ```
+
+If CV tracking still misses a library after that, the app says so when you press
+**CV Track** and installs it: `ultralytics` can bring along a plain OpenCV that takes
+the place of `opencv-contrib-python`.
 
 Connects to the hub over USB serial or TCP (`Config` dialog). Includes
 joystick control, position management, look-at calibration, CV tracking, and

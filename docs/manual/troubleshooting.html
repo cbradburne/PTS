@@ -164,8 +164,12 @@
     <ul>
       <li>Set the right <strong>CV tracking mount</strong> in Config and make sure
       its <strong>video feed</strong> reaches the PC.</li>
-      <li>For person detection, install <code>ultralytics</code> — the first run
-      downloads the model (<a href="cv.html">CV tracking</a>).</li>
+      <li>People get their blue boxes, but a click on one does nothing? OpenCV has lost
+      its trackers. Update the app, start it again and press <strong>CV Track</strong>:
+      it offers to install them (<a href="cv.html">CV tracking</a>).</li>
+      <li>Nobody gets a box? The library <code>ultralytics</code> is missing, and the app
+      offers to install that too. The first start of the feed then needs the internet
+      once more, for the model.</li>
     </ul>
 
     <h3>Saturation, contrast or the colour wheels do nothing</h3>

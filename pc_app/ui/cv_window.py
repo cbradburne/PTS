@@ -15,13 +15,13 @@ Fallback workflow (ultralytics not installed)
   Steps 1–2: same.
   3. Drag a box around the subject manually.
   4. Click "Start Tracking".
-  Install ultralytics for the full detection workflow:
-      pip install ultralytics
+  CV Track offers to install it (cv/libraries.py).
 """
 from __future__ import annotations
 
 import logging
 import threading
+import time
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QComboBox, QSlider, QSizePolicy, QFrame
@@ -35,13 +35,18 @@ from PyQt6.QtGui import (
 import numpy as np
 import cv2
 
+from cv import libraries
 from cv.capture import CaptureSource
-from cv.tracker import TrackerKind, PersonDetector
+from cv.tracker import TrackerKind, PersonDetector, can_follow
 from cv.tracking_loop import TrackingLoop, HOLD_FRACTION
 from comms.mount_manager import MountManager
 from config.mount_config import AppConfig
+from ui.ask import tell
 
 log = logging.getLogger(__name__)
+
+NOBODY_FOLLOWED = ("Nobody can be followed on this computer: the library opencv-contrib-python "
+                   "is missing.  Start the app again, and CV Track offers to install it.")
 
 
 # ---------------------------------------------------------------------------
@@ -621,6 +626,12 @@ class CVWindow(QWidget):
         self._status = QLabel("")
         self._status.setStyleSheet("color:#78909C; font-size:10px;")
         layout.addWidget(self._status)
+        self._status_stays = 0.0            # until then no count of people replaces it
+        self._can_follow = can_follow()
+        if not self._can_follow:
+            warning = QLabel(NOBODY_FOLLOWED)
+            warning.setStyleSheet("color:#FFB74D; font-size:12px; font-weight:bold;")
+            layout.addWidget(warning)
 
         self._refresh_devices()
 
@@ -786,15 +797,16 @@ class CVWindow(QWidget):
         if available:
             self._target_btn.setEnabled(True)
             self._start_btn.setVisible(False)
-            self._status.setText(
-                "People detected automatically — click a person to track them.")
+            self._status.setText("People detected automatically" + self._click_one)
         else:
             self._target_btn.setEnabled(False)
             self._start_btn.setVisible(True)
             self._start_btn.setEnabled(True)
             self._status.setText(
-                "YOLO unavailable (pip install ultralytics). "
-                "Draw a box around the subject and click Start Tracking.")
+                ("The library ultralytics, which finds people, is missing.  "
+                 if libraries.PEOPLE in libraries.missing() else
+                 "Finding people did not start (the log says why).  ")
+                + "Draw a box around the subject and click Start Tracking.")
 
     # ------------------------------------------------------------------
     # Tracking
@@ -820,12 +832,24 @@ class CVWindow(QWidget):
     @pyqtSlot(tuple)
     def _on_person_clicked(self, bbox: tuple) -> None:
         """User clicked a detection box — select that person."""
-        if self._tracking_loop is None:
+        if self._tracking_loop is None or self._nobody_followed():
             return
         pg = self._pan_gain.value()  / 10.0
         tg = self._tilt_gain.value() / 10.0
         self._tracking_loop.set_gains(pg, tg)
-        self._tracking_loop.select_person(bbox)
+        if not self._tracking_loop.select_person(bbox):
+            self._status.setText("Could not start on that person: click again.")
+            self._status_stays = time.monotonic() + 4.0
+
+    @property
+    def _click_one(self) -> str:
+        return " — click one to start tracking." if self._can_follow else "."
+
+    def _nobody_followed(self) -> bool:
+        """Says so.  On the iMac a click did nothing, and nothing said why."""
+        if not self._can_follow:
+            tell(self, "CV Track", NOBODY_FOLLOWED)
+        return not self._can_follow
 
     @pyqtSlot(tuple)
     def _on_bbox_selected(self, bbox: tuple) -> None:
@@ -839,7 +863,7 @@ class CVWindow(QWidget):
         if not bbox:
             self._status.setText("Draw a box around the subject first.")
             return
-        if self._tracking_loop:
+        if self._tracking_loop and not self._nobody_followed():
             pg = self._pan_gain.value()  / 10.0
             tg = self._tilt_gain.value() / 10.0
             self._tracking_loop.set_gains(pg, tg)
@@ -899,6 +923,8 @@ class CVWindow(QWidget):
     @pyqtSlot(list)
     def _on_detections_updated(self, detections: list) -> None:
         self._video.set_detections(detections)
+        if time.monotonic() < self._status_stays:
+            return
         if self._yolo_mode and not (self._tracking_loop and
                                     self._tracking_loop.is_tracking):
             n = len(detections)
@@ -906,8 +932,7 @@ class CVWindow(QWidget):
                 self._status.setText("No people detected — waiting…")
             else:
                 word = "person" if n == 1 else "people"
-                self._status.setText(
-                    f"{n} {word} detected — click one to start tracking.")
+                self._status.setText(f"{n} {word} detected" + self._click_one)
 
     @pyqtSlot(bool)
     def _on_detector_ready(self, available: bool) -> None:

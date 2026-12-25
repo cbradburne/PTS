@@ -148,7 +148,7 @@ i_claim = src.index("single_instance.claim_or_hand_over()")
 guard = src.rfind('if __name__ == "__main__":', 0, i_claim)
 assert guard != -1 and src[guard:i_claim].count("\n") <= 3, \
     "the claim is not inside `if __name__ == \"__main__\"` — reading main.py in a test would claim"
-for later in ("RotatingFileHandler(", "import cv2", "from PyQt6.QtWidgets import QApplication",
+for later in ("RotatingFileHandler(", "libraries.load()", "from PyQt6.QtWidgets import QApplication",
               "Bridge(", "JoystickHandler("):
     assert i_claim < src.index(later), f"main.py does '{later}' before it claims: a second copy would"
 i_door = src.index("single_instance.Doorbell(")

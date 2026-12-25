@@ -274,11 +274,11 @@
     slider and zoom by hand.</p>
 
     <div class="grid c3">
-      <div class="card"><h4>Two trackers</h4>
-        <p><span class="k">optical flow · YOLO</span><br>
-        Click any point or object to lock on with optical-flow tracking, or
-        enable YOLO person detection (via <code>ultralytics</code>) to follow a
-        presenter automatically.</p></div>
+      <div class="card"><h4>Click the person</h4>
+        <p><span class="k">YOLO + OpenCV</span><br>
+        Everybody in the picture gets a numbered box. Click one and the camera
+        follows that person; click another to change over. Without YOLO you draw
+        the box yourself.</p></div>
       <div class="card"><h4>Human + machine</h4>
         <p><span class="k">axis-mask jog</span><br>
         CV commands carry a pan/tilt-only axis mask, so the vision loop and the
@@ -310,7 +310,7 @@
       <div class="card"><h4>PC app</h4>
         <p>PyQt6 dark-theme controller: game-pad jogging with expo curves,
         position grid with live borders, look-at calibration wizard, computer-vision
-        tracking (optical flow or YOLO) that drives pan/tilt while you ride the
+        tracking that drives pan/tilt to follow a person while you ride the
         slider, and connection health diagnostics.</p></div>
       <div class="card"><h4>Web app</h4>
         <p>Served from the hub's flash — join the hub's <code>PTS-</code> WiFi and

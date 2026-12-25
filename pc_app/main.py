@@ -5,14 +5,8 @@ Run with:
     python main.py
 """
 
-# python3 -m pip install -r requirements.txt
-# python3 -m pip install opencv-contrib-python
-# python3 -m pip install ultralytics
-
-# python -m pip install -r requirements.txt
-# python -m pip install opencv-contrib-python
-# python -m pip install ultralytics
-# python -m pip install --force-reinstall opencv-contrib-python
+# First:   python3 -m pip install -r requirements.txt      (Windows: python -m pip …)
+# CV Track says so if it still misses a library, and installs it: see cv/libraries.py.
 
 from __future__ import annotations
 
@@ -35,8 +29,10 @@ os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")   # no stdout banner
 # its own (motion/pad_reader.py).  cv2 used to be imported here together with
 # pygame inside an OS-level stderr quiet window, because each bundles its own
 # libSDL2 and on macOS loading both printed ~17 "Class SDLxxx is implemented in
-# both…" lines.  cv2 alone prints nothing.
-import cv2  # noqa: F401
+# both…" lines.  cv2 alone prints nothing.  It stays out while CV Track misses a library:
+# pip cannot put right what is in use.
+from cv import libraries
+libraries.load()
 
 from PyQt6.QtWidgets import QApplication
 from PyQt6.QtCore import Qt
@@ -85,6 +81,7 @@ log = logging.getLogger(__name__)
 # handler or timer otherwise aborts the whole app.  See error_hook.py.
 import error_hook
 error_hook.install()
+libraries.report()
 
 def main() -> None:
     app = QApplication(sys.argv)
