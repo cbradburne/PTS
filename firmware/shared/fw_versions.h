@@ -25,6 +25,9 @@
  */
 
 // ── hub ─────────────────────────────────────────────────────────────────────
+//   4  2026-12-25  On a computer's USB port it no longer loses part of what the PC app
+//                  sends while an update is going through. Updates over USB take a
+//                  fraction of the time, and no command given meanwhile is lost.
 //   3  2026-12-25  Home Zoom, Home Slider and Ref 0/0 in the web app: hold a camera's
 //                  button for half a second. The web app's E-STOP goes out as it is
 //                  touched, not when the finger lifts.
@@ -35,7 +38,7 @@
 //                  or over OSC. Locations: each with its own cameras, switcher and
 //                  screens. Camera numbers up to 20. The person tracker's windows come
 //                  from the switcher.
-#define FW_VERSION_HUB        3
+#define FW_VERSION_HUB        4
 
 // ── sat ─────────────────────────────────────────────────────────────────────
 //   3  2026-12-25  Home Zoom, Home Slider and Ref 0/0 in the web app: hold a camera's

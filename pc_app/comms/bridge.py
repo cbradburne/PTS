@@ -383,6 +383,12 @@ class Bridge:
     # Set to 0 to disable.  Lower it (e.g. 5) when actively reproducing a stall.
     HEALTH_LOG_INTERVAL = 30.0   # seconds
 
+    # An E-STOP goes out at once, and again after these times: nobody answers one, so
+    # one that is lost on the way, in the air for instance, would go unnoticed.  To a
+    # mount that has stopped, another one is nothing new.
+    STOP_AGAIN_S = (0.05, 0.15)
+    _stops: tuple[tuple[float, bytes], ...] = ()      # to come: when, and what
+
     @property
     def startup(self) -> StartupQuiet:
         """Which mounts are starting up (powered up or flashed), so their
@@ -395,8 +401,8 @@ class Bridge:
 
     @property
     def firmware(self) -> FirmwareWatch:
-        """Which firmware every board runs, from the health reports: Settings >
-        Firmware shows it.  Made on first use, like startup above."""
+        """Which firmware every board runs, from the health reports: Config >
+        Mounts shows it.  Made on first use, like startup above."""
         w = self.__dict__.get("_firmware")
         if w is None:
             w = self.__dict__["_firmware"] = FirmwareWatch()
@@ -626,20 +632,36 @@ class Bridge:
 
     def send_immediate(self, packet_bytes: bytes) -> bool:
         """Write directly to the transport, bypassing the queue. Use for E-STOP only.
-        True if it went out."""
-        sent_t = None
+        True if it went out; then it goes out again, see STOP_AGAIN_S."""
+        sent_t = self._write_stop(packet_bytes)
+        if sent_t is None:
+            return False
+        now = time.monotonic()
+        with self._link_lock:
+            self._stops += tuple((now + s, packet_bytes) for s in self.STOP_AGAIN_S)
+        self._tell_sent(packet_bytes, sent_t)
+        return True
+
+    def _stop_again(self) -> None:
+        """From the TX thread, every pass: the E-STOP's next time, if that has come."""
+        with self._link_lock:
+            if not self._stops or time.monotonic() < self._stops[0][0]:
+                return
+            stop, self._stops = self._stops[0][1], self._stops[1:]
+        self._write_stop(stop)
+
+    def _write_stop(self, packet_bytes: bytes) -> Optional[float]:
+        """When it went out (time.perf_counter), or None."""
         transport, lock = self._for_sending()
         with lock:
             if transport and transport.alive:
                 try:
                     transport.write(packet_bytes)
-                    sent_t = time.perf_counter()
+                    return time.perf_counter()
                 except Exception as e:
                     log.error(f"E-STOP send failed: {e}")
                     transport.mark_dead()
-        if sent_t is not None:
-            self._tell_sent(packet_bytes, sent_t)
-        return sent_t is not None
+        return None
 
     @staticmethod
     def list_ports() -> list[str]:
@@ -701,6 +723,7 @@ class Bridge:
             # What the link before has not sent was for then: a mount must not move
             # now for a button that was pressed while a write hung.
             late, self._send_queue = self._send_queue, queue.Queue()
+            self._stops = ()
             self._running = True
             self._connected = transport is not None
         if not late.empty():
@@ -855,8 +878,9 @@ class Bridge:
         link = self._link_no if link is None else link
         try:
             while self._mine(link):
+                self._stop_again()
                 try:
-                    data = self._send_queue.get(timeout=0.05)
+                    data = self._send_queue.get(timeout=0.01 if self._stops else 0.05)
                 except queue.Empty:
                     continue
                 sent_t = None

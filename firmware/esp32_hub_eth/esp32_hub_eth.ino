@@ -1688,6 +1688,7 @@ static void serial_write_frame(const uint8_t *d, uint16_t n) {
 // The library can lose the interrupt that sends the next packet, and then this
 // port never sends again: see usb_tx_guard.h.  Called on every pass of loop().
 #define SERIAL_TX_BUF 8192               // see setup()
+#define SERIAL_RX_BUF 4096
 static UsbTxGuard _usb_guard;
 static void usb_tx_guard_poll(uint32_t now) {
 #if ARDUINO_USB_MODE
@@ -4532,6 +4533,12 @@ void setup() {
     // behaviour once the buffer really is full — it just should not be full
     // during ordinary traffic.
     Serial.setTxBufferSize(SERIAL_TX_BUF);
+    // And the other way.  What the PC sends waits here until loop() reads it, in 256
+    // bytes unless told otherwise, and the library drops what does not fit without a
+    // word.  An update comes eight pieces at a time, 1,944 bytes in one go: on
+    // 2026-12-25 a quarter of them were lost, and as many of the operator's commands
+    // sent meanwhile.  This holds those eight, and a second of anything else.
+    Serial.setRxBufferSize(SERIAL_RX_BUF);
     Serial.begin(921600);
     // Make USB CDC TX non-blocking.  Default timeout is 100 ms — if the PC app
     // stops draining the port (Python thread stall, GIL contention, etc.) every

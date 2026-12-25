@@ -1,8 +1,8 @@
 {
  "hub": {
-  "version": 3,
+  "version": 4,
   "made_of": {
-   "firmware/esp32_hub_eth/esp32_hub_eth.ino": "269c09bd8c6ee0f8",
+   "firmware/esp32_hub_eth/esp32_hub_eth.ino": "0f563cd26c0b2e08",
    "firmware/shared/atem_tally.h": "fe8cb5e1192218f2",
    "firmware/shared/board_eth.h": "8b34ce0350b0ec45",
    "firmware/shared/clock_age.h": "a8a97dd0cb2dbaa1",
