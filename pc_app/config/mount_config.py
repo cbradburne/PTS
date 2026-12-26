@@ -90,6 +90,11 @@ class MountConfig:
     slider_max: Optional[int] = None
     zoom_min:   Optional[int] = None
     zoom_max:   Optional[int] = None
+    # CV Track's Speed for this camera (cv/follow_law.py): set by hand where the
+    # camera does not say what its lens is, and saved; and how much more or less
+    # than the lens gives, which is for this evening only.
+    cv_speed:   Optional[float] = None
+    cv_trim:    float = 1.0
 
 
 @dataclass
@@ -241,6 +246,7 @@ def load_config() -> AppConfig:
             mid = int(mid_str)
             if mid in cfg.mounts:
                 cfg.mounts[mid].label = md.get("label", "")
+                cfg.mounts[mid].cv_speed = md.get("cv_speed")
         return cfg
     except Exception as e:
         log.error(f"Failed to load config: {e}")
@@ -272,11 +278,11 @@ def save_config(cfg: AppConfig) -> None:
             "location":          cfg.location,
             "rows":              cfg.rows,
             "location_name":     cfg.location_name,
-            # Only the display label is app-specific; all other mount settings are in EEPROM
+            # What is this app's own; all other mount settings are in EEPROM
             "mounts": {
-                str(mid): {"mount_id": mc.mount_id, "label": mc.label}
+                str(mid): {"mount_id": mc.mount_id, "label": mc.label, "cv_speed": mc.cv_speed}
                 for mid, mc in cfg.mounts.items()
-                if mc.label or mid <= CAMS
+                if mc.label or mc.cv_speed or mid <= CAMS
             }
         }
         with open(CONFIG_FILE, "w") as f:

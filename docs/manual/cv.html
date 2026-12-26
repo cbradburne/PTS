@@ -50,7 +50,9 @@
     <figure class="shot" data-file="cv-window.png">
       <img src="../assets/img/cv-window.png" alt="The CV tracking window"
            onerror="this.closest('figure').classList.add('missing')">
-      <figcaption>The CV tracking window — live feed, lock-on target, tracker controls.</figcaption>
+      <figcaption>The CV tracking window. The green cross marks the head it follows, the
+      orange target the place it keeps it at. The camera, at 25 mm and in UHD, has set the
+      speed to 39.</figcaption>
     </figure>
 
     <h2>Using it</h2>
@@ -60,10 +62,44 @@
       <li>Press <strong>CV Track</strong> in the PC app, choose the capture device and
       press <strong>Start Feed</strong>.</li>
       <li><strong>Click the person</strong> it should follow. <strong>Stop
-      Tracking</strong>, or a touch of pan or tilt on the joystick, ends it.</li>
+      Tracking</strong>, a touch of pan or tilt on the joystick, or an E-STOP on any
+      device ends it.</li>
       <li>Fly the <strong>slider and zoom</strong> by hand as the shot develops —
       pan/tilt track automatically.</li>
     </ol>
+
+    <h2 id="speed">How fast it follows</h2>
+    <p>The further the head is from the target, the faster the camera turns: fast enough
+    to keep somebody who walks in the picture, and slower as they get back to their
+    place. <strong>Speed</strong> says how fast that is: this many degrees a second when
+    the head is at the side of the picture.</p>
+    <p>A Blackmagic camera <a href="camera.html">paired with its mount</a> sets the slider
+    itself. It reports its focal length and what it records, so Speed goes up as you zoom
+    out and down as you zoom in. It also goes down when the camera records only the middle
+    of its sensor for a closer shot, as the Pocket 4K does in windowed 1080. What it goes
+    by stands beside the slider, <em>25 mm, UHD</em> for instance.</p>
+    <ul>
+      <li><strong>Move the slider by hand</strong>, and this camera follows that much
+      faster or slower at every zoom. <strong>Auto</strong> gives it back to the lens.</li>
+      <li><strong>A camera that reports nothing</strong> has the speed you set, and the
+      app remembers it for each camera. The closer the shot, the lower it has to be. Set it
+      higher if people get near the edge before the camera catches up, and lower if it
+      swings past them.</li>
+    </ul>
+    <p><strong>Hold</strong> is the size of the dashed box round the target. The camera
+    stands still while the head is inside it. Once the head leaves it, the camera brings it
+    back to the target. At 0 it follows every movement.</p>
+    <div class="tip"><b>Somebody too quick for it?</b> CV tracking uses the mount's fastest
+    pan/tilt speed from <a href="config.html">Config</a>, whatever the speed dial says. In a
+    close shot of somebody near, what holds the mount back is how quickly it gets up to
+    speed: give that speed more <strong>acceleration</strong>.</div>
+
+    <h2>When it stops by itself</h2>
+    <p>The camera comes to rest, and the bottom of the window says why, when the person has
+    been out of sight for two seconds, when no new picture arrives, or when the camera has
+    turned a full circle without reaching them. In that last case the picture is most
+    likely another camera's: check <strong>Camera</strong> and <strong>Device</strong>.
+    Click a person to start again.</p>
 
     <h2>What you need installed</h2>
     <p><code>ultralytics</code> finds the people, and <code>opencv-contrib-python</code>
@@ -79,8 +115,10 @@
 
     <div class="note"><b>The same safety net</b> CV output is just a jog stream, so
     it lives under the same dead-man as everything else: lose the PC, the video
-    feed or the WiFi and the mount stops itself within 500 ms. An E-STOP from any
-    surface cancels it instantly.</div>
+    feed or the WiFi and the mount stops itself within 500 ms. An E-STOP on any device
+    ends the tracking too, not only that one movement, and the window says where it was
+    pressed. For an E-STOP on another device, that takes a hub with version 6 or
+    later.</div>
 
     <h2>Tuning it for your PC</h2>
     <p>CV tracking is the only part of the system that really depends on how fast

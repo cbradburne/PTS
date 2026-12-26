@@ -42,7 +42,7 @@ from .protocol import (PacketReader, Packet, Cmd, decode_health, bridge_reinits,
                        ESPNOW_TX_QUEUE_CEILING,
                        SAT_DOWNLINK_PAYLOAD_LEN, SAT_DOWNLINK_MIN_LEN,
                        decode_mount_outage, EspnowRejectCode, HEALTH_PACE_OFF,
-                       describe_cam_fail,
+                       describe_cam_fail, MC_SOURCES,
                        decode_sat_ips, decode_hub_net, HUB_NET_PAYLOAD_LEN,
                        HUB_NET_LINK_UP, HUB_NET_LINK_FULL, HUB_NET_LINK_COUNTED,
                        HUB_NET_LINK_100, HUB_NET_LINK_10, HUB_NET_TO_HUB,
@@ -1976,6 +1976,7 @@ class Bridge:
         kind 3: hub is about to AUTONOMOUSLY RESTART (wedge persisted;
                 state=wedge secs) — expect a brief disconnect + HUB REBOOTED
         kind 4: hub is about to do a MAINTENANCE restart (state=uptime hours)
+        kind 16: a stick held through an E-STOP moves nothing until it is let go
         """
         if pkt.cmd != Cmd.HUB_EVENT or len(pkt.payload) < 9:
             return
@@ -2192,6 +2193,11 @@ class Bridge:
             else:
                 what = f"verb {verb} = {value}"
             log.info("OSC CMD: cam%d %s", mount, what)
+        elif kind == 16:
+            # Somebody will wonder why their stick does nothing.  Once for each stick.
+            log.warning("E-STOP: the stick held on %s, for %s, is ignored until it has been "
+                        "let go", MC_SOURCES.get(state, "another device"),
+                        f"cam{mount}" if mount else "every mount")
         else:
             sname = self._STATE_NAMES.get(state, f"0x{state:02X}")
             log.info("HUB EVENT: mount %d ONLINE — rssi=%d dBm state=%s flags=0x%02X "

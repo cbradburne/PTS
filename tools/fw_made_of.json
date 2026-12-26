@@ -1,13 +1,14 @@
 {
  "hub": {
-  "version": 5,
+  "version": 6,
   "made_of": {
-   "firmware/esp32_hub_eth/esp32_hub_eth.ino": "0f563cd26c0b2e08",
+   "firmware/esp32_hub_eth/esp32_hub_eth.ino": "aa25817fcf05bc3e",
    "firmware/shared/atem_tally.h": "fe8cb5e1192218f2",
    "firmware/shared/board_eth.h": "8b34ce0350b0ec45",
    "firmware/shared/clock_age.h": "a8a97dd0cb2dbaa1",
    "firmware/shared/crash_report.h": "a0e4bcdf3d5c6a08",
    "firmware/shared/disp_uart.h": "1d8845325d6ad5cd",
+   "firmware/shared/estop_hold.h": "9870429990b2f5e3",
    "firmware/shared/fw_esp.h": "4c054e514be98561",
    "firmware/shared/fw_esp_update.h": "03934c7ae6583b86",
    "firmware/shared/fw_info.h": "6b05b32b28c4adb7",
@@ -15,8 +16,8 @@
    "firmware/shared/hub_name.h": "d82c0914953c6fab",
    "firmware/shared/hub_types.h": "7cfb3873160ac4c3",
    "firmware/shared/locations.h": "c4475e399534071b",
-   "firmware/shared/multicam_hold.h": "27e5449b185231dc",
-   "firmware/shared/multicam_link.h": "8a11cb120961fbb0",
+   "firmware/shared/multicam_hold.h": "3db5823c653c6d4e",
+   "firmware/shared/multicam_link.h": "2c36dd4d8b6f61f3",
    "firmware/shared/names.h": "dc595dfe7d007aba",
    "firmware/shared/net_rx_count.h": "170b700fcdb04dd7",
    "firmware/shared/on_air.h": "b0e314e3cd427d60",

@@ -354,8 +354,8 @@ def build():
         "long moves.<br/>"
         "<b>-</b> The mounts' own 500 ms dead-man is the final backstop: if the "
         "hub or PC dies mid-jog, motion stops regardless of the controller.<br/>"
-        "<b>-</b> E-STOP over OSC clears held jog streams before broadcasting "
-        "the stop.", S["body"]))
+        "<b>-</b> An E-STOP on any device ends every jog held over OSC; a button "
+        "that is still held moves the mount again only at its next press.", S["body"]))
 
     doc.build(el, onFirstPage=header_band, onLaterPages=header_band)
     print(f"wrote {OUT} ({OUT.stat().st_size // 1024} KB)")

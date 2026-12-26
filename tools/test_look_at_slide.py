@@ -184,8 +184,8 @@ class FakeCV:
     def __init__(self, log, tracking):
         self.log, self.tracking_mount_id = log, tracking
 
-    def stop_tracking(self):
-        self.log.append(("cv.stop_tracking",))
+    def stop_tracking(self, at_once=False):
+        self.log.append(("cv.stop_tracking", at_once))
         self.tracking_mount_id = 0
 
 
@@ -200,8 +200,9 @@ def pick(slot, active, cv_mount):
     return log
 
 
-assert pick(2, -1, 1) == [("cv.stop_tracking",), ("send_switch_subject", 1, 2)], \
-    f"choosing a subject while CV tracks this mount sent {pick(2, -1, 1)} — CV must stop first"
+assert pick(2, -1, 1) == [("cv.stop_tracking", True), ("send_switch_subject", 1, 2)], \
+    f"choosing a subject while CV tracks this mount sent {pick(2, -1, 1)} — CV must stop first, " \
+    "at once: slowing down first, its last jog would still be coming"
 assert pick(2, -1, 3) == [("send_switch_subject", 1, 2)], "CV on another mount was stopped"
 assert pick(2, -1, None) == [("send_switch_subject", 1, 2)], "no CV window: the switch did not go"
 assert pick(2, 2, 1) == [], "deselecting a subject stopped CV or sent a switch"
@@ -269,6 +270,7 @@ print("   the stick moving pan/tilt stops CV, then jogs; the slider stick")
 print("   alone does not                                                   OK")
 
 import ui.cv_window as cwm
+from comms.mount_manager import MountState_
 from config.mount_config import AppConfig
 
 
@@ -291,7 +293,7 @@ class FakeLoop:
         self.is_tracking = True
         self.calls = []
 
-    def stop_tracking(self):
+    def stop_tracking(self, at_once=False):
         self.calls.append("stop_tracking")
         self.is_tracking = False
 
@@ -300,8 +302,12 @@ class FakeLoop:
 
 
 class FakeMM(QObject):
+    cam_status_received = pyqtSignal(int)
+    e_stopped = pyqtSignal(int)
+    cv_track_lost = pyqtSignal(int, str)
+
     def state(self, mount_id):
-        return SimpleNamespace(active_pt_preset=2)
+        return MountState_(mount_id)
 
     def __getattr__(self, name):
         return lambda *a, **k: None

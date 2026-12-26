@@ -1796,6 +1796,10 @@ def describe_cam_param(payload: bytes) -> str:
     return f"{name} [{tname}] = {shown}"
 
 
+# Recording format (category 1, parameter 9), the fifth of its int16: flags.
+BMD_FORMAT_WINDOWED = 0x10
+
+
 def decode_cam_status(payload: bytes) -> dict:
     if len(payload) < 8:
         return {}
@@ -1809,7 +1813,12 @@ def decode_cam_status(payload: bytes) -> dict:
     if category == 1 and parameter == 9 and len(data) >= 8:
         v = [int.from_bytes(data[i:i + 2], "little", signed=True)
              for i in range(0, min(len(data), 10), 2)]
-        return {"rec_format": (v[2], v[3], v[0])}      # width, height, fps
+        out = {"rec_format": (v[2], v[3], v[0])}       # width, height, fps
+        if len(v) >= 5:
+            # A crop of the sensor, as many of its pixels as the picture has:
+            # 1080 windowed shows half of what UHD does through the same lens.
+            out["windowed"] = bool(v[4] & BMD_FORMAT_WINDOWED)
+        return out
     if category == 0 and parameter == 2 and len(data) >= 2:
         # Blackmagic sends an APEX aperture value; f-number is sqrt(2^AV).
         av = _un_fixed16(data[0:2])
@@ -2566,6 +2575,22 @@ def pkt_mc_pc_track(cam: int, on: bool) -> bytes:
     drops it, where one addressed to the camera would reach the mount and be
     refused, once a second, for as long as CV Track ran."""
     return build_packet(HUB_SENTINEL, Cmd.MC_PC_TRACK, bytes([cam & 0xFF, 1 if on else 0]))
+
+
+# The same command from the hub: CV Track has lost a camera, why, and from where.  The codes
+# are multicam_hold.h's; tools/test_cv_estop.py compares them.
+MC_PC_TRACK_LOST_LEN      = 4
+MC_WHY_ESTOP              = 6
+MC_SOURCES = {0: "the hub", 1: "the web app", 2: "the PC app", 3: "a hub display", 4: "OSC"}
+
+
+def decode_mc_pc_track_lost(payload: bytes) -> tuple[int, str] | None:
+    """(the camera CV Track has lost, how, in words), or None."""
+    if len(payload) < MC_PC_TRACK_LOST_LEN or payload[1]:
+        return None
+    cam, _, why, src = payload[:4]
+    what = "E-STOP" if why == MC_WHY_ESTOP else "somebody else's command"
+    return cam, f"{what} on {MC_SOURCES.get(src, 'another device')}"
 
 
 def pkt_names_get(cams) -> bytes:

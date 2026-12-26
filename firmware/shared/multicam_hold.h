@@ -37,6 +37,14 @@
  * in its hold box, so for a while both trackers could think the camera theirs
  * (the user's choice, 2026-12-21).
  *
+ * An E-STOP takes a camera from CV Track too, whichever device it is pressed on.
+ * It used to stop the mount and nothing else: CV Track heard nothing of it, and
+ * its next jog, 50 ms on, set the head going again (2026-12-26).  Its jogs are
+ * dropped here from the E-STOP on, those already on their way with it, and it is
+ * told (CMD_MC_PC_TRACK, the other way), again with every claim it goes on to
+ * make: until it has let the camera go, or says nothing for the lease.  An app
+ * too old to understand moves nothing either way.
+ *
  * A hub that has just started holds nothing. A moving jog for a camera nobody
  * has moved since is taken back at once: the tracker had it, and nothing can
  * have moved it while the hub was down, because every command goes through the
@@ -92,6 +100,8 @@ struct McHold {
     uint32_t told_ms[NUM_MOUNTS];
     bool     cv[NUM_MOUNTS];      // the PC app's CV Track has claimed it...
     uint32_t cv_ms[NUM_MOUNTS];   // ...and said so last at this time
+    uint8_t  cv_stop[NUM_MOUNTS]; // ...and an E-STOP has taken it back: from where,
+                                  // MC_SRC_ + 1; 0: none has
     uint16_t by[NUM_MOUNTS];      // held: which tracker's (mc_tracker())...
     uint32_t via[NUM_MOUNTS];     // ...and the WebSocket client it last spoke through
 };
@@ -146,6 +156,7 @@ enum : uint8_t {
     MC_CV_ON,         // CV Track claimed a camera the tracker did not have
     MC_CV_TOOK,       // ...one the tracker had: let go, send CMD_MC_RELEASED
     MC_CV_OFF,        // CV Track finished with it
+    MC_CV_STOPPED,    // CV Track claims one an E-STOP took from it: tell it again
 };
 
 static inline int16_t mc_clamp(int16_t v) {
@@ -268,10 +279,12 @@ static inline uint8_t mc_from_pc_track(McHold *h, uint8_t src, const uint8_t *p,
     const int i = p[0] - 1;
     if (!p[1]) {
         if (!h->cv[i]) return MC_NOTHING;
-        h->cv[i] = false;
+        h->cv[i]      = false;
+        h->cv_stop[i] = 0;
         return MC_CV_OFF;
     }
     const bool fresh = !mc_cv_has(h, i, now);
+    if (fresh) h->cv_stop[i] = 0;     // somebody has been picked since
     h->cv[i]    = true;
     h->cv_ms[i] = now;
     h->why[i]   = MC_WHY_CV;          // what a refused pick is told, and never 0 again:
@@ -282,7 +295,32 @@ static inline uint8_t mc_from_pc_track(McHold *h, uint8_t src, const uint8_t *p,
         h->told_ms[i] = now;
         return MC_CV_TOOK;
     }
-    return fresh ? MC_CV_ON : MC_NOTHING;
+    return fresh ? MC_CV_ON : h->cv_stop[i] ? MC_CV_STOPPED : MC_NOTHING;
+}
+
+// An E-STOP, from anywhere: the cameras it takes from CV Track, bit i for mount
+// i + 1, each to be said.  One of all mounts takes every one it has.
+static inline uint32_t mc_cv_estop(McHold *h, uint8_t mount_id, uint8_t cmd, uint8_t src,
+                                   uint32_t now) {
+    if (cmd != CMD_E_STOP) return 0;
+    uint32_t taken = 0;
+    for (int i = 0; i < NUM_MOUNTS; i++) {
+        if (mount_id != MOUNT_BROADCAST && mount_id != i + 1) continue;
+        if (!mc_cv_has(h, i, now) || h->cv_stop[i]) continue;
+        h->cv_stop[i] = (uint8_t)(src + 1);
+        taken |= 1UL << i;
+    }
+    return taken;
+}
+
+// Is this one of CV Track's jogs, for a camera an E-STOP has taken from it?  It
+// must not reach the mount.  They are the PC app's only jogs for pan and tilt
+// alone: its sticks jog all four axes, or while CV Track has the head the rail
+// and the zoom.
+static inline bool mc_cv_late(const McHold *h, uint8_t mount_id, uint8_t cmd,
+                              const uint8_t *p, uint16_t n, uint8_t src) {
+    return cmd == CMD_JOG && src == MC_SRC_PC && n >= MC_JOG_LEN && p[10] == MC_PAN_TILT
+        && mount_id >= 1 && mount_id <= NUM_MOUNTS && h->cv_stop[mount_id - 1];
 }
 
 // The cameras whose CV Track claim has lapsed: the PC app stopped renewing it
@@ -291,7 +329,8 @@ static inline uint32_t mc_cv_expire(McHold *h, uint32_t now) {
     uint32_t gone = 0;
     for (int i = 0; i < NUM_MOUNTS; i++)
         if (h->cv[i] && !mc_cv_has(h, i, now)) {
-            h->cv[i] = false;
+            h->cv[i]      = false;
+            h->cv_stop[i] = 0;
             gone |= 1UL << i;
         }
     return gone;

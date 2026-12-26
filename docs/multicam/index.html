@@ -76,7 +76,7 @@ select { font: inherit; font-size: 13px; color: var(--text); background: var(--b
 .tile-head { border-bottom: 1px solid var(--border); min-height: 37px; }
 .tile-foot { border-top: 1px solid var(--border); }
 .cam { background: var(--cam-bg); color: var(--cam-color); font-weight: 700;
-  border-radius: 4px; padding: 1px 8px; font-size: 13px; letter-spacing: .04em; }
+  border-radius: 4px; padding: 1px 8px; font-size: 13px; letter-spacing: .04em; white-space: nowrap; }
 .state { font-weight: 650; font-size: 13px; font-variant-numeric: tabular-nums; }
 .tile[data-state="idle"] .state { color: var(--dim); }
 .tile[data-state="following"] .state { color: var(--green-lit); }
@@ -85,12 +85,16 @@ select { font: inherit; font-size: 13px; color: var(--text); background: var(--b
 .move { font-size: 13px; color: var(--text2); }
 .move.go { color: var(--amber); }
 .move.live { color: var(--amber); font-weight: 650; }
-.speed { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text2);
-  font-variant-numeric: tabular-nums; }
-.speed input { width: 96px; accent-color: var(--blue-lit); }
-.speed output { min-width: 2.2em; font: 12px var(--mono); color: var(--text); }
+.speed { display: flex; align-items: center; gap: 8px; padding: 0 8px 8px; font-size: 13px;
+  color: var(--text2); font-variant-numeric: tabular-nums; }
+.speed label { display: contents; }
+.speed input { flex: 1; min-width: 0; height: 24px; margin: 0; accent-color: var(--blue-lit); }
+.speed output { width: 2em; text-align: right; font-weight: 650; color: var(--text); }
+.speed button { padding: 3px 10px; font-size: 13px; }
+.speed .shot { width: 9em; font-size: 12px; white-space: nowrap; }   /* fixed: the slider keeps its length */
 .count, .where { margin-left: auto; font-size: 12px; color: var(--dim);
   font-variant-numeric: tabular-nums; }
+.count { white-space: nowrap; }
 .view { position: relative; background: #000; }
 .view canvas { display: block; width: 100%; aspect-ratio: 16 / 9; cursor: crosshair; }
 .note { position: absolute; inset: 0; display: grid; place-items: center;
@@ -245,8 +249,12 @@ select { font: inherit; font-size: 13px; color: var(--text); background: var(--b
     <div class="tile-foot">
       <button type="button" data-act="follow">Follow centre</button>
       <button type="button" data-act="release">Release</button>
-      <label class="speed" hidden>Speed <input type="range" step="0.1"><output>2.0</output></label>
       <span class="where"></span>
+    </div>
+    <div class="speed" title="How fast the camera turns after somebody: this many degrees a second when their head is at the side of the picture, and less in proportion the nearer they are to the target. A camera that says what its lens is sets it by itself: slower zoomed in, faster zoomed out." hidden>
+      <label>Speed <input type="range" step="1"><output></output></label>
+      <button type="button" title="Let the camera’s lens set the speed">Auto</button>
+      <span class="shot"></span>
     </div>
   </article>
 </template>

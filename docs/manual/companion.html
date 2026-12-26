@@ -259,7 +259,11 @@
     whichever server received them. If a <em>release</em> message is lost (UDP isn't
     guaranteed), a <strong>15-second TTL</strong> stops the jog anyway — and the
     mount's own 500 ms dead-man is the final backstop. For long moves prefer
-    <code>goto</code> / <code>lookat</code>, which are position-bounded.</div>
+    <code>goto</code> / <code>lookat</code>, which are position-bounded.
+    <br><br>
+    An <strong>E-STOP on any device</strong> ends these jogs at once, not only one sent
+    over OSC (hub version 6 or later). A button that is still held moves the mount again
+    only when it is let go and pressed again.</div>
 
     <div class="note"><b>Full guide</b> There's a standalone
     <a href="../companion.md">Companion / QLab guide</a> in the repo with the same

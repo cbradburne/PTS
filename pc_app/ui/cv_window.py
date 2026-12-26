@@ -37,10 +37,12 @@ import cv2
 
 from cv import libraries
 from cv.capture import CaptureSource
+from cv.follow_law import FollowSpeed, SPEED_BY_HAND, SPEED_MAX, SPEED_MIN
 from cv.tracker import TrackerKind, PersonDetector, can_follow
 from cv.tracking_loop import TrackingLoop, HOLD_FRACTION
 from comms.mount_manager import MountManager
-from config.mount_config import AppConfig
+from comms.protocol import MOUNT_BROADCAST
+from config.mount_config import AppConfig, save_config
 from ui.ask import tell
 
 log = logging.getLogger(__name__)
@@ -434,6 +436,33 @@ class VideoLabel(QLabel):
         return None
 
 
+class _Slider(QSlider):
+    """One a finger can hit, and not moved by the mouse wheel: scrolled past, it
+    would change how the camera moves."""
+
+    def __init__(self, low: int, high: int, tip: str):
+        super().__init__(Qt.Orientation.Horizontal)
+        self.setRange(low, high)
+        self.setMinimumHeight(30)
+        self.setStyleSheet(_SLIDER_CSS)
+        self.setToolTip(tip)
+
+    def wheelEvent(self, event) -> None:
+        event.ignore()
+
+
+_SLIDER_CSS = """
+QSlider::groove:horizontal { height:8px; background:#3A3F45; border-radius:4px; }
+QSlider::sub-page:horizontal { background:#1565C0; border-radius:4px; }
+QSlider::add-page:horizontal { background:#3A3F45; border-radius:4px; }
+QSlider::handle:horizontal {
+    width:22px; height:22px; margin:-8px 0; border-radius:12px;
+    background:#E6E8EC; border:1px solid #10131a;
+}
+QSlider::handle:horizontal:pressed { background:#BBDEFB; }
+"""
+
+
 # ---------------------------------------------------------------------------
 # CVWindow
 # ---------------------------------------------------------------------------
@@ -468,6 +497,12 @@ class CVWindow(QWidget):
         self._starting = False
         self._start_cancel: threading.Event | None = None
         self._feed_opened.connect(self._on_feed_opened)
+        # Each camera's Speed (cv/follow_law.py), moved by what it says of its lens.
+        self._speeds: dict[int, FollowSpeed] = {}
+        mount_manager.cam_status_received.connect(self._on_camera_said)
+        # An E-STOP ends the tracking, pressed here or on any other device.
+        mount_manager.e_stopped.connect(self._on_e_stopped)
+        mount_manager.cv_track_lost.connect(self._on_cv_track_lost)
         self._first_frame_timer = QTimer(self)
         self._first_frame_timer.setSingleShot(True)
         self._first_frame_timer.setInterval(self.FIRST_FRAME_WAIT_MS)
@@ -531,47 +566,7 @@ class CVWindow(QWidget):
         self._feed_btn.clicked.connect(self._toggle_feed)
         ctrl.addWidget(self._feed_btn)
 
-        ctrl.addWidget(self._sep())
-
-        # Gains
-        ctrl.addWidget(QLabel("Pan:"))
-        self._pan_gain = QSlider(Qt.Orientation.Horizontal)
-        self._pan_gain.setRange(1, 100)
-        self._pan_gain.setValue(20)
-        self._pan_gain.setFixedWidth(70)
-        self._pan_gain.setToolTip("Pan tracking gain")
-        ctrl.addWidget(self._pan_gain)
-
-        ctrl.addWidget(QLabel("Tilt:"))
-        self._tilt_gain = QSlider(Qt.Orientation.Horizontal)
-        self._tilt_gain.setRange(1, 100)
-        self._tilt_gain.setValue(20)
-        self._tilt_gain.setFixedWidth(70)
-        self._tilt_gain.setToolTip("Tilt tracking gain")
-        ctrl.addWidget(self._tilt_gain)
-        # Live, so the operator can trim while tracking — up for a wide shot,
-        # down if a tight one swings past (see TRACK_SPEED_DPS).  They used to
-        # take effect only when a person was next clicked.
-        self._pan_gain.valueChanged.connect(self._apply_gains)
-        self._tilt_gain.valueChanged.connect(self._apply_gains)
-
-        # The hold box: % of the frame either side of the target.  Inside it
-        # the mount holds still; leaving it, the subject is brought back to
-        # the middle.  0 follows every movement (see HOLD_FRACTION).
-        ctrl.addWidget(QLabel("Hold:"))
-        self._hold_box = QSlider(Qt.Orientation.Horizontal)
-        self._hold_box.setRange(0, 20)
-        self._hold_box.setValue(round(HOLD_FRACTION * 100))
-        self._hold_box.setFixedWidth(70)
-        self._hold_box.setToolTip(
-            "Hold box, % of the frame either side of the target: the mount holds "
-            "still while the subject stays inside it, and brings them back to the "
-            "middle once they leave it.  0 follows every movement.")
-        ctrl.addWidget(self._hold_box)
-        self._hold_box.valueChanged.connect(self._apply_hold)
-        self._apply_hold()
-
-        ctrl.addWidget(self._sep())
+        ctrl.addStretch()
 
         # Set Target toggle (detection mode only — hidden in manual mode)
         self._target_btn = QPushButton("Set Target")
@@ -611,8 +606,6 @@ class CVWindow(QWidget):
         self._stop_btn.clicked.connect(self._stop_tracking)
         ctrl.addWidget(self._stop_btn)
 
-        ctrl.addStretch()
-
         close_btn = QPushButton("Close")
         close_btn.setFixedHeight(36)
         close_btn.setStyleSheet(
@@ -621,6 +614,7 @@ class CVWindow(QWidget):
         ctrl.addWidget(close_btn)
 
         layout.addLayout(ctrl)
+        layout.addLayout(self._speed_row())
 
         # ── Status bar ────────────────────────────────────────────────
         self._status = QLabel("")
@@ -634,6 +628,67 @@ class CVWindow(QWidget):
             layout.addWidget(warning)
 
         self._refresh_devices()
+
+    def _speed_row(self) -> QHBoxLayout:
+        """Speed, as wide as the window, and the hold box."""
+        row = QHBoxLayout()
+        row.setSpacing(8)
+
+        # deg/s for half the picture's width.  The camera's lens moves it, and
+        # the operator's hand: live, so that it can be set while somebody is
+        # followed.
+        row.addWidget(QLabel("Speed:"))
+        self._speed = _Slider(
+            round(SPEED_MIN), round(SPEED_MAX),
+            "How fast the camera turns after somebody: this many degrees a second "
+            "when their head is at the side of the picture, and less in proportion "
+            "the nearer they are to the target.  A camera that says what its lens "
+            "is sets it by itself: slower zoomed in, faster zoomed out.")
+        self._speed.setMinimumWidth(240)
+        row.addWidget(self._speed, 1)
+        self._speed_number = QLabel()
+        self._speed_number.setFixedWidth(30)
+        self._speed_number.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self._speed_number.setStyleSheet("color:#e6e8ec; font-size:14px; font-weight:600;")
+        row.addWidget(self._speed_number)
+        self._auto_btn = QPushButton("Auto")
+        self._auto_btn.setFixedHeight(30)
+        self._auto_btn.setCheckable(True)
+        self._auto_btn.setToolTip("Let the camera's lens set the speed.")
+        self._auto_btn.setStyleSheet(
+            "QPushButton { background:#2A3038; color:#e6e8ec; border:1px solid #4A5058;"
+            "  border-radius:5px; padding:0 12px; }"
+            "QPushButton:checked { background:#1565C0; color:white; border-color:#1565C0; }"
+            "QPushButton:disabled { background:#1A1A1A; color:#444; border-color:#333; }")
+        self._auto_btn.clicked.connect(self._speed_auto)
+        row.addWidget(self._auto_btn)
+        # As wide as its longest words, or the slider would change length under the
+        # operator's hand.
+        self._speed_why = QLabel("40 mm, 1080 crop, x0.88 by hand")
+        self._speed_why.setStyleSheet("color:#90A4AE;")
+        self._speed_why.setMinimumWidth(self._speed_why.sizeHint().width() + 6)
+        row.addWidget(self._speed_why)
+        self._speed.valueChanged.connect(self._on_speed_moved)
+        self._speed.sliderReleased.connect(self._keep_speed)
+        self._show_speed()
+
+        row.addWidget(self._sep())
+
+        # The hold box: % of the frame either side of the target.  Inside it
+        # the mount holds still; leaving it, the subject is brought back to
+        # the middle.  0 follows every movement (see HOLD_FRACTION).
+        row.addWidget(QLabel("Hold:"))
+        self._hold_box = _Slider(
+            0, 20,
+            "Hold box, % of the frame either side of the target: the mount holds "
+            "still while the subject stays inside it, and brings them back to the "
+            "middle once they leave it.  0 follows every movement.")
+        self._hold_box.setValue(round(HOLD_FRACTION * 100))
+        self._hold_box.setFixedWidth(110)
+        row.addWidget(self._hold_box)
+        self._hold_box.valueChanged.connect(self._apply_hold)
+        self._apply_hold()
+        return row
 
     @staticmethod
     def _sep() -> QFrame:
@@ -675,9 +730,16 @@ class CVWindow(QWidget):
             self._status.setText("No capture device detected. Connect one and click ↺.")
 
     def _on_mount_changed(self) -> None:
+        # Somebody is followed: on the other camera from now on.
+        following = self.is_tracking
+        if following:
+            self.tracking_changed.emit(self._mount_id, False)
         self._mount_id = self._mount_combo.currentData()
         if self._tracking_loop:
             self._tracking_loop.set_mount(self._mount_id)
+        if following:
+            self.tracking_changed.emit(self._mount_id, True)
+        self._show_speed()
 
     # ------------------------------------------------------------------
     # Feed
@@ -746,7 +808,8 @@ class CVWindow(QWidget):
                             detect_size=self._config.cv_detect_size,
                             detector=detector)
         loop.set_mount(self._mount_id)
-        loop.set_pt_preset_speeds(self._pt_preset_speed)
+        loop.follow = self._follow_speed()
+        loop.set_pt_presets(self._pt_presets)
         loop.set_hold(self._hold_box.value() / 100.0)
         # A target the operator set carries over to the new loop; a fresh loop
         # would otherwise aim at its default while the crosshair stayed put.
@@ -775,7 +838,6 @@ class CVWindow(QWidget):
             self._set_feed_btn("stopped")
             return
         if self._tracking_loop:
-            self._tracking_loop.stop_tracking()
             self._tracking_loop.shutdown()
             self._tracking_loop = None
         self._capture.close()
@@ -818,32 +880,81 @@ class CVWindow(QWidget):
         if self._tracking_loop is not None:
             self._tracking_loop.set_hold(f)
 
-    def _apply_gains(self) -> None:
-        if self._tracking_loop is not None:
-            self._tracking_loop.set_gains(self._pan_gain.value() / 10.0,
-                                          self._tilt_gain.value() / 10.0)
+    # ---- Speed ----
 
-    def _pt_preset_speed(self, mount_id: int, preset: int) -> tuple[float, float]:
-        """A mount's configured pan/tilt preset: (top speed deg/s, accel deg/s²)."""
-        sp = self._config.mount(mount_id).pan_tilt_presets.get(
-            preset if preset in (1, 2, 3, 4) else 2)
-        return float(sp.max_speed), float(sp.accel)
+    def _follow_speed(self) -> FollowSpeed:
+        """The Speed of the camera this window is on."""
+        follow = self._speeds.get(self._mount_id)
+        if follow is None:
+            mc = self._config.mount(self._mount_id)
+            follow = FollowSpeed(by_hand=mc.cv_speed or SPEED_BY_HAND, trim=mc.cv_trim)
+            self._speeds[self._mount_id] = follow
+        return follow
+
+    def _show_speed(self) -> None:
+        """The slider where the camera's lens, or the operator, has the speed."""
+        follow = self._follow_speed()
+        said = self._mm.state(self._mount_id).cam_adv
+        fmt = said.get("rec_format")
+        follow.see(said.get("zoom_mm"), fmt and (fmt[0], fmt[1], said.get("windowed", False)))
+        if self._tracking_loop is not None:
+            self._tracking_loop.follow = follow
+        if not self._speed.isSliderDown():          # not from under the finger
+            self._speed.blockSignals(True)
+            self._speed.setValue(round(follow.speed))
+            self._speed.blockSignals(False)
+        self._speed_number.setText(f"{follow.speed:.0f}")
+        self._speed_why.setText(follow.why)
+        self._auto_btn.setEnabled(follow.half is not None)
+        self._auto_btn.setChecked(follow.automatic)
+
+    @pyqtSlot(int)
+    def _on_camera_said(self, mount_id: int) -> None:
+        if mount_id == self._mount_id:
+            self._show_speed()
+
+    def _on_speed_moved(self, value: int) -> None:
+        self._follow_speed().set(value)
+        self._keep_speed()
+
+    def _speed_auto(self) -> None:
+        self._follow_speed().trim = 1.0
+        self._keep_speed()
+
+    def _keep_speed(self) -> None:
+        """What the operator set outlives this window; set without a lens, the app too."""
+        self._show_speed()
+        follow, mc = self._follow_speed(), self._config.mount(self._mount_id)
+        mc.cv_trim = follow.trim
+        if follow.half is None and mc.cv_speed != follow.by_hand and not self._speed.isSliderDown():
+            mc.cv_speed = follow.by_hand
+            save_config(self._config)
+
+    def _pt_presets(self, mount_id: int) -> list[tuple[float, float]]:
+        """The mount's four pan/tilt speeds, (top speed deg/s, accel deg/s²): as it
+        reports them, and until it has, as this app has them."""
+        report = self._mm.state(mount_id).last_config_report
+        if report is not None:
+            return [(float(v), float(a)) for v, a in report.pt_presets]
+        ps = self._config.mount(mount_id).pan_tilt_presets
+        return [(float(p.max_speed), float(p.accel)) for p in map(ps.get, (1, 2, 3, 4))]
 
     @pyqtSlot(tuple)
     def _on_person_clicked(self, bbox: tuple) -> None:
         """User clicked a detection box — select that person."""
         if self._tracking_loop is None or self._nobody_followed():
             return
-        pg = self._pan_gain.value()  / 10.0
-        tg = self._tilt_gain.value() / 10.0
-        self._tracking_loop.set_gains(pg, tg)
         if not self._tracking_loop.select_person(bbox):
-            self._status.setText("Could not start on that person: click again.")
-            self._status_stays = time.monotonic() + 4.0
+            self._say("Could not start on that person: click again.", 4.0)
 
     @property
     def _click_one(self) -> str:
         return " — click one to start tracking." if self._can_follow else "."
+
+    @property
+    def _start_again(self) -> str:
+        return ("Click a person to start again." if self._yolo_mode
+                else "Draw a new box to start again.")
 
     def _nobody_followed(self) -> bool:
         """Says so.  On the iMac a click did nothing, and nothing said why."""
@@ -864,9 +975,6 @@ class CVWindow(QWidget):
             self._status.setText("Draw a box around the subject first.")
             return
         if self._tracking_loop and not self._nobody_followed():
-            pg = self._pan_gain.value()  / 10.0
-            tg = self._tilt_gain.value() / 10.0
-            self._tracking_loop.set_gains(pg, tg)
             ok = self._tracking_loop.start_tracking(bbox)
             if not ok:
                 self._status.setText("Failed to initialise tracker.")
@@ -874,6 +982,30 @@ class CVWindow(QWidget):
     def _stop_tracking(self) -> None:
         if self._tracking_loop:
             self._tracking_loop.stop_tracking()
+
+    @pyqtSlot(int)
+    def _on_e_stopped(self, mount_id: int) -> None:
+        if mount_id in (MOUNT_BROADCAST, self._mount_id):
+            self._stopped_by("E-STOP")
+
+    @pyqtSlot(int, str)
+    def _on_cv_track_lost(self, camera: int, how: str) -> None:
+        if camera == self._mount_id:
+            self._stopped_by(how)
+
+    def _stopped_by(self, how: str) -> None:
+        """The mount has been stopped: so is the tracking, or its next jog would
+        set the mount going again."""
+        if not self.is_tracking:
+            return
+        log.info("CV Track: stopped following on camera %d: %s", self._mount_id, how)
+        self._tracking_loop.let_go()
+        self._say(f"Tracking stopped: {how}.  {self._start_again}")
+
+    def _say(self, text: str, secs: float = 10.0) -> None:
+        """In the status line, where no count of people replaces it for so long."""
+        self._status.setText(text)
+        self._status_stays = time.monotonic() + secs
 
     # ------------------------------------------------------------------
     # Target repositioning
@@ -938,14 +1070,9 @@ class CVWindow(QWidget):
     def _on_detector_ready(self, available: bool) -> None:
         self._configure_for_detector(available)
 
-    @pyqtSlot()
-    def _on_tracking_lost(self) -> None:
-        self._stop_btn.setEnabled(False)
-        if self._yolo_mode:
-            self._status.setText(
-                "Tracking lost — click a detected person to resume.")
-        else:
-            self._status.setText("Tracking lost. Draw a new box and restart.")
+    @pyqtSlot(str)
+    def _on_tracking_lost(self, why: str) -> None:
+        self._say(f"Tracking stopped: {why}.  {self._start_again}")
 
     @pyqtSlot(bool)
     def _on_tracking_active(self, active: bool) -> None:
@@ -968,9 +1095,9 @@ class CVWindow(QWidget):
     def tracking_mount_id(self) -> int:
         return self._mount_id if self.is_tracking else 0
 
-    def stop_tracking(self) -> None:
+    def stop_tracking(self, at_once: bool = False) -> None:
         if self._tracking_loop:
-            self._tracking_loop.stop_tracking()
+            self._tracking_loop.stop_tracking(at_once)
 
     # ------------------------------------------------------------------
     # Open / close

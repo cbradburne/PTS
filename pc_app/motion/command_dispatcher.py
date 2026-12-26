@@ -82,10 +82,14 @@ class CommandDispatcher(QObject):
 
     def send_preset_announce(self, mount_id: int) -> None:
         """Send a zero-velocity JOG so the hub display updates its speed indicators.
-        Called on preset change and on mount connect."""
+        Called on preset change and on mount connect.
+
+        While CV tracking has pan and tilt it is for the other two axes: for all
+        four it would stop the head dead, in the middle of a shot."""
         pt = self._pt_presets.get(mount_id, 2)
         sz = self._sz_presets.get(mount_id, 2)
-        self._mm.send_jog(mount_id, 0, 0, 0, 0, pt, sz)
+        self._mm.send_jog(mount_id, 0, 0, 0, 0, pt, sz,
+                          axis_mask=0x0C if mount_id in self._cv_tracking_mounts else 0x0F)
 
     def set_cv_tracking(self, mount_id: int, active: bool) -> None:
         """Notify the dispatcher that CV tracking has started or stopped on mount_id.

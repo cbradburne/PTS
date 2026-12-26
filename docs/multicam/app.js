@@ -7,13 +7,15 @@
 //
 // Opened by the hub's own page (http://<hub>/multicam), it can move the mounts:
 // link.js talks to that page, the only thing this one talks to, and drive.js
-// decides each jog. Opened any other way, it is watch only and moves nothing.
+// decides each jog, at the speed law.js works out. Opened any other way, it is
+// watch only and moves nothing.
 
 import { Config, fromFields, FIRST_CAMERAS, MAX_CAMERAS } from './layout.js';
 import { Engine } from './engine.js';
 import { Detector, MODELS, DEFAULT_MODEL } from './detect.js';
 import { keepPage, openedFromCopy } from './offline.js';
-import { Mover, blindness, GAIN_MIN, GAIN_MAX, MIN_ROUNDS_PER_S } from './drive.js';
+import { Mover, blindness, MIN_ROUNDS_PER_S } from './drive.js';
+import { SPEED_BY_HAND, SPEED_MIN, SPEED_MAX } from './law.js';
 import { Link, BEAT_MS } from './link.js';
 
 const $ = (s, el = document) => el.querySelector(s);
@@ -30,7 +32,7 @@ const FIELDS = [
 const KEY_SETTINGS = 'pts.multicam.settings';
 const KEY_CAMERA = 'pts.multicam.camera';
 const KEY_MODEL = 'pts.multicam.model';
-const KEY_SPEED = 'pts.multicam.speed';
+const KEY_SPEEDS = 'pts.multicam.speeds';     // PTS camera -> its Speed, set by hand for want of a lens
 
 const store = {
   get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
@@ -51,25 +53,26 @@ const log = msg => console.info('[multicam] ' + msg);
 const link = new Link({
   opener: window.opener,
   now: () => performance.now(),
-  onChange: () => { settle(); takeWindows(); render(); },
+  onChange: () => { mover.see(link.mounts); settle(); takeWindows(); render(); },
   onStopAll: () => { arm(false); toast('Stopped from the hub’s page: Move mounts is off'); },
   // Someone else moved the camera, so the hub let it go: so does this page.
-  onRelease: (cam, why) => {
-    mover.released(cam);
-    if (engine.release(cam, why)) toast(`PTS ${cam} released: ${why}`);
-  },
+  onRelease: (cam, why) => { mover.released(cam); giveUp(cam, why); },
   log,
 });
 const mover = new Mover({
   send: (cam, jog, pt) => link.jog(cam, jog, pt),
   take: cam => link.take(cam),
   letGo: cam => link.letGo(cam),
+  giveUp,
   log,
 });
 try {
-  const kept = JSON.parse(store.get(KEY_SPEED) || '{}');
-  for (const [cam, g] of Object.entries(kept)) mover.setGain(+cam, +g);
+  const kept = JSON.parse(store.get(KEY_SPEEDS) || '{}');
+  for (const [cam, v] of Object.entries(kept)) if (v > 0) mover.drive(+cam).follow.set(+v);
 } catch (e) { /* none kept */ }
+
+// Nobody is followed on camera cam any more, and why.
+function giveUp(cam, why) { if (engine.release(cam, why)) toast(`PTS ${cam} released: ${why}`); }
 
 const linkView = () => ({ ok: link.ok(), hub: link.hub, mounts: link.mounts });
 const hidden = () => document.visibilityState === 'hidden';
@@ -101,8 +104,11 @@ function arm(on) {
   render();
 }
 
-function saveSpeeds() {
-  store.set(KEY_SPEED, JSON.stringify(Object.fromEntries(mover.gains)));
+// A speed set by hand for want of a lens is kept; a hand on the lens's own is
+// for this visit.
+function keepSpeeds() {
+  const byHand = [...mover.drives].map(([cam, d]) => [cam, d.follow.byHand]).filter(([, v]) => v !== SPEED_BY_HAND);
+  store.set(KEY_SPEEDS, JSON.stringify(Object.fromEntries(byHand)));
 }
 
 // What this page tells the hub's page, every BEAT_MS: it is here, and what
@@ -408,6 +414,7 @@ function makeTile(cam) {
     state: $('.state', el), move: $('.move', el), count: $('.count', el),
     where: $('.where', el), release: $('[data-act="release"]', el),
     speed: $('.speed', el), speedIn: $('.speed input', el), speedOut: $('.speed output', el),
+    auto: $('.speed button', el), shot: $('.speed .shot', el),
   };
   t.ctx = t.canvas.getContext('2d');
   $('.cam', el).textContent = 'PTS ' + cam;
@@ -425,18 +432,37 @@ function makeTile(cam) {
     if (!j.ok) toast(j.message);
   });
   t.release.addEventListener('click', () => engine.release(cam));
-  t.speedIn.min = GAIN_MIN;
-  t.speedIn.max = GAIN_MAX;
-  t.speedIn.value = mover.gain(cam);
+  t.follow = mover.drive(cam).follow;
+  t.speedIn.min = SPEED_MIN;
+  t.speedIn.max = SPEED_MAX;
   t.speedIn.setAttribute('aria-label', 'PTS ' + cam + ' speed');
-  t.speedIn.addEventListener('input', () => {
-    t.speedOut.textContent = mover.setGain(cam, parseFloat(t.speedIn.value)).toFixed(1);
-  });
-  t.speedIn.addEventListener('change', () => {
-    log(`PTS ${cam}: speed ${mover.gain(cam).toFixed(1)}`);
-    saveSpeeds();
-  });
+  t.speedIn.addEventListener('pointerdown', () => { sliding = t; });
+  t.speedIn.addEventListener('input', () => { t.follow.set(+t.speedIn.value); showSpeed(t); });
+  t.speedIn.addEventListener('change', () => keepSpeed(t));
+  t.auto.addEventListener('click', () => { t.follow.trim = 1; keepSpeed(t); });
   return t;
+}
+
+// ---- each camera's Speed ----
+let sliding = null;             // the tile whose slider is under somebody's finger
+for (const ev of ['pointerup', 'pointercancel']) window.addEventListener(ev, () => { sliding = null; }, true);
+
+// The slider where the camera's lens, or the operator, has the speed: never
+// moved from under a finger.
+function showSpeed(t) {
+  const f = t.follow;
+  if (sliding !== t) t.speedIn.value = Math.round(f.speed);
+  t.speedOut.textContent = Math.round(f.speed);
+  t.auto.disabled = f.half === null;
+  t.auto.setAttribute('aria-pressed', f.automatic ? 'true' : 'false');
+  t.shot.textContent = f.shot || f.why;
+  t.shot.title = f.why;
+}
+
+function keepSpeed(t) {
+  log(`PTS ${t.cam}: speed ${Math.round(t.follow.speed)} (${t.follow.why})`);
+  keepSpeeds();
+  showSpeed(t);
 }
 
 const camState = cam => (S.cams || []).find(c => c.cam === cam);
@@ -490,10 +516,7 @@ function updateTile(t, c) {
   t.count.textContent = c.people.length === 1 ? '1 person' : c.people.length + ' people';
   t.where.textContent = 'Window ' + (c.window + 1) + (c.large ? ' · large' : ' · small') + mountNote(c.cam);
   t.speed.hidden = !link.opened;
-  if (document.activeElement !== t.speedIn) {
-    t.speedIn.value = mover.gain(c.cam);
-    t.speedOut.textContent = mover.gain(c.cam).toFixed(1);
-  }
+  showSpeed(t);
   t.release.disabled = c.state === 'idle';
   t.note.hidden = !!engine.frame;
   drawTile(t, c);

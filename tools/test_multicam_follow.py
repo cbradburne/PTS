@@ -1,9 +1,8 @@
 """Watch-only following: who each camera would follow, and whether it would move.
 
-The multicam tracker (docs/multicam/follow.js, in the browser) moves nothing
-yet.  What it shows is meant to be what the PC tracker would do with the same
-picture, so that a night of watching it says whether following five cameras
-this way can work.
+The multicam tracker (docs/multicam/follow.js, in the browser) shows what the PC
+tracker would do with the same picture, and does it while Move mounts is on
+(drive.js: tools/test_multicam_drive.py).
 
 The page's own follow.js is RUN IN NODE here, not transcribed.
 
@@ -23,10 +22,10 @@ WHAT THIS TEST IS PROTECTING.
                             time; found again before that, and it carries on
   a frozen picture          exactly the same for FROZEN_S, and the person in it
                             counts as gone since it last changed: the mount is
-                            stopped the same round (it would run on towards
-                            someone it can never reach), given up at the usual
-                            time, followed again if it moves before; two new
-                            pictures a second are enough
+                            slowed down from the same round on, to a stop (it
+                            would run on towards someone it can never reach),
+                            given up at the usual time, followed again if it
+                            moves before; two new pictures a second are enough
   hold or move              each axis for itself, as the PC tracker: hold until
                             the head leaves the box, then move until it is back
                             within the arrival margin; a hold box of 0 always
@@ -144,8 +143,8 @@ f.pickAt(TX + 200, TY + 50);
 let d = new D.Drive();
 out.frozen.rounds = [];
 for (let i = 1; i <= 24; i++) {                           // 10 rounds a second, all of them that first picture
-  const t = 100 + i / 10, st = show(f, t, true), jog = d.round(f, [5, 5], t);
-  out.frozen.rounds.push([i, ...st, Math.round(f.lostFor * 10) / 10, jog && Math.sign(jog[0]), f.moving.some(Boolean)]);
+  const t = 100 + i / 10, st = show(f, t, true), jog = d.round(f, D.DEFAULT_PT_PRESETS, t);
+  out.frozen.rounds.push([i, ...st, Math.round(f.lostFor * 10) / 10, jog && jog[0], f.moving.some(Boolean)]);
 }
 out.frozen.snap = f.snapshot().frozen;
 out.frozen.after = show(f, 103, false);                   // moving again, too late
@@ -244,18 +243,22 @@ Z = J["frozen"]
 assert J["FROZEN_S"] == 0.5 and Z["first"] == ["idle", False], (J["FROZEN_S"], Z["first"])
 for i, state, frozen, lost_for, jog, moving in Z["rounds"]:
     if i < 5:
-        assert (state, frozen, jog, moving) == ("following", False, 1, True), Z["rounds"][i - 1]
+        assert (state, frozen, moving) == ("following", False, True) and jog > 100, Z["rounds"][i - 1]
     elif i == 5:
-        assert (state, frozen, lost_for, jog, moving) == ("searching", True, 0.5, 0, False), \
-            f"the round that finds it frozen should stop the mount: {Z['rounds'][4]}"
+        assert (state, frozen, lost_for, jog, moving) == ("searching", True, 0.5, 1, False), \
+            f"the round that finds it frozen should slow the mount down: {Z['rounds'][4]}"
     else:
-        assert (state, frozen, jog, moving) == ("searching" if i < 20 else "lost", True, None, False), Z["rounds"][i - 1]
+        assert (state, frozen, moving) == ("searching" if i < 20 else "lost", True, False), Z["rounds"][i - 1]
+slowing = [jog for i, _, _, _, jog, _ in Z["rounds"] if i > 5]
+n = slowing.index(0)
+assert 0 < n < 12 and slowing == [1] * n + [0] + [None] * (len(slowing) - n - 1), \
+    f"frozen: slowed down to one stop, then nothing: {slowing}"
 assert Z["snap"] is True, "the page is not told"
 assert Z["after"] == ["lost", False], f"given up, it took whoever was there when the picture moved again: {Z['after']}"
 assert Z["back"] == [["searching", True], ["following", False], 0], f"moving again in time, it carries on: {Z['back']}"
 assert Z["slow"] == [False, "following"], f"two new pictures a second were called frozen: {Z['slow']}"
-print("   half a second of exactly the same picture: the mount stopped that round, the\n"
-      "   person given up at the usual time, followed again if it moves before; two new\n"
-      "   pictures a second are enough   OK")
+print("   half a second of exactly the same picture: the mount slowed down from that round\n"
+      "   on, to a stop, the person given up at the usual time, followed again if it moves\n"
+      "   before; two new pictures a second are enough   OK")
 
 print("\nALL CHECKS PASSED")

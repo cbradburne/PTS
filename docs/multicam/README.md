@@ -13,13 +13,13 @@ leaves the computer.
 
 ## Putting it on your own site
 
-The tracker is this folder and nothing else: the page (`index.html`,
-`app.js`, `detect.js`, `drive.js`, `engine.js`, `follow.js`, `layout.js`,
-`link.js`, `offline.js` and `sw.js`) and `vendor/`, the person detector and the runtime it runs on
-(130 MB, with their licences; `vendor/README.md` says where each file came
-from). There is no server code and no build step. Nothing in the page names a
-particular site or fetches from one, so a copy needs no site but its own. Put
-the folder on a web server and the tracker is at that address.
+The tracker is this folder and nothing else: the page (`index.html`, `app.js`,
+`detect.js`, `drive.js`, `engine.js`, `follow.js`, `law.js`, `layout.js`,
+`link.js`, `offline.js` and `sw.js`) and `vendor/`, the person detector and the
+runtime it runs on (130 MB, with their licences; `vendor/README.md` says where
+each file came from). There is no server code and no build step. Nothing in the
+page names a particular site or fetches from one, so a copy needs no site but
+its own. Put the folder on a web server and the tracker is at that address.
 
 The one rule: the page has to reach the browser over **https**, or from the
 computer it runs on (`localhost`). Browsers only let a page use a camera, the
@@ -150,16 +150,28 @@ is which camera comes from there too, with hub firmware that knows locations.
 4. The tracker says **Linked · mounts still**. Switch **Move mounts** on: each
    camera that is following someone moves, the others stay still.
 
-What a mount is sent: pan/tilt jogs, never the slider or the zoom, by the PC
-app's tracker's rules, with its numbers (`pc_app/cv/tracking_loop.py`; the
-tests fail if the two disagree). It holds while the head is inside the hold
-box; once out, it moves at a speed in proportion to how far the head is from
-the aim point, no faster than the mount's speed preset allows and slow enough
-to stop in time, until the head is back at the aim point. **Speed** on each
-tile is the PC app's CV window gain: 20 there is 2.0 here. Taking someone new
-takes the camera from a look-at subject at once, as a pick on the PC app does.
-Taken while the camera is on its way to a stored position, the tracker's first
-move ends that journey, slider and zoom included, as the joystick's does.
+What a mount is sent: pan/tilt jogs, never the slider or the zoom, by the rules
+and the numbers of the PC app's CV Track (`pc_app/cv/follow_law.py` and
+`tracking_loop.py`; the tests run the two against each other). It holds while
+the head is inside the hold box; once out, it moves at a speed in proportion to
+how far the head is from the aim point, slow enough to stop in time, until the
+head is back at the aim point. Taking someone new takes the camera from a
+look-at subject at once, as a pick on the PC app does. Taken while the camera
+is on its way to a stored position, the tracker's first move ends that journey,
+slider and zoom included, as the joystick's does.
+
+**Speed**, on each tile, is how fast that is: degrees a second for a head half
+the picture's width from the aim point. The camera sets the slider. It reports
+its focal length and what it is recording, and those say how many degrees wide
+the picture is, so the slider goes up as you zoom out and down as you zoom in,
+and a crop of the sensor (the Pocket 4K's windowed 1080) halves it. Move it by
+hand and that camera stays as much faster or slower through every zoom;
+**Auto** gives it back to the lens. A camera that reports nothing has the
+slider where you put it, and this browser remembers that: higher if people get
+near the edge before the camera catches up, lower if it swings past them. The
+speed dials do not matter to the tracker: it uses the mount's fastest pan/tilt
+speed, as set in Config. (The lens and the format need hub version 6. With an
+older hub, set the slider by hand.)
 
 **Who has the camera.** The hub moves a camera for the tracker only while it
 holds it for it: from the moment someone picks a person on that camera (or
@@ -171,9 +183,7 @@ slide; a run started or stopped; E-STOP; homing. The tracker's tile then says
 **Released** and why, "sent to a position from the web app" say, and nothing
 more of the tracker's reaches that mount until someone picks a person on it
 again. Changing its speed, storing a position, a camera setting: none of these
-takes it back. Each move is worked out for the speed preset the mount is on and
-runs at that one, so when someone changes the preset the head goes on at the
-speed it had, and the tracker works with the new one within about a second.
+takes it back.
 
 **Two trackers at once**, in two windows or on two computers, each opened from
 a hub's page of its own: a camera belongs to the one that took it. The other's
@@ -197,13 +207,17 @@ it last.
 
 What stops it: **Release**, **Release all**, **Move mounts** off, **Esc**,
 **Stop all** on the hub's page; someone else moving the camera; the person lost
-for 0.35 s, or their window's picture frozen for half a second; no picture
-arriving from the capture device; another picture chosen; fewer than 4
-detection rounds a second, too few to steer by (the badge at the top says so,
-and moves start again when there are enough); the tracker's window hidden
-(covered, minimised), until it is in view again; the hub's page not answering
-for a second; either page closing. A move that takes more than a quarter of a
-second to get from the tracker to the hub's page (the computer stalled) is
+for 0.35 s, or their window's picture frozen for half a second; the mount
+having turned right round, or tilted 120 degrees, without getting to the
+person, who is most likely in another camera's window; no picture arriving from
+the capture device; another picture chosen; fewer than 4 detection rounds a
+second, too few to steer by (the badge at the top says so, and moves start
+again when there are enough); the tracker's window hidden (covered, minimised),
+until it is in view again; the hub's page not answering for a second; either
+page closing. **Move mounts** off, **Esc**, **Stop all** and closing a page
+stop the mounts at once; when a person is released or lost they slow down
+first, so that the picture does not jolt. A move that takes more than a quarter
+of a second to get from the tracker to the hub's page (the computer stalled) is
 dropped, not sent late; a stop is sent however late. And whatever happens to
 the pages, the computer or the network, a mount stops by itself half a second
 after the last move it was sent.
@@ -282,9 +296,9 @@ The tests run the page's own JavaScript in node:
 tools/run_tests.sh multicam
 ```
 
-`layout.js` is the multiview map, `follow.js` the follower, `drive.js` what
-each mount is sent, `link.js` the link to the hub's page, `detect.js` the head
-rule, packing and the detector, `engine.js` the rounds, `app.js` the page,
-`offline.js` and `sw.js` the offline copy. The hub's page is
-`firmware/shared/multicam_link.h` in the PTS repository, and which cameras
-the hub holds for the tracker `firmware/shared/multicam_hold.h`.
+`layout.js` is the multiview map, `follow.js` the follower, `law.js` how fast
+to turn, `drive.js` what each mount is sent, `link.js` the link to the hub's
+page, `detect.js` the head rule, packing and the detector, `engine.js` the
+rounds, `app.js` the page, `offline.js` and `sw.js` the offline copy. The hub's
+page is `firmware/shared/multicam_link.h` in the PTS repository, and which
+cameras the hub holds for the tracker `firmware/shared/multicam_hold.h`.

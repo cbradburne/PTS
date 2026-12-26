@@ -12,8 +12,9 @@ page the hub serves does.
 
 Also checked, because each would fail silently on the rig:
   - the hub forwards to WebSocket clients exactly the camera parameters the web
-    app decodes — a parameter it filters out would just never appear on the
-    phone, and one it forwards for nothing is radio time for nothing;
+    app decodes, and those the hub's page for the multicam tracker does — a
+    parameter it filters out would just never appear on the phone, and one it
+    forwards for nothing is radio time for nothing;
   - the web app reads the health flags at the byte protocol.py packs them at;
   - the colour wheel's puck, ring and drag agree about which way hue goes.
 
@@ -382,11 +383,14 @@ print(f"   {len(SCRIPTS)} readout histories agree step by step with _Confirmed")
 
 # ---- 4. the hub forwards exactly what the phone reads ------------------------
 decodes = {tuple(p) for p in J["decodes"]}
-missing = decodes - HUB_PARAMS
-extra = HUB_PARAMS - decodes
-assert not missing, f"the web app shows {sorted(missing)} but the hub never forwards them"
-assert not extra, f"the hub forwards {sorted(extra)} to phones, which decode none of it"
-print(f"\n4. the hub's {len(HUB_PARAMS)} forwarded parameters are exactly the "
-      f"ones the web app decodes   OK")
+LINK = (REPO / "firmware/shared/multicam_link.h").read_text()       # the page that opens the tracker
+tracker = {(int(a), int(b)) for a, b in re.findall(r"p\[4\] === (\d+) && p\[5\] === (\d+)", LINK)}
+assert tracker == {(0, 7), (1, 9)}, f"the lens and the recording format, for the tracker's speed: {sorted(tracker)}"
+missing = (decodes | tracker) - HUB_PARAMS
+extra = HUB_PARAMS - decodes - tracker
+assert not missing, f"the web app, or the tracker's page, uses {sorted(missing)} but the hub never forwards them"
+assert not extra, f"the hub forwards {sorted(extra)} to browsers, which decode none of it"
+print(f"\n4. the hub's {len(HUB_PARAMS)} forwarded parameters are exactly the ones the web app decodes,\n"
+      f"   and the {len(tracker)} the multicam tracker goes by   OK")
 
 print("\nALL CHECKS PASSED")

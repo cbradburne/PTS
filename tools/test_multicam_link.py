@@ -18,9 +18,13 @@ WHAT THIS TEST IS PROTECTING.
                            comms/protocol.py builds them, which the hub turns
                            into the PC tracker's CMD_JOG; each ends with the
                            number the page picked when it opened, so the hub can
-                           tell two apart; it asks each mount for
-                           its presets once (GET_CONFIG) and reads them from its
-                           CONFIG_REPORT
+                           tell two apart; it asks each mount for its speeds
+                           (GET_CONFIG) until it has said, once a connection after
+                           that, and reads them from its CONFIG_REPORT
+  what the cameras say     each camera's focal length and recording format, a crop
+                           of the sensor or not, read as the PC app reads them and
+                           told to the tracker, whose speed goes by them; nothing
+                           made up for a camera that says nothing
   told when it is let go   the hub's CMD_MC_RELEASED reaches the tracker as a
                            release, with the hub's reason and where the move
                            came from in words; the hub's page says it once; one
@@ -81,7 +85,8 @@ import tempfile
 REPO = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "pc_app"))
 from comms import locations as LOC                 # noqa: E402
-from comms.protocol import HUB_SENTINEL, NUM_MOUNTS, build_packet, Cmd      # noqa: E402
+from comms.protocol import (BMD_FORMAT_WINDOWED, HUB_SENTINEL, NUM_MOUNTS, Cmd,  # noqa: E402
+                            build_packet, decode_cam_status)
 
 HDR = (REPO / "firmware" / "shared" / "multicam_link.h").read_text()
 INO = (REPO / "firmware" / "esp32_hub_eth" / "esp32_hub_eth.ino").read_text()
@@ -148,7 +153,7 @@ vm.runInContext(fs.readFileSync(process.argv[2], 'utf8') +
   '\n;globalThis.P = { createLink, buildPkt, packets, mcJogPayload, mcIdPayload, trackerOrigin, crc16, PROTOCOL, VERSION,' +
   ' STOP_WORTH_MS, TRACKER_SILENT_MS, RECONNECT_MS, LATE_MS, CMD_GET_CONFIG, CMD_MC_TAKE, CMD_MC_LET_GO,' +
   ' CMD_MC_JOG, CMD_MC_RELEASED, KEY_ADDR, KEY_PLACE, KEY_VIEWS, CMD_LOCATION, WHERE_MS, VIEWS_LATE_MS,' +
-  ' readLocation, readMultiview, camsIn };', ctx);
+  ' readLocation, readMultiview, camsIn, ASK_AGAIN_MS, CMD_CAM_STATUS };', ctx);
 const P = ctx.P;
 let T = 1000;
 const now = () => T;
@@ -185,6 +190,21 @@ const cmdOf = b => [b[3], b[6]];
 # ---- 2. the bytes -----------------------------------------------------------------------------
 print("\n2. the bytes the hub's page sends, and the releases it passes on:")
 CASES = [(1, 0, 0, 0), (2, 1000, -1000, 1), (5, -1, 1, 2), (3, 345, -999, 3), (20, -700, 12, 4)]
+
+
+def report(cat, par, data):
+    """A camera's report as the mount passes it on: Blackmagic's own message."""
+    return [255, len(data) + 4, 0, 0, cat, par, 2, 2, *data]
+
+
+def int16s(*v):
+    return struct.pack(f"<{len(v)}h", *v)
+
+
+said = random.Random(9)
+LENS = [report(0, 7, int16s(25)), report(1, 9, int16s(50, 0, 3840, 2160, 16)), report(1, 9, int16s(30, 0, 1920, 1080, 0)),
+        report(1, 9, int16s(30, 0, 1920, 1080)), report(1, 9, int16s(30, 0, 1920)), report(0, 7, b"\x19"), report(0, 7, int16s(0)),
+        [], [255, 4, 0, 0, 0], *(report(said.randrange(3), said.randrange(12), said.randbytes(said.randrange(13))) for _ in range(300))]
 out = node(PRELUDE + r"""
 const cases = JSON.parse(process.argv[3]);
 const o = {};
@@ -202,6 +222,24 @@ const cfg = new Uint8Array(77); const dv = new DataView(cfg.buffer);
 dv.setUint32(33, 999);
 r.L.frame(P.buildPkt(9, 2, 0x86, cfg));
 o.presets = r.L.mounts[2].presets;
+// not said yet: asked again after a while, until it has
+r = rig();
+const asks = ms => { const n = r.sent.length; for (const t = T + ms; T < t; T += 100) r.L.frame(new Uint8Array(frame(status(2, 3, 2)))); return r.sent.length - n; };
+o.askAgain = [asks(P.ASK_AGAIN_MS), asks(P.ASK_AGAIN_MS), asks(P.ASK_AGAIN_MS)];
+r.L.frame(P.buildPkt(9, 2, 0x86, cfg)); o.askAgain.push(asks(5 * P.ASK_AGAIN_MS));
+// what the cameras say of their lens and their picture
+const cams = rig(), LENS = JSON.parse(process.argv[4]);
+cams.L.frame(new Uint8Array(frame(status(1, 1, 1), status(20, 1, 1))));
+o.lens = [cams.L.state().mounts[1]];
+for (const pl of LENS) {
+  cams.L.mounts[20].focal = cams.L.mounts[20].format = null;
+  cams.L.frame(P.buildPkt(9, 20, P.CMD_CAM_STATUS, Uint8Array.from(pl)));
+  o.lens.push([cams.L.state().mounts[20].focal, cams.L.state().mounts[20].format]);
+}
+cams.L.frame(new Uint8Array(frame(P.buildPkt(9, 1, P.CMD_CAM_STATUS, Uint8Array.from(LENS[0])), P.buildPkt(9, 1, P.CMD_CAM_STATUS, Uint8Array.from(LENS[1])))));
+cams.L.frame(P.buildPkt(9, 1, P.CMD_CAM_STATUS, Uint8Array.from([255, 8, 0, 0, 1, 1, 2, 2, 1, 0, 0, 0])));      // of something else
+o.lens.push(cams.L.state().mounts[1]);
+r = rig(); r.L.frame(new Uint8Array(frame(status(2, 3, 2)))); r.L.frame(P.buildPkt(9, 2, 0x86, cfg));
 // a damaged packet is not read
 const bad = status(5, 4, 4); bad[9] ^= 0xFF;
 r.L.frame(bad);
@@ -227,7 +265,7 @@ r.sockets[0].onclose(); r.sockets[0].readyState = 3;
 T += 1000; r.L.connect(); r.sockets[1].readyState = 1; r.sockets[1].onopen();
 r.sent.length = 0;
 r.L.frame(new Uint8Array(frame(status(2, 3, 2))));
-o.reask = r.sent.map(b => [b[3], b[6]]);
+o.reask = [r.sent.map(b => [b[3], b[6]]), r.L.mounts[2].presets];
 // the hub let cameras go: each said to the tracker, in words; logged once
 r = rig(); r.L.open('https://tracker.example/multicam/');
 const w = r.windows[0];
@@ -247,7 +285,7 @@ o.anothers = [w.got.length, r.logs.length, r.L.mounts[1].released];
 r.L.frame(released(2, 10, 0, NO >> 8, NO & 0xFF)); r.L.frame(released(3, 2, 1, 0, 0));
 o.mine = w.got.map(([m]) => [m.cam, m.why]);
 console.log(JSON.stringify(o));
-""", json.dumps(CASES))
+""", json.dumps(CASES), json.dumps(LENS))
 for (mid, pan, tilt, pt), got in zip(CASES, out["jogs"]):
     want = mc_jog(mid, pan, tilt, pt, 7)
     assert bytes(got) == want, f"the page's CMD_MC_JOG for {mid} {pan} {tilt}: {bytes(got).hex()} vs {want.hex()}"
@@ -269,7 +307,20 @@ assert out["picks"] == [1, 32768, 65535], f"a page's own number is 1-65535: {out
 assert out["anothers"] == [0, 0, "jogged from the PC app"], \
     f"a refusal meant for another page's tracker made this one let go of its own camera: {out['anothers']}"
 assert out["mine"] == [[2, "another tracker has it"], [3, "sent to a position from the web app"]], out["mine"]
-assert out["reask"] == [[2, 0x12]], f"a new connection asks for the presets again: {out['reask']}"
+assert out["reask"] == [[[2, 0x12]], out["presets"]], \
+    f"a new connection asks for the presets again, and goes by the old ones until then: {out['reask']}"
+assert out["askAgain"] == [1, 1, 1, 0], f"asked every 2 s until it has said: {out['askAgain']}"
+first, *said_, both = out["lens"]
+assert (first["focal"], first["format"]) == (None, None), f"a camera that has said nothing: {first}"
+heard = {"lens": 0, "format": 0}
+for pl, got in zip(LENS, said_):
+    d = decode_cam_status(bytes(pl))
+    want = [d.get("zoom_mm"), [*d["rec_format"][:2], d.get("windowed", False)] if "rec_format" in d else None]
+    assert got == want, f"{bytes(pl).hex()}: the hub's page read {got}, the PC app {want}"
+    heard["lens"] += want[0] is not None
+    heard["format"] += want[1] is not None
+assert min(heard.values()) >= 3, heard
+assert (both["focal"], both["format"]) == (25, [3840, 2160, True]), f"both, and nothing else, kept: {both}"
 rel = out["release"]
 T = "https://tracker.example"
 assert rel["got"] == [["release", 2, "sent to a position from the web app", T]] * 2 + [
@@ -283,9 +334,10 @@ assert rel["kept"] == ["jogged from the PC app", "sent to a position from the we
 assert out["retaken"] == "", "taken again, a camera is no longer shown released"
 print("   CMD_MC_JOG (pan and tilt, clamped to the stick's range, and their preset),\n"
       "   CMD_MC_TAKE and CMD_MC_LET_GO, each with the page's own number, byte for byte\n"
-      "   as the PC app builds them; presets asked once per connection and read from the\n"
-      "   report; a damaged packet changes nothing; each CMD_MC_RELEASED told to the\n"
-      "   tracker in the hub's words, logged once, and not when it is another page's   OK")
+      "   as the PC app builds them; the mount's speeds asked for until it has said, and\n"
+      "   once a connection; the camera's lens and format read as the PC app reads them; a\n"
+      "   damaged packet changes nothing; each CMD_MC_RELEASED told to the tracker in the\n"
+      "   hub's words, logged once, and not when it is another page's   OK")
 
 # ---- 3. who may talk, and stops ----------------------------------------------------------------
 print("\n3. the hub's page: who may talk, its stops, late moves:")
@@ -568,7 +620,8 @@ assert X["empty"][0] == {"name": "Empty", "cams": [], "said": False, "views": [{
 assert f"until {HALL_IP} has said" in X["hall alone"][1] and f"until {FOYER_IP} has said" in X["foyer alone"][1], X
 assert f"what the multiviews of {HALL_IP} show" in X["said"][1], X["said"]
 st = out["state"]
-assert st["mounts"] == {"3": {"pt": 1, "presets": None, "heard": 0}, "20": {"pt": 2, "presets": None, "heard": 0}} \
+quiet = {"presets": None, "heard": 0, "focal": None, "format": None}
+assert st["mounts"] == {"3": {"pt": 1, **quiet}, "20": {"pt": 2, **quiet}} \
     and st["place"]["name"] == "Concert hall", f"told of the mounts the hub has heard, 1 to 20, and of the place: {st}"
 print("   asked for when it connects and every 5 s; nothing told until the location is known\n"
       "   and its switcher has had 3 s to say; then each camera's field, in every multiview;\n"
@@ -650,7 +703,9 @@ o.firstHello = hub.got[0];
 o.before = [L.jog(1, [100, 0]), L.take(1), L.letGo(1), hub.got.length];
 const H = 'http://192.168.4.1';
 const state = (extra = {}, origin = H, source = hub) => L.receive({ source, origin, data: { pts: K.PROTOCOL, v: K.VERSION, type: 'state', hub: true,
-  mounts: { 1: { pt: 2, presets: [[1, 1], [5, 5], [10, 10], [15, 15]], heard: 0.2 }, 2: { pt: 9, presets: [[1]], heard: -1 }, 20: { pt: 1 }, 21: { pt: 1 } }, ...extra } });
+  mounts: { 1: { pt: 2, presets: [[1, 1], [5, 5], [10, 10], [15, 15]], heard: 0.2, focal: 25, format: [1920, 1080, true] },
+            2: { pt: 9, presets: [[1]], heard: -1, focal: 0, format: [1920, 1080] }, 3: { pt: 1, focal: '25', format: [0, 1080, true] },
+            4: { pt: 1, focal: Infinity, format: [1920.5, 1080, true] }, 20: { pt: 1, format: [3840, 2160, 1] }, 21: { pt: 1 } }, ...extra } });
 o.stranger = L.receive({ source: { postMessage() {} }, origin: H, data: { pts: K.PROTOCOL, v: K.VERSION, type: 'stop-all' } });
 o.first = state();
 o.mounts = L.mounts;
@@ -693,9 +748,10 @@ assert set(out["firstHello"][0]) == {"pts", "v", "type", "armed", "cams"}, out["
 assert out["before"] == [False, False, False, 1], "nothing but hellos before the hub's page has answered"
 assert out["stranger"] is False
 assert out["first"] is True and out["ok"] is True
-assert out["mounts"] == {"1": {"pt": 2, "presets": [[1, 1], [5, 5], [10, 10], [15, 15]], "heard": 0.2},
-                         "2": {"pt": 0, "presets": None, "heard": None},
-                         "20": {"pt": 1, "presets": None, "heard": None}}, out["mounts"]
+nothing = {"presets": None, "heard": None, "focal": None, "format": None}
+assert out["mounts"] == {"1": {"pt": 2, "presets": [[1, 1], [5, 5], [10, 10], [15, 15]], "heard": 0.2, "focal": 25, "format": [1920, 1080, True]},
+                         "2": {"pt": 0, **nothing}, "3": {"pt": 1, **nothing}, "4": {"pt": 1, **nothing},
+                         "20": {"pt": 1, **nothing, "format": [3840, 2160, False]}}, out["mounts"]
 *oks, got = out["sends"]
 P_ = {"pts": "pts-multicam-link", "v": 1}
 assert oks == [True] * 4 and got == [
@@ -748,7 +804,8 @@ assert tracker_says == {"hello", "take", "jog", "let-go", "bye"} and tracker_say
 assert page_says == {"state", "release", "stop-all"} and page_says == tracker_hears, (page_says, tracker_hears)
 consts = dict(re.findall(r"\b(CMD_\w+) = (0x[0-9A-Fa-f]+)", SCRIPT))
 assert {"CMD_GET_CONFIG", "CMD_STATUS", "CMD_CONFIG_REPORT", "CMD_MC_TAKE", "CMD_MC_LET_GO", "CMD_MC_JOG",
-        "CMD_MC_RELEASED", "CMD_LOCATION", "CMD_MULTIVIEW"} <= set(consts), sorted(consts)
+        "CMD_MC_RELEASED", "CMD_LOCATION", "CMD_MULTIVIEW", "CMD_CAM_STATUS"} <= set(consts), sorted(consts)
+assert int(num(SCRIPT, "FORMAT_WINDOWED", r"(0x[0-9A-F]+)"), 16) == BMD_FORMAT_WINDOWED, "the crop's flag"
 for name, val in consts.items():
     assert int(val, 16) == int(Cmd[name[4:]]), f"the hub's page has {name} = {val}, protocol.py {int(Cmd[name[4:]]):#x}"
 assert re.search(r"NUM_MOUNTS = (\d+), HUB_SENTINEL = 0xFE;", SCRIPT).group(1) == str(NUM_MOUNTS) \

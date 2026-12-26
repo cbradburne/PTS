@@ -704,6 +704,8 @@ typedef enum : uint8_t {
                                    //          state=old cam, flags=MAC[5])
                                    // kind 7 = pairing conflict rejected (mount=claimed cam,
                                    //          state/flags = claimant MAC[4]/[5])
+                                   // kind 16 = a stick held through an E-STOP: ignored until it is
+                                   //          let go (mount=0 for all; state=MC_SRC_, whose)
                                    // Diagnostic, but sent to ALL clients: running the PC app
                                    // on TCP is what stops the host resetting the hub, and
                                    // Serial-only telemetry made that trade away the ability
@@ -921,6 +923,10 @@ typedef enum : uint8_t {
     // cannot: the hub lets it go at once, and refuses a pick on it, saying why.
     // A claim not renewed for MC_PC_TRACK_LEASE_MS is forgotten, so a PC app
     // that stops without a word cannot keep the camera from the tracker.
+    // hub → PC apps, 4B, from the hub sentinel: {camera, 0, why (MC_WHY_), from
+    // where (MC_SRC_)}.  CV Track has lost the camera: an E-STOP, pressed on any
+    // device.  Its jogs for it go nowhere until it has let the camera go and
+    // somebody is picked again.
     CMD_MC_PC_TRACK       = 0xB4,
     // A board's new firmware without a cable (shared/fw_update.h, which has the
     // layouts).  To one board: a mount's round screen by its mount_id, the hub

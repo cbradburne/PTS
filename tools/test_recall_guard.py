@@ -309,7 +309,7 @@ assert len(re.findall(r"\bespnow_send_if_present\(", code)) == 2 and "espnow_sen
     fn("static void send_to_mount_routed("), "something sends to a mount by radio past send_to_mount_routed()"
 for f, before in (("static void ui_send_to_mount(uint8_t mount_id, CmdType cmd,\n                              const uint8_t *payload, uint8_t plen, uint8_t src) {",
                    ("broadcast_to_mounts_routed(", "send_to_mount_routed(")),
-                  ("static void forward_to_mounts(const ParsedPacket &pkt, uint8_t src, uint32_t ws_client) {",
+                  ("static void forward_to_mounts(const ParsedPacket &pkt, uint8_t src, uint32_t from) {",
                    ("broadcast_to_mounts_routed(", "send_to_mount_routed("))):
     body = re.sub(r"//.*", "", fn(f))
     assert "rg_command(&_recall," in body, f"{f[:40]}…: a command goes without the guard knowing"

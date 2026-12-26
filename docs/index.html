@@ -273,12 +273,17 @@
     tilt continuously re-frame the subject while the operator keeps flying the
     slider and zoom by hand.</p>
 
-    <div class="grid c3">
+    <div class="grid c2">
       <div class="card"><h4>Click the person</h4>
         <p><span class="k">YOLO + OpenCV</span><br>
         Everybody in the picture gets a numbered box. Click one and the camera
         follows that person; click another to change over. Without YOLO you draw
         the box yourself.</p></div>
+      <div class="card"><h4>It knows the lens</h4>
+        <p><span class="k">focal length + format</span><br>
+        A Blackmagic camera reports how far it is zoomed in, and that sets how
+        fast the mount follows: quick in a wide shot, gentle in a close one.
+        One slider makes it quicker or slower, and serves any other camera.</p></div>
       <div class="card"><h4>Human + machine</h4>
         <p><span class="k">axis-mask jog</span><br>
         CV commands carry a pan/tilt-only axis mask, so the vision loop and the
@@ -287,13 +292,15 @@
       <div class="card"><h4>Same safety net</h4>
         <p><span class="k">500 ms dead-man</span><br>
         CV output is just a jog stream — lose the PC, the feed, or the WiFi
-        and the mount stops itself like any other jog source.</p></div>
+        and the mount stops itself like any other jog source. An E-STOP on any
+        device ends it.</p></div>
     </div>
 
     <figure class="shot" data-file="cv-window.png">
       <img src="assets/img/cv-window.png" alt="CV tracking window"
            onerror="this.closest('figure').classList.add('missing')">
-      <figcaption>The CV tracking window — live feed, lock-on target, tracker controls.</figcaption>
+      <figcaption>The CV tracking window: the person it follows, the target it keeps
+      their head at, and the speed the lens has set.</figcaption>
     </figure>
   </div>
 </section>

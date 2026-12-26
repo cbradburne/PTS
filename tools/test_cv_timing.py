@@ -14,10 +14,11 @@ WHAT THIS TEST IS PROTECTING.
                              job ended in
   the numbers are real       tick rate, camera rate and YOLO time match what the
                              fakes were set up to do
-  the counts are true        stop commands and tracks given up equal what the
-                             mount was actually sent and what the loop signalled
-  a lost person stops it     the mount is stopped once and never driven on the
-                             last position; the stale-drive count stays at 0,
+  the counts are true        the times it was brought to rest and the tracks
+                             given up equal what the mount was actually sent and
+                             what the loop signalled
+  a lost person stops it     the mount slows down to one stop and is never driven
+                             on the last position; the stale-drive count stays at 0,
                              kept as the check (it read up to 84% on the concert
                              PC, 2026-09-28, before the fix)
   the tracker every tick     it was started only on the tick after a collect:
@@ -119,7 +120,7 @@ class FakeTracker:
 
 
 class St:
-    active_pt_preset = 1
+    active_pt_preset = active_sl_preset = 1
 
 
 class FakeMM:
@@ -235,7 +236,7 @@ print("\n3. a person lost for good:")
 BUF.truncate(0); BUF.seek(0)
 mm.jogs.clear()
 lost = []
-loop.tracking_lost.connect(lambda: lost.append(1))
+loop.tracking_lost.connect(lost.append)
 loop._tracker.fail = True
 loop._tracker.off_on_fail = False            # keep reporting the failures
 loop._detector.detect = lambda frame: []     # nothing to re-anchor on
@@ -243,14 +244,14 @@ run(tl.MAX_LOST_S + 0.8)
 tl.CV_TIMING_REPORT_S = 0.0                  # flush the window now
 loop._tick()
 text = BUF.getvalue()
-stops = sum(int(n) for n in re.findall(r"(\d+) stop commands", text))
+stops = sum(int(n) for n in re.findall(r"brought to rest (\d+) times", text))
 given_up = sum(int(n) for n in re.findall(r"(\d+) tracks given up", text))
 zero_jogs = sum(1 for j in mm.jogs if j == (0, 0))
-assert stops == zero_jogs and stops > 0, \
-    f"the line counted {stops} stop commands; the mount was sent {zero_jogs}"
-assert given_up == len(lost) == 1, \
-    f"the line counted {given_up} tracks given up; the loop signalled {len(lost)}"
-print(f"   {stops} stop commands and {given_up} track given up, as sent   OK")
+assert stops == zero_jogs == 1, \
+    f"the line has it brought to rest {stops} times; the mount was sent {zero_jogs} stops"
+assert given_up == len(lost) == 1 and lost == ["lost from sight"], \
+    f"the line counted {given_up} tracks given up; the loop signalled {lost}"
+print(f"   brought to rest {stops} time and {given_up} track given up, as sent   OK")
 
 # ---- 4. a lost person stops the mount — never driven on the old position ----
 # The move-stop-move: a tracker that lost the person switched itself off, its
@@ -259,28 +260,41 @@ print(f"   {stops} stop commands and {given_up} track given up, as sent   OK")
 print("\n4. lost, with a good position still to hand:")
 tl.CV_TIMING_REPORT_S = 1000.0
 loop._stats.reset()
-mm.jogs.clear()
+clock = [loop._clock()]
+loop._clock = lambda: clock[0]
+
+
+def ticks(n):
+    """So many ticks, a thirtieth of a second apart; what the mount was sent."""
+    sent = len(mm.jogs)
+    for _ in range(n):
+        clock[0] += 1 / 30
+        cap.frames_grabbed += 1              # the picture goes on
+        loop._tick()
+    return mm.jogs[sent:]
+
+
 loop._tracking = True
 loop._lost_since, loop._lost_stopped = 0.0, False
+for _ in range(20):                          # a second of turning after them
+    clock[0] += 0.05
+    loop._drive(-300.0, 100.0)
+assert mm.jogs[-1][0] < -100 and mm.jogs[-1][1] < -100, f"not turning, so this proves nothing: {mm.jogs}"
 loop._tracker.active = False                 # lost the person...
 loop._last_track = TrackResult(True, 5.0, 5.0, (250, 100, 60, 150))  # ...last good
-for _ in range(3):
-    loop._tick()
-assert loop._stats.lost_ticks == 3 and loop._stats.stale_drives == 0 and \
-       not [j for j in mm.jogs if j != (0, 0)], \
-    "the mount was driven on the last good position after the tracker lost the " \
-    f"person — the move-stop-move: {mm.jogs}"
-assert not mm.jogs, \
-    f"the mount was stopped the moment the tracker lost the person, not after " \
-    f"{tl.LOST_STOP_S} s — every brief loss a stop-start: {mm.jogs}"
-# ...and LOST_STOP_S on, still lost: one stop, and nothing after it.
-loop._lost_since -= tl.LOST_STOP_S
-for _ in range(3):
-    loop._tick()
-assert mm.jogs == [(0, 0)] and loop._stats.stops == 1, \
-    f"lost for {tl.LOST_STOP_S} s, the mount was not stopped exactly once: {mm.jogs}"
-print(f"   nothing sent for {tl.LOST_STOP_S} s, then one stop — never driven on the "
-      "old position   OK")
+quiet = ticks(10)
+assert loop._stats.lost_ticks == 10 and loop._stats.stale_drives == 0 and not quiet, \
+    "within a third of a second of losing them the mount was sent something: stopped, every " \
+    f"brief loss a stop-start; driven, it was on the last good position: {quiet}"
+# ...and LOST_STOP_S on, still lost: slowed down to one stop, and nothing after it.
+slowing = ticks(40)
+assert slowing[0] == (-1, -1) and set(slowing) <= {(-1, -1), (-1, 0), (0, -1), (0, 0)}, \
+    f"lost for {tl.LOST_STOP_S} s, the mount was not slowed down: {slowing}"
+assert slowing[-1] == (0, 0) and slowing.count((0, 0)) == 1 and loop._stats.stops == 1, \
+    f"lost for {tl.LOST_STOP_S} s, the mount was not stopped exactly once: {slowing}"
+assert ticks(5) == [], "at rest, and the mount is sent more"
+print(f"   nothing sent for {tl.LOST_STOP_S} s, then slowed down to one stop: never driven on\n"
+      "   the old position   OK")
 
 # ---- 5. what it says when there is nothing to say ------------------------
 print("\n5. idle and without YOLO:")

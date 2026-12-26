@@ -30,6 +30,8 @@ WHAT THIS TEST IS PROTECTING.
   out of sight, let go       nobody confirmed for UNSEEN_DROP_S (they left by a
                              door): dropped, stopped, given up
 
+(How a mount is let go, a loss included: tools/test_cv_stops.py.)
+
 Run directly, or via tools/run_tests.sh with the rest.
 """
 import os
@@ -75,7 +77,7 @@ print("   the face seen; above the shoulders without it; nothing without both   
 
 # ---- the loop, with fakes --------------------------------------------------------
 class St:
-    active_pt_preset = 1
+    active_pt_preset = active_sl_preset = 1
 
 
 class FakeMM:
@@ -148,7 +150,26 @@ def new_loop(detector):
     loop = tl.TrackingLoop(FakeMM(), FakeCapture(), detector=detector)
     loop._timer.stop()
     loop._tracker = FakeTracker()
+    loop.ahead = 0.0                 # seconds this loop's clock is ahead of the real one
+    loop._clock = lambda: time.monotonic() + loop.ahead
     return loop
+
+
+def at_rest(loop, ticks=60):
+    """Ticks a thirtieth of a second apart: what the mount is sent, which is to
+    be a slowing down and one stop, whatever it was doing."""
+    sent = len(loop._mm.jogs)
+    for _ in range(ticks):
+        loop.ahead += 1 / 30
+        tick(loop)
+        if loop._mm.jogs[sent:] and loop._mm.jogs[-1] == (0, 0):
+            break
+    jogs = loop._mm.jogs[sent:]
+    assert jogs and jogs[-1] == (0, 0) and all(abs(p) <= 1 and abs(t) <= 1 for p, t in jogs), \
+        f"not slowed down to a stop: {jogs}"
+    tick(loop, 3)
+    assert loop._mm.jogs[sent:] == jogs, f"at rest, and sent more: {loop._mm.jogs[sent:]}"
+    return jogs
 
 
 def detect(loop, people):
@@ -382,9 +403,7 @@ loop5._mm.jogs.clear()
 tick(loop5, 3)
 assert not loop5._mm.jogs, f"the mount was driven after the tracker was dropped: {loop5._mm.jogs}"
 loop5._lost_since -= tl.LOST_STOP_S
-tick(loop5, 2)
-assert loop5._mm.jogs == [(0, 0)], \
-    f"dropped for {tl.LOST_STOP_S} s and not stopped exactly once: {loop5._mm.jogs}"
+at_rest(loop5)
 assert (loop5._stats.found_near, loop5._stats.dropped) == (2, 1), \
     f"counted {loop5._stats.found_near} found nearby and {loop5._stats.dropped} " \
     "dropped; it was two and one"
@@ -429,7 +448,7 @@ print("   driven on each detection, and never stopped while YOLO keeps finding t
 print("\n6c. out of sight:")
 loop7 = new_loop(PoseDetector())
 gone_signal = []
-loop7.tracking_lost.connect(lambda: gone_signal.append(1))
+loop7.tracking_lost.connect(gone_signal.append)
 p7 = Person((600, 200, 80, 300), head=(640, 222), head_from="face")
 detect(loop7, [p7])
 loop7.select_person(p7.bbox)
@@ -455,8 +474,8 @@ loop7._mm.jogs.clear()
 tick(loop7, 3)
 assert not loop7._mm.jogs, f"the mount was driven after they went out of sight: {loop7._mm.jogs}"
 loop7._lost_since -= tl.MAX_LOST_S
-tick(loop7, 2)
-assert loop7._mm.jogs == [(0, 0)] and gone_signal == [1] and not loop7.is_tracking, \
+at_rest(loop7)
+assert gone_signal == ["lost from sight"] and not loop7.is_tracking, \
     f"out of sight for good: jogs {loop7._mm.jogs}, given up {gone_signal}"
 print(f"   kept through {tl.UNSEEN_DROP_S - 0.5} s unseen; dropped at {tl.UNSEEN_DROP_S} s; "
       "one stop, then given up   OK")

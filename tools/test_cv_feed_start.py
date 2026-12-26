@@ -36,6 +36,7 @@ from PyQt6.QtCore import QObject, pyqtSignal
 app = QApplication.instance() or QApplication([])
 
 import ui.cv_window as cw
+from comms.mount_manager import MountState_
 from config.mount_config import AppConfig
 
 OPEN_S, LOAD_S = 0.6, 0.6
@@ -94,15 +95,13 @@ class FakeDetector:
         return []
 
 
-class _State:
-    """Any mount-state field the tracking loop reads: a plausible preset."""
-    def __getattr__(self, name):
-        return 2
-
-
 class FakeMM(QObject):
+    cam_status_received = pyqtSignal(int)
+    e_stopped = pyqtSignal(int)
+    cv_track_lost = pyqtSignal(int, str)
+
     def state(self, mount_id):
-        return _State()
+        return MountState_(mount_id)
 
     def __getattr__(self, name):
         return lambda *a, **k: None

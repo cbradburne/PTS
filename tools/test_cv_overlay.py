@@ -136,13 +136,17 @@ print("\n3. a new loop:")
 from config.mount_config import AppConfig                       # noqa: E402
 
 
-class St:
-    active_pt_preset = 2
+from PyQt6.QtCore import QObject, pyqtSignal                    # noqa: E402
+from comms.mount_manager import MountState_                     # noqa: E402
 
 
-class FakeMM:
+class FakeMM(QObject):
+    cam_status_received = pyqtSignal(int)
+    e_stopped = pyqtSignal(int)
+    cv_track_lost = pyqtSignal(int, str)
+
     def state(self, m):
-        return St()
+        return MountState_(m)
 
     def send_mc_pc_track(self, cam, on):     # CV Track's claim on the camera (cv_claim.py)
         pass

@@ -319,7 +319,9 @@ one talks.
   long moves prefer `goto` / `lookat`, which are position-bounded.
 - The mount-side dead-man still applies end-to-end: if the hub or PC app dies
   mid-jog, motion stops within 500 ms regardless of Companion.
-- E-STOP over OSC also cancels any OSC-held jog streams immediately.
+- An E-STOP on **any** device ends every OSC-held jog on that mount at once, and
+  a button that is still held moves it again only at its next press.  This needs
+  hub version 6: before that, only an E-STOP sent over OSC ended them.
 - Hub-side extras: OSC jogs engage the same radio-contention protection as
   web-app jogs, OSC `lookat` triggers the ◀/▶ arrow flash on every connected
   UI, and Companion activity defers the hub's idle maintenance restart.

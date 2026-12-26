@@ -16,8 +16,8 @@ Two background workers run in parallel via separate ThreadPoolExecutors:
   Tracker  (fast, a few ms per frame):
     A correlation tracker (MOSSE by default) follows the selected person on
     every tick for smooth, low-latency motion.  When it loses them the mount
-    is sent nothing — never driven on the last position — and stopped if
-    YOLO has not found them again within LOST_STOP_S.  A tracker that has
+    is sent nothing — never driven on the last position — and brought to rest
+    if YOLO has not found them again within LOST_STOP_S.  A tracker that has
     wandered onto the background instead (it reports success there for as
     long as it likes) is caught by YOLO seeing the person somewhere else —
     see UNCONFIRMED_ROUNDS.
@@ -32,7 +32,8 @@ Operator workflow
   • Feed opens → people detected and shown as numbered blue boxes.
   • Operator clicks any box → mount starts tracking that person immediately.
   • Operator clicks a different box → smooth switch to that person.
-  • "Stop Tracking" → detection continues, mount stops.
+  • "Stop Tracking" → detection continues, mount stops.  An E-STOP, from
+    any device, ends it too.
 
 Target point
 ------------
@@ -62,6 +63,8 @@ import numpy as np
 
 from .capture import CaptureSource
 from .cv_claim import CvClaim
+from .follow_law import (DEADBAND_FRACTION, TOO_FAR, FollowSpeed, Pace, Ramp, axis_speed,
+                         fastest, jog_at)
 from .tracker import Tracker, TrackResult, PersonDetector, TrackerKind, Person
 from comms.mount_manager import MountManager
 from config.mount_config import AxisGroupPresets
@@ -87,13 +90,21 @@ TRACK_SCALE     = 0.5   # downscale factor for CSRT (4× faster, small accuracy 
 # person a few times every ten seconds (the concert PC's own counts), and YOLO
 # finds them again within one DETECT_MIN_GAP_S.  So for LOST_STOP_S the mount is
 # sent nothing and carries on as it was going — the Teensy's jog watchdog
-# (JOG_WATCHDOG_MS, 500 ms) would stop it anyway — and only then is it told to
-# stop.  Stopping at once turned every loss into a stop-start.  Nothing is
+# (JOG_WATCHDOG_MS, 500 ms) would stop it anyway — and only then is it brought
+# to rest.  Stopping at once turned every loss into a stop-start.  Nothing is
 # ever computed from the old position: the old code went on DRIVING toward it,
 # for as long as the loss lasted.
+#
+# A picture that no longer changes is a loss too.  A capture card pulled out
+# leaves its last frame behind, with the person off the target in it for ever,
+# and the mount was turned toward them for as long.
 LOST_STOP_S     = 0.35
-# How long the person may stay lost, the mount stopped and YOLO looking for
-# them near where they were, before tracking is given up (tracking_lost).
+# ... or sooner, on a computer whose tracker answers slowly: the watchdog counts from
+# the last jog, not from the loss, and stops the motors dead, whatever their speed.  A
+# mount still turning that has heard nothing for this long is brought to rest before it.
+QUIET_S         = 0.4
+# How long the person may stay lost, YOLO looking for them near where they
+# were, before tracking is given up (tracking_lost) — once the mount rests.
 MAX_LOST_S      = 2.0
 IOU_REANCHOR    = 0.30  # minimum IoU to accept a YOLO detection as the same person
 # The tracker has to keep being confirmed by YOLO.  A correlation tracker can
@@ -188,7 +199,8 @@ class _CvStats:
         self.drive_calls    = 0      # fresh positions the drive saw...
         self.held           = 0      # ...with both axes holding (HOLD_FRACTION)
         self.jogs           = 0      # jogs sent to the mount (see JOG_RATE_HZ)
-        self.stops          = 0      # stop commands sent for a lost track
+        self.asked          = [0.0, 0.0]   # the most it was turned at, deg/s: pan, tilt
+        self.stops          = 0      # times it was brought to rest for a lost track
         self.gave_up        = 0      # tracks abandoned (tracking_lost)
 
 
@@ -202,42 +214,9 @@ def _avg_max(v: list) -> str:
     return f"{_ms(sum(v) / len(v))} ms avg / {_ms(max(v))} max"
 
 
-DEFAULT_GAIN_PAN  = 2.0      # the CV window's sliders, 20 = 2.0
-DEFAULT_GAIN_TILT = 2.0
-MAX_JOG_VALUE     = 1000
-
-# How hard the mount is driven toward the target: a SPEED in deg/s, for an
-# error of half the frame's width, per unit of gain — at the default 2.0, 10
-# deg/s at half a frame and 0.55 deg/s at 40 px.  Proportional to the error,
-# so the last few pixels close the way the first did.
+# How fast the mount is driven toward the target is follow_law.py's: in proportion to how far
+# the head is from it, by the angle the lens shows.
 #
-# It was error^1.5, as a share of the preset's top speed — and the Teensy then
-# puts every jog through the joystick's own curve, 0.3x + 0.7x^3
-# (MountMotion.cpp jogExpo), soft in the middle for a thumb.  Together, a speed
-# that died away near the target.  The operator, 2026-10-01: the mount kept up
-# with them walking, but "the last bit" took seconds.  Simulated, it never
-# arrived: a 40 px error was still more than 8 px out after 30 s, at
-# 0.09 deg/s.  This does it in about 2 s at the operator's framing.
-#
-# Faster is not free.  The loop sees the person 0.15-0.25 s late (capture,
-# YOLO, radio), and the right speed for an error in PIXELS depends on the zoom,
-# which the PC cannot see: simulated with a 0.25 s delay, this rate holds
-# steady up to about 150 px per degree — a picture 8.5 deg wide: full length
-# from about 25 m, head and shoulders from about 7 — and overshoots on
-# tighter ones.  The
-# sliders are the operator's trim: up for wide shots, down if a tight one
-# swings past.
-TRACK_SPEED_DPS   = 5.0
-# Nothing is sent for an error this small (a fraction of the frame's width,
-# 5 px at 1280): a few pixels of pose jitter are not a move.
-DEADBAND_FRACTION = 0.004
-# Never ask for a speed the mount could not stop from within the error left,
-# at the preset's acceleration, allowing BRAKE_DELAY_S of loop delay.  Without
-# the zoom, the distance left is reckoned as if the shot were tight
-# (BRAKE_PX_PER_DEG at 1280 px wide): on wider ones it slows early, which
-# costs a large swing a little time and stops it sailing past.
-BRAKE_PX_PER_DEG  = 250.0
-BRAKE_DELAY_S     = 0.2
 # A still subject holds the shot still.  The mount moves only when the aim
 # point leaves a box around the target — HOLD_FRACTION of the frame's width
 # and of its height either side, each axis deciding for itself — and then
@@ -254,63 +233,13 @@ BRAKE_DELAY_S     = 0.2
 # movement, as before.
 HOLD_FRACTION     = 0.06
 ARRIVE_FRACTION   = 0.015
-# The Teensy's joystick curve (MountMotion.cpp JOG_EXPO_STRENGTH), undone
-# here so that the mount makes the speed asked for.  tools/test_cv_pace.py
-# reads the firmware's value and fails if the two part.
-JOG_EXPO_STRENGTH = 0.7
 
 
-def _cbrt(v: float) -> float:
-    return math.copysign(abs(v) ** (1.0 / 3.0), v)
-
-
-def jog_expo(x: float) -> float:
-    """The Teensy's joystick curve: a jog's share of full stick (0-1) to the
-    share of the preset's top speed it runs at."""
-    return (1.0 - JOG_EXPO_STRENGTH) * x + JOG_EXPO_STRENGTH * x ** 3
-
-
-def jog_for_speed(s: float) -> float:
-    """The share of full stick the Teensy turns into speed share s (0-1)."""
-    if s <= 0.0:
-        return 0.0
-    if s >= 1.0:
-        return 1.0
-    a, b = JOG_EXPO_STRENGTH, 1.0 - JOG_EXPO_STRENGTH
-    if a <= 0.0:
-        return s
-    # a x^3 + b x = s has one real root (the curve only rises): Cardano.
-    p, q = b / a, -s / a
-    r = math.sqrt((q / 2.0) ** 2 + (p / 3.0) ** 3)
-    return _cbrt(-q / 2.0 + r) + _cbrt(-q / 2.0 - r)
-
-
-def axis_jog(err_px: float, gain: float, frame_w: int,
-             vmax: float, accel: float) -> int:
-    """One axis's jog for an error of err_px: the speed TRACK_SPEED_DPS sets,
-    no more than the mount can stop from (BRAKE_*) or the preset can do
-    (vmax deg/s, accel deg/s^2), as the stick share that makes it.
-
-    Both axes are measured against the frame's WIDTH: pixels are square, so a
-    pixel of tilt is as many degrees as a pixel of pan.  Tilt was measured
-    against the height, 1.8x as hard for the same error."""
-    d_px = abs(err_px) - DEADBAND_FRACTION * frame_w
-    if d_px <= 0.0 or vmax <= 0.0:
-        return 0
-    v = gain * TRACK_SPEED_DPS * d_px / (frame_w / 2.0)
-    if accel > 0.0:
-        d_deg = d_px / (BRAKE_PX_PER_DEG * frame_w / 1280.0)
-        ad = accel * BRAKE_DELAY_S
-        v = min(v, math.sqrt(2.0 * accel * d_deg + ad * ad) - ad)
-    s = min(1.0, v / vmax)
-    return int(math.copysign(round(MAX_JOG_VALUE * jog_for_speed(s)), err_px))
-
-
-def _default_pt_preset(mount_id: int, preset: int) -> tuple[float, float]:
-    """The pan/tilt presets the firmware ships (deg/s, deg/s^2), until the CV
-    window hands over the mount's configured ones."""
-    sp = AxisGroupPresets().get(preset if preset in (1, 2, 3, 4) else 2)
-    return float(sp.max_speed), float(sp.accel)
+def _default_pt_presets(mount_id: int) -> list[tuple[float, float]]:
+    """The pan/tilt speeds the firmware ships (deg/s, deg/s^2), until the CV
+    window hands over the mount's own."""
+    ps = AxisGroupPresets()
+    return [(float(p.max_speed), float(p.accel)) for p in map(ps.get, (1, 2, 3, 4))]
 
 
 def _iou(a: tuple, b: tuple) -> float:
@@ -339,14 +268,14 @@ class TrackingLoop(QObject):
     Signals
     -------
     frame_ready(np.ndarray)    annotated frame for display (BGR, 3-channel)
-    tracking_lost()            CSRT failed and YOLO could not re-acquire
-    tracking_active(bool)      a person was selected / deselected
+    tracking_lost(str)         tracking has ended by itself, and why
+    tracking_active(bool)      somebody is followed / nobody is any more
     detections_updated(list)   latest list of (x, y, w, h) person bboxes
     detector_ready(bool)       True once YOLO is available
     """
 
     frame_ready        = pyqtSignal(object)   # np.ndarray
-    tracking_lost      = pyqtSignal()
+    tracking_lost      = pyqtSignal(str)
     tracking_active    = pyqtSignal(bool)
     detections_updated = pyqtSignal(list)
     detector_ready     = pyqtSignal(bool)
@@ -374,11 +303,14 @@ class TrackingLoop(QObject):
         except ValueError:
             log.warning("Unknown cv_tracker %r — using MOSSE", tracker_kind)
             self._tracker_kind = TrackerKind.MOSSE
-        self._gain_pan  = DEFAULT_GAIN_PAN
-        self._gain_tilt = DEFAULT_GAIN_TILT
-        # (mount, preset) -> (top speed deg/s, acceleration deg/s^2): what a
-        # jog at that preset can do — see set_pt_preset_speeds().
-        self._pt_preset_speed = _default_pt_preset
+        # How fast (follow_law.py): the camera's Speed, the mount's own four
+        # pan/tilt speeds, what each axis is doing, and how often the head's
+        # position comes.
+        self.follow      = FollowSpeed()
+        self._pt_presets = _default_pt_presets
+        self._ramps      = (Ramp(), Ramp())       # pan, tilt
+        self._pace       = Pace()
+        self._clock      = time.monotonic
         # The hold box (HOLD_FRACTION), and whether each axis — pan, tilt — is
         # on its way back to the target rather than holding.
         self._hold      = HOLD_FRACTION
@@ -405,7 +337,9 @@ class TrackingLoop(QObject):
         self._anchor_half_h: float | None = None
         self._aim_px:   tuple[int, int] | None = None   # drawn on the frame
         self._lost_since   = 0.0      # when the person was lost; 0 = not lost
-        self._lost_stopped = False    # the stop for this loss has been sent
+        self._lost_stopped = False    # the mount is being brought to rest for it
+        self._grabbed      = None     # frames the device had sent at the last tick...
+        self._picture_at   = self._clock()        # ...and when that last changed
         self._track_gen    = 0        # bumped on every tracker (re)start
         # The detection YOLO last confirmed the tracked person with, and how
         # many since have seen people but none where the tracker is — see
@@ -471,6 +405,7 @@ class TrackingLoop(QObject):
         self._timer.timeout.connect(self._tick)
         self._timer.start()
         self._jog_due = 0.0           # when the next jog may go — see JOG_RATE_HZ
+        self._jogged_at = 0.0         # when the last one went — see QUIET_S
 
         self.detector_ready.emit(self._detector.available)
 
@@ -492,22 +427,25 @@ class TrackingLoop(QObject):
         return (self._target_cx, self._target_cy)
 
     def set_mount(self, mount_id: int) -> None:
+        """The camera whose picture this is.  Changed while somebody is followed,
+        the one that had the head by mistake is stopped."""
+        if mount_id == self._mount_id:
+            return
+        if self._tracking:
+            self._part()
         self._mount_id = mount_id
-
-    def set_gains(self, pan: float, tilt: float) -> None:
-        self._gain_pan  = pan
-        self._gain_tilt = tilt
+        self._start_over()
 
     def set_hold(self, fraction: float) -> None:
         """The hold box's half-size, a fraction of the frame's width and
         height — see HOLD_FRACTION.  0 follows every movement."""
         self._hold = max(0.0, float(fraction))
 
-    def set_pt_preset_speeds(self, fn) -> None:
-        """fn(mount_id, preset) -> (top speed deg/s, acceleration deg/s^2):
-        the mount's configured pan/tilt presets.  The drive asks for SPEEDS,
-        so it has to know what the preset in each jog will run at."""
-        self._pt_preset_speed = fn
+    def set_pt_presets(self, fn) -> None:
+        """fn(mount_id) -> the mount's four pan/tilt speeds, (top speed deg/s,
+        acceleration deg/s^2) each.  The drive asks for SPEEDS, so it has to
+        know what the one named in each jog will run at."""
+        self._pt_presets = fn
 
     def set_tracker_kind(self, kind: TrackerKind) -> None:
         """Change the correlation tracker; takes effect on the next re-anchor."""
@@ -565,11 +503,9 @@ class TrackingLoop(QObject):
             self._take_head(clicked)
             self._last_seen     = clicked if clicked is not None else Person(tuple(bbox))
             self._unconfirmed   = 0
-            self._confirmed_at  = time.monotonic()
+            self._confirmed_at  = self._clock()
             self._aim_side      = (0, 0)
-            # A new pick is centred straight away, box or no box.
-            self._moving        = [True, True]
-            self._sent_zero     = False
+            self._start_over()
             # The hub hears that CV Track has the camera before its first jog,
             # so the multicam tracker is told "taken by CV Track", not "jogged".
             self._claim.update(True, self._mount_id)
@@ -587,26 +523,73 @@ class TrackingLoop(QObject):
         self.select_person(bbox)
         return self._tracking
 
-    def stop_tracking(self) -> None:
-        """Stop following the selected person.  Detection continues."""
+    def stop_tracking(self, at_once: bool = False) -> None:
+        """Stop following the selected person.  Detection continues.  The mount
+        slows down to a stop, or stands still at once if somebody else's
+        command for the head comes next."""
+        self._part(at_once)
+        self.let_go()
+
+    def let_go(self) -> None:
+        """Nobody is followed any more, and the mount is sent nothing: not even a
+        stop.  For an E-STOP, from whichever device: it has stopped the mount, and
+        the next jog, 50 ms on, used to set it going again."""
+        self._drop_person()
+        self._claim.update(False, self._mount_id)     # after its stop: the camera is free
+        self.tracking_active.emit(False)
+
+    def shutdown(self) -> None:
+        """Stop following, the timer and the background threads.  Call before discarding."""
+        if self._tracking:
+            self.stop_tracking(at_once=True)          # no more ticks to slow it down...
+        self._claim.update(False, self._mount_id)     # ...or, having given up, to say it
+        self._timer.stop()
+        self._detect_exec.shutdown(wait=False, cancel_futures=True)
+        self._track_exec.shutdown(wait=False, cancel_futures=True)
+
+    def _start_over(self) -> None:
+        """Another person, or another camera's mount: brought to the target straight
+        away, hold box or no box, and how far it turns is counted from here."""
+        self._moving    = [True, True]
+        self._sent_zero = False
+        for ramp in self._ramps:
+            ramp.turned = 0.0
+
+    def _drop_person(self) -> None:
         self._tracking      = False
         self._selected_bbox = None
         self._lost_since    = 0.0
         self._aim_px        = None
         self._tracker.stop()
         self._track_gen    += 1
-        pt_preset = self._mm.state(self._mount_id).active_pt_preset
-        self._mm.send_jog(self._mount_id, 0, 0, 0, 0, pt_preset=pt_preset)
-        self._claim.update(False, self._mount_id)     # after its stop: the camera is free
-        self.tracking_active.emit(False)
+        for ramp in self._ramps:
+            ramp.stopped()
 
-    def shutdown(self) -> None:
-        """Stop timer and background threads.  Call before discarding."""
-        self._tracking = False
-        self._claim.update(False, self._mount_id)     # no more ticks to say it
-        self._timer.stop()
-        self._detect_exec.shutdown(wait=False, cancel_futures=True)
-        self._track_exec.shutdown(wait=False, cancel_futures=True)
+    def _give_up(self, why: str) -> None:
+        """Tracking ends by itself, the mount at rest."""
+        self._drop_person()
+        self._stats.gave_up += 1
+        log.info("CV Track: gave up following on camera %d: %s", self._mount_id, why)
+        self.tracking_active.emit(False)
+        self.tracking_lost.emit(why)
+
+    def _part(self, at_once: bool = False) -> None:
+        """The last jog to a mount.  Still turning, it is the smallest there is: the
+        mount slows down to it for half a second, until its jog watchdog stops it.
+        More of them, down to a standstill, could cut off a recall pressed meanwhile.
+        Otherwise a stop, for all four axes: one for the head alone would drop a
+        look-at subject chosen since."""
+        now = self._clock()
+        pan, tilt = (0, 0) if at_once else (r.resting_jog(now) for r in self._ramps)
+        if pan or tilt:
+            preset, _, _ = fastest(self._pt_presets(self._mount_id))
+            self._mm.send_jog(self._mount_id, pan, -tilt, 0, 0, pt_preset=preset, axis_mask=0x03)
+        else:
+            st = self._mm.state(self._mount_id)
+            self._mm.send_jog(self._mount_id, 0, 0, 0, 0, pt_preset=st.active_pt_preset,
+                              sz_preset=st.active_sl_preset)
+        for ramp in self._ramps:
+            ramp.stopped()
 
     # ------------------------------------------------------------------
     # Tick — runs on the Qt main thread, must stay non-blocking
@@ -637,8 +620,13 @@ class TrackingLoop(QObject):
         if not self._context_logged:
             self._log_context()
 
+        now = self._clock()
+        grabbed = getattr(self._capture, "frames_grabbed", None)
+        if grabbed is None or grabbed != self._grabbed:
+            self._grabbed, self._picture_at = grabbed, now
+        frozen = now - self._picture_at >= LOST_STOP_S        # see LOST_STOP_S
+
         # ── YOLO detection (at most every DETECT_MIN_GAP_S) ───────────────
-        now = time.monotonic()
         if (self._detect_pending is None and self._detector.available
                 and now - self._last_detect_submit >= DETECT_MIN_GAP_S):
             self._last_detect_submit = now
@@ -663,7 +651,7 @@ class TrackingLoop(QObject):
                 # person — it prevents drift, it brings back a person the
                 # tracker lost, and it re-measures where their head is.
                 # Caught up first: the detection is of an older frame.
-                if self._tracking and self._selected_bbox is not None:
+                if self._tracking and self._selected_bbox is not None and not frozen:
                     people = self._catch_up()
                     match = self._person_for(self._selected_bbox, people)
                     if match is None and people:
@@ -752,29 +740,31 @@ class TrackingLoop(QObject):
             st.tracking_ticks += 1
             if not self._tracker.active:
                 st.lost_ticks += 1
-            if fresh is not None and fresh.success and fresh.bbox is not None:
+            if fresh is not None and fresh.success and fresh.bbox is not None and not frozen:
                 if not self._tracker.active:
                     st.stale_drives += 1     # cannot happen now; kept as the check
                 self._selected_bbox = fresh.bbox
                 self._drive_on(fresh.bbox)
-            elif (fresh is not None and not fresh.success) or not self._tracker.active:
+            elif frozen or (fresh is not None and not fresh.success) or not self._tracker.active:
                 # Lost the person.  Nothing is sent from the last position; YOLO
                 # looks for them near where they were.  After LOST_STOP_S the
-                # mount is stopped, once; after MAX_LOST_S tracking is given up.
+                # mount is brought to rest; after MAX_LOST_S tracking is given up.
                 if not self._lost_since:
-                    self._lost_since = now
-                if not self._lost_stopped and now - self._lost_since >= LOST_STOP_S:
-                    self._lost_stopped = True
-                    st.stops += 1
-                    pt_preset = self._mm.state(self._mount_id).active_pt_preset
-                    self._mm.send_jog(self._mount_id, 0, 0, 0, 0, pt_preset=pt_preset)
-                if now - self._lost_since >= MAX_LOST_S:
-                    self._tracking      = False
-                    self._selected_bbox = None
-                    self._aim_px        = None
-                    self._lost_since    = 0.0
-                    st.gave_up += 1
-                    self.tracking_lost.emit()
+                    self._lost_since = self._picture_at if frozen else now
+                gone = now - self._lost_since
+                quiet = (now - self._jogged_at >= QUIET_S
+                         and any(r.resting_jog(now) for r in self._ramps))
+                if gone >= LOST_STOP_S or quiet or self._lost_stopped:
+                    if not self._lost_stopped:
+                        self._lost_stopped = True
+                        st.stops += 1
+                    self._turn((0.0, 0.0), now)
+                if gone >= MAX_LOST_S and self._sent_zero:
+                    self._give_up("no new picture came" if frozen else "lost from sight")
+            if self._tracking and any(abs(r.turned) > far for r, far in zip(self._ramps, TOO_FAR)):
+                self._part()
+                self._give_up("the camera turned and turned and never reached them: "
+                              "this looks like another camera's picture")
 
         # ── Annotate frame — selected person green bbox ───────────────────
         # Detection box overlay (blue, numbered) is drawn by VideoLabel using Qt,
@@ -849,9 +839,14 @@ class TrackingLoop(QObject):
                          f"{st.reanchors} re-anchors ({st.found_near} near where "
                          f"YOLO last saw them), {st.dropped} trackers dropped as "
                          f"off the person, {st.dropped_unseen} as out of sight, "
-                         f"{st.stops} stop commands, "
+                         f"brought to rest {st.stops} times, "
                          f"{st.gave_up} tracks given up")
-            parts.append(f"mount jogged {st.jogs / secs:.1f}/s")
+            preset, vmax, accel = fastest(self._pt_presets(self._mount_id))
+            parts.append(f"mount jogged {st.jogs / secs:.1f}/s, turned at up to "
+                         f"{st.asked[0]:.1f} deg/s, tilted at {st.asked[1]:.1f}; Speed "
+                         f"{self.follow.speed:.0f} ({self.follow.why}), at the mount's speed "
+                         f"{preset} ({vmax:.0f} deg/s, {accel:.0f} deg/s^2), a position "
+                         f"every {self._pace.gap * 1000:.0f} ms")
             if st.aim_err:
                 e = sorted(st.aim_err)
                 parts.append(f"aim off target: median {e[len(e) // 2]:.0f} px, 90% within "
@@ -899,17 +894,20 @@ class TrackingLoop(QObject):
         self._aim_side = tuple(n or w for w, n in zip(self._aim_side, side))
 
     def _drive(self, bbox_cx: float, bbox_cy: float) -> None:
-        """Drive the mount to bring the aim point onto the target: each axis
-        at a speed proportional to its error (see TRACK_SPEED_DPS), within
-        what the active preset can do and stop from — or holding still while
-        the aim stays in the hold box (see HOLD_FRACTION).  CV's jogs only —
+        """Drive the mount to bring the aim point onto the target: each axis at a
+        speed in proportion to how far off it is (follow_law.py), or holding still
+        while the aim stays in the hold box (see HOLD_FRACTION).  CV's jogs only —
         the joystick's go their own way, curve and all."""
+        now = self._clock()
+        gap = self._pace.fresh(now)
         ex, ey = bbox_cx - self._target_cx, bbox_cy - self._target_cy
         # Hold or move, each axis for itself, decided on every fresh position
         # (sent below at the jog rate).  A box no bigger than the arrival
         # margin is no box: follow every movement.
         st = self._stats
         for i, (e, size) in enumerate(((ex, self._frame_w), (ey, self._frame_h))):
+            if abs(e) <= max(self._hold, ARRIVE_FRACTION) * size:
+                self._ramps[i].turned = 0.0
             if self._hold <= ARRIVE_FRACTION:
                 self._moving[i] = True
             elif not self._moving[i] and abs(e) > self._hold * size:
@@ -920,34 +918,42 @@ class TrackingLoop(QObject):
         if not any(self._moving):
             st.held += 1
 
-        pt_preset = self._mm.state(self._mount_id).active_pt_preset
-        vmax, accel = self._pt_preset_speed(self._mount_id, pt_preset)
-        pan_jog  = axis_jog(ex, self._gain_pan, self._frame_w, vmax, accel) \
-            if self._moving[0] else 0
-        tilt_jog = axis_jog(ey, self._gain_tilt, self._frame_w, vmax, accel) \
-            if self._moving[1] else 0
-        # Holding: one stop, then nothing — the radio carries no stream of
+        _, vmax, accel = fastest(self._pt_presets(self._mount_id))
+        self._turn([axis_speed(e, self._frame_w, self.follow.speed, self.follow.view,
+                               vmax, accel, gap) if moving else 0.0
+                    for e, moving in zip((ex, ey), self._moving)], now)
+
+    def _turn(self, speeds, now: float) -> None:
+        """Turn the head at these speeds, pan and tilt in deg/s: right and down
+        are positive.  0 brings an axis to rest."""
+        preset, vmax, accel = fastest(self._pt_presets(self._mount_id))
+        jogs = [jog_at(v, vmax) or ramp.resting_jog(now) for v, ramp in zip(speeds, self._ramps)]
+        # At rest: one stop, then nothing — the radio carries no stream of
         # zeros while the shot is still.
-        if not pan_jog and not tilt_jog and self._sent_zero:
+        if not any(jogs) and self._sent_zero:
             return
 
         # At most JOG_RATE_HZ.  The schedule moves on one interval per jog, so
         # at 30 ticks/s the jogs land on alternate ticks and on consecutive
         # ones by turns — 20 a second on average.  After a pause (a loss, or
         # the first jog) it restarts from now rather than catching up.
-        now = time.monotonic()
         if now < self._jog_due:
             return
         self._jog_due += JOG_INTERVAL_S
         if self._jog_due < now:
             self._jog_due = now + JOG_INTERVAL_S
+        self._jogged_at = now
+        st = self._stats
         st.jogs += 1
-        self._sent_zero = not pan_jog and not tilt_jog
+        self._sent_zero = not any(jogs)
+        for i, (v, ramp) in enumerate(zip(speeds, self._ramps)):
+            ramp.ask(v, accel, now)
+            st.asked[i] = max(st.asked[i], abs(v))
 
         # axis_mask=0x03: pan + tilt only — never interrupts a slider move.
-        # Positive err_y means subject is below target → tilt down = negative jog.
-        self._mm.send_jog(self._mount_id, pan_jog, -tilt_jog, 0, 0,
-                          pt_preset=pt_preset, axis_mask=0x03)
+        # Below the target is positive here, and tilting down a negative jog.
+        self._mm.send_jog(self._mount_id, jogs[0], -jogs[1], 0, 0,
+                          pt_preset=preset, axis_mask=0x03)
 
     def _person_for(self, ref: tuple, people: list[Person] | None = None) -> Person | None:
         """The detection (of the latest, or of `people`) that is the person
@@ -1045,6 +1051,6 @@ class TrackingLoop(QObject):
         self._take_head(person)
         self._last_seen   = person
         self._unconfirmed = 0
-        self._confirmed_at = time.monotonic()
+        self._confirmed_at = self._clock()
         self._stats.reanchors += 1
         log.debug(f"tracker re-anchored to YOLO detection {person.bbox}")

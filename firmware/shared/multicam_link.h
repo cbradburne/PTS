@@ -17,6 +17,10 @@
  * that camera releases it (multicam_hold.h): this page tells the tracker so,
  * and why.
  *
+ * It tells the tracker what each camera says of its lens and of the picture it
+ * records, and the mount's own speeds: how fast to turn after somebody depends on
+ * them (docs/multicam/law.js).
+ *
  * And it tells the tracker where the cameras are in the multiview, so that nobody
  * has to say it twice: the hub knows each camera's input at the switcher
  * (locations.h), and the switcher says which input each window shows. What a
@@ -129,7 +133,7 @@ ol li:first-child{border-top:0;}
   <section>
     <h2>Mounts</h2>
     <table>
-      <thead><tr><th>Camera</th><th>Hub last heard it</th><th>Speed preset</th><th>Tracker</th></tr></thead>
+      <thead><tr><th>Camera</th><th>Hub last heard it</th><th>Lens</th><th>Tracker</th></tr></thead>
       <tbody id="mounts"></tbody>
     </table>
     <p class="hint">Only pan and tilt, and only while the tracker's Move mounts is on. A mount stops by itself half a second after its last move. Moving a camera any other way (a jog, a position, a look-at subject, a slide, a run, E-STOP), from anywhere, takes it back from the tracker, and so does CV Track on the PC app, for as long as it runs.</p>
@@ -148,7 +152,7 @@ const PROTOCOL = 'pts-multicam-link', VERSION = 1;   // docs/multicam/link.js
 const NUM_MOUNTS = 20, HUB_SENTINEL = 0xFE;         // shared/protocol.h
 const CMD_GET_CONFIG = 0x12, CMD_STATUS = 0x80, CMD_CONFIG_REPORT = 0x86;
 const CMD_MC_TAKE = 0xB0, CMD_MC_LET_GO = 0xB1, CMD_MC_JOG = 0xB2, CMD_MC_RELEASED = 0xB3;
-const CMD_LOCATION = 0xB9, CMD_MULTIVIEW = 0xBA;
+const CMD_LOCATION = 0xB9, CMD_MULTIVIEW = 0xBA, CMD_CAM_STATUS = 0xA2;
 const LOC_ASK = 0, LOC_MULTIVIEWS = 4, LOC_MAX = 4, LOC_FIXED = 19, ATEM_CONNECTED = 3;   // shared/locations.h
 const STOP_WORTH_MS = 750;         // after its last moving jog, a mount has stopped by itself
 const LATE_MS = 250;               // a jog this old when it gets here is out of date: dropped
@@ -156,6 +160,7 @@ const TRACKER_SILENT_MS = 1000;    // no hello for this long: the tracker has go
 const RECONNECT_MS = 1000;
 const BACKED_UP = 2048;            // bytes waiting in the socket: drop a jog, never queue it
 const WHERE_MS = 5000;             // the locations and multiviews are asked for this often
+const ASK_AGAIN_MS = 2000;         // a mount's speeds not said for this long: asked again
 const VIEWS_LATE_MS = 3000;        // a connected switcher's multiviews not heard for this long: it has none
 const VIEWS_KEPT = 8;              // switchers whose multiviews this browser keeps
 const KEY_ADDR = 'pts.multicam.trackerAddress';
@@ -223,6 +228,19 @@ function packets(buf) {
     off += 9 + plen;
   }
   return out;
+}
+
+// What a camera says of its lens or of the picture it records, from its own report
+// passed on in CMD_CAM_STATUS ([4] the category, [5] the parameter, int16s from
+// [8], little-endian); {} for all its others. windowed: a crop of the sensor, so a
+// closer shot through the same lens.
+const FORMAT_WINDOWED = 0x10;                // as pc_app/comms/protocol.py
+function readCamera(p) {
+  const v = new DataView(p.buffer, p.byteOffset, p.byteLength), at = i => v.getInt16(8 + 2 * i, true);
+  if (p[4] === 0 && p[5] === 7 && p.length >= 10) return { focal: at(0) };
+  if (p[4] === 1 && p[5] === 9 && p.length >= 16)
+    return { format: [at(2), at(3), p.length >= 18 && (at(4) & FORMAT_WINDOWED) !== 0] };
+  return {};
 }
 
 // A location, from CMD_LOCATION, or null.
@@ -298,7 +316,8 @@ function createLink({ openSocket, openWindow, store, now, wall = () => Date.now(
                       id = 1 + Math.floor(Math.random() * 0xFFFF) }) {
   const mounts = {};
   for (let i = 1; i <= NUM_MOUNTS; i++)
-    mounts[i] = { pt: 0, sl: 0, heardAt: null, presets: null, asked: false, movedAt: null,
+    mounts[i] = { pt: 0, sl: 0, heardAt: null, presets: null, askedAt: -Infinity, movedAt: null,
+                  focal: null, format: null,
                   jogs: 0, dropped: 0, late: 0, lateSaidAt: -Infinity, released: '', taken: false };
   const at = readKept(store.get(KEY_PLACE)).at;
   const L = {
@@ -328,7 +347,7 @@ function createLink({ openSocket, openWindow, store, now, wall = () => Date.now(
     ws.onopen = () => {
       if (L.ws !== ws) return;
       L.wsOpen = true;
-      for (const m of Object.values(mounts)) m.asked = false;
+      for (const m of Object.values(mounts)) m.askedAt = -Infinity;
       log('Connected to the hub');
       L.viewsOf = null;
       L.askWhere();
@@ -362,8 +381,11 @@ function createLink({ openSocket, openWindow, store, now, wall = () => Date.now(
         if (pt >= 1 && pt <= 4) m.pt = pt;
         if (sl >= 1 && sl <= 4) m.sl = sl;
         m.heardAt = now();
-        if (!m.asked && L.sendBytes(buildPkt(L.seq = (L.seq + 1) & 0xFFFF, p.mount, CMD_GET_CONFIG, null)))
-          m.asked = true;     // its speed presets, in a CONFIG_REPORT
+        // Its speeds, in a CONFIG_REPORT: asked once a connection, and again until it has said.
+        if (now() - m.askedAt >= (m.presets ? Infinity : ASK_AGAIN_MS) &&
+            L.sendBytes(buildPkt(nextSeq(), p.mount, CMD_GET_CONFIG, null))) m.askedAt = now();
+      } else if (p.cmd === CMD_CAM_STATUS) {
+        Object.assign(m, readCamera(p.payload));
       } else if (p.cmd === CMD_CONFIG_REPORT && p.payload.length >= 33) {
         const v = new DataView(p.payload.buffer, p.payload.byteOffset);
         m.presets = [0, 1, 2, 3].map(i => [v.getUint32(1 + i * 8, false), v.getUint32(5 + i * 8, false)]);
@@ -493,7 +515,8 @@ function createLink({ openSocket, openWindow, store, now, wall = () => Date.now(
   L.state = () => {
     const t = now(), out = {};
     for (const [cam, m] of Object.entries(mounts))
-      if (m.heardAt !== null) out[cam] = { pt: m.pt, presets: m.presets, heard: Math.round(t - m.heardAt) / 1000 };
+      if (m.heardAt !== null) out[cam] = { pt: m.pt, presets: m.presets, heard: Math.round(t - m.heardAt) / 1000,
+                                           focal: m.focal, format: m.format };
     return { pts: PROTOCOL, v: VERSION, type: 'state', hub: L.wsOpen, mounts: out, place: L.place() };
   };
 
@@ -705,7 +728,8 @@ function boot() {
       cam.appendChild(chip);
       tr.appendChild(cam);
       tr.appendChild(m.heardAt === null ? cell('not yet', 'dim') : cell(((t - m.heardAt) / 1000).toFixed(1) + ' s ago'));
-      tr.appendChild(m.pt ? cell(String(m.pt) + (m.presets ? ' · ' + m.presets[m.pt - 1][0] + '°/s' : '')) : cell('not known', 'dim'));
+      const f = m.format;
+      tr.appendChild(m.focal > 0 ? cell(`${m.focal} mm${f ? `, ${f[0]}×${f[1]}${f[2] ? ' crop' : ''}` : ''}`) : cell('not known', 'dim'));
       const moving = m.movedAt !== null && t - m.movedAt < STOP_WORTH_MS;
       const busy = c && c.state && c.state !== 'idle';
       tr.appendChild(busy ? cell(c.state + (moving ? ' · moving' : ''), moving ? 'go' : '')

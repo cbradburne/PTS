@@ -257,7 +257,7 @@ assert steps(got) == [
     "FE: ctrl 7 59 .", "FE: data 7 234 .", "01: mount 1: B6 243 .", "05: mount 5: B5 13 .",
     "F2: sat fd 40: B6 243 .", "F1: .", "F3: .", "F0: .", "FF: .", "00: .", "FD: ."], got
 assert moving.strip() == "0" + "01110111" + "0", f"it would restart under a moving mount, or never: {moving}"
-fwd = block(HUB, "static void forward_to_mounts(const ParsedPacket &pkt, uint8_t src, uint32_t ws_client) {")
+fwd = block(HUB, "static void forward_to_mounts(const ParsedPacket &pkt, uint8_t src, uint32_t from) {")
 assert fwd.index("fw_route(pkt); return;") < fwd.index("handle_pairing_cmd") < fwd.index("multicam_note_cmd")
 stamped = HUB[HUB.index("if ((hpk.cmd == CMD_HEALTH &&"):]
 assert "hpk.cmd == CMD_FW_STATE) {" in stamped[:400] and "SAT_ADDR_BASE + i + 1" in stamped[:700], \

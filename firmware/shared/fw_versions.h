@@ -25,6 +25,11 @@
  */
 
 // ── hub ─────────────────────────────────────────────────────────────────────
+//   6  2026-12-26  An E-STOP, from any device, ends CV Track and the jogs of an OSC
+//                  button, and a stick that is still held does nothing until it has
+//                  been let go: each used to set the camera going again at once. The
+//                  person tracker's page gets each camera's lens and recording format,
+//                  which set how fast it follows.
 //   5  2026-12-25  Stored positions have a thin white border in the web app, no longer
 //                  a red one. Red is left to the camera on air.
 //   4  2026-12-25  On a computer's USB port it no longer loses part of what the PC app
@@ -40,7 +45,7 @@
 //                  or over OSC. Locations: each with its own cameras, switcher and
 //                  screens. Camera numbers up to 20. The person tracker's windows come
 //                  from the switcher.
-#define FW_VERSION_HUB        5
+#define FW_VERSION_HUB        6
 
 // ── sat ─────────────────────────────────────────────────────────────────────
 //   4  2026-12-25  Stored positions have a thin white border in the web app, no longer

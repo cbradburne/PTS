@@ -27,7 +27,10 @@
 //     state   in answer to every hello: { hub: connected to the hub?,
 //             mounts: { cam: { pt: its pan/tilt preset 1-4, or 0 until the
 //             hub has said, presets: [[deg/s, deg/s^2] x 4] or null,
-//             heard: seconds since the hub last heard it, or null } },
+//             heard: seconds since the hub last heard it, or null,
+//             focal: its camera's lens in mm, format: what the camera records,
+//             [width, height, a crop of the sensor or not]; each null while the
+//             camera has said nothing } },
 //             place: the location the hub's page is set to, { name, cams: its
 //             PTS cameras, said: the switcher says what its multiviews show
 //             (else it is the usual arrangement), views: one for each
@@ -57,6 +60,7 @@ export const WHY_MAX = 160;        // a release's reason, at most this long
 
 const isCam = c => Number.isInteger(c) && c >= 1 && c <= MAX_CAMERAS;
 const isPreset = p => Array.isArray(p) && p.length === 2 && p.every(v => Number.isFinite(v) && v >= 0);
+const isFormat = f => Array.isArray(f) && f.length === 3 && f.slice(0, 2).every(v => Number.isInteger(v) && v > 0);
 
 // The mounts as the hub's page describes them, kept only where well formed.
 function cleanMounts(m) {
@@ -69,7 +73,9 @@ function cleanMounts(m) {
     const presets = Array.isArray(v.presets) && v.presets.length === 4 && v.presets.every(isPreset)
       ? v.presets.map(p => p.slice()) : null;
     const heard = Number.isFinite(v.heard) && v.heard >= 0 ? v.heard : null;
-    out[cam] = { pt, presets, heard };
+    const focal = Number.isFinite(v.focal) && v.focal > 0 ? v.focal : null;
+    const format = isFormat(v.format) ? [v.format[0], v.format[1], v.format[2] === true] : null;
+    out[cam] = { pt, presets, heard, focal, format };
   }
   return out;
 }

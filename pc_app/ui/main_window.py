@@ -1674,7 +1674,7 @@ class MainWindow(QMainWindow):
                 # and a slide under way carries on, now aimed at the subject.
                 cv = getattr(self, "_cv_window", None)
                 if cv and cv.tracking_mount_id == mount_id:
-                    cv.stop_tracking()
+                    cv.stop_tracking(at_once=True)
                 # Always send CMD_SWITCH_SUBJECT — the firmware handles both
                 # states, so there is no need to gate on look_at_active (which
                 # can be up to 100 ms stale).  Mid-move it retargets pan/tilt on

@@ -24,8 +24,9 @@ WHAT THIS TEST IS PROTECTING.
   the tracking loop    claims as a person is picked, before any jog; renews on
                        every tick, with a frame or without; lets go when it
                        gives up (which does not call stop_tracking), after its
-                       stop when stopped, when moved to another camera (before
-                       that camera's first jog), and on shutdown
+                       stop when stopped, when moved to another camera (the old
+                       one stopped, and before the new one's first jog), on
+                       shutdown, a stop first; after an E-STOP with no jog at all
 
 Run directly, or via tools/run_tests.sh with the rest.
 """
@@ -91,7 +92,7 @@ for cam, on in ((1, True), (3, False), (5, True)):
 # An older hub knows nothing of it: its routing sends a packet on only to every
 # mount (0) or to one (1-5), so one to the hub goes nowhere.  To the camera, it
 # would reach the mount and be refused (NACK_UNKNOWN_CMD) once a second.
-fwd = HUB[HUB.index("static void forward_to_mounts(const ParsedPacket &pkt, uint8_t src, uint32_t ws_client) {"):]
+fwd = HUB[HUB.index("static void forward_to_mounts(const ParsedPacket &pkt, uint8_t src, uint32_t from) {"):]
 route = fwd[fwd.index("if (pkt.mount_id == MOUNT_BROADCAST) {"):fwd.index("// Intercept JOG")]
 assert re.fullmatch(r"if \(pkt\.mount_id == MOUNT_BROADCAST\) \{\s*broadcast_to_mounts_routed\(raw, raw_len, false\);\s*"
                     r"\} else if \(pkt\.mount_id >= 1 && pkt\.mount_id <= NUM_MOUNTS\) \{\s*"
@@ -185,7 +186,7 @@ print("\n4. the tracking loop:")
 
 
 class St:
-    active_pt_preset = 2
+    active_pt_preset = active_sl_preset = 2
 
 
 class FakeMM:
@@ -268,7 +269,9 @@ assert tick() == [], "half a second on: nothing"
 clock.t += every
 assert tick() == [("claim", 1, True)], \
     "renewed on a tick with no frame: the claim is kept before anything in a tick can return"
+n = len(sent)
 loop.set_mount(2)
+assert sent[n:] == [("jog", 1, 0, 0)], f"moved to PTS 2, and PTS 1 not stopped: {sent[n:]}"
 got = tick(lambda: loop._mm.send_jog(loop._mount_id, 300, 0))
 assert got == [("claim", 1, False), ("claim", 2, True), ("jog", 2, 300, 0)], \
     f"moved to PTS 2: PTS 1 let go and PTS 2 claimed before PTS 2's first jog, {got}"
@@ -289,6 +292,11 @@ n = len(sent)
 loop.stop_tracking()
 loop.shutdown()                                    # as the CV window closes: stop, then shut down
 assert sent[n:] == [("jog", 2, 0, 0), ("claim", 2, False)], f"stopped and shut down: let go once, {sent[n:]}"
+loop.select_person((600, 200, 80, 300))
+n = len(sent)
+loop.let_go()                                      # an E-STOP has stopped the mount
+assert sent[n:] == [("claim", 2, False)] and not loop.is_tracking, \
+    f"after an E-STOP: the camera let go, and nothing else sent, {sent[n:]}"
 loop2 = tl.TrackingLoop(mmf, cap, detector=NoYolo())
 loop2._timer.stop()
 loop2._tracker = FakeTracker()
@@ -296,7 +304,8 @@ loop2.set_mount(3)
 loop2.select_person((600, 200, 80, 300))
 n = len(sent)
 loop2.shutdown()
-assert sent[n:] == [("claim", 3, False)], f"shut down while tracking: let go, {sent[n:]}"
+assert sent[n:] == [("jog", 3, 0, 0), ("claim", 3, False)], \
+    f"shut down while tracking: stopped and let go, {sent[n:]}"
 print("   claims as a person is picked; renews on ticks with no frame; moved to another\n"
       "   camera, lets the old one go and claims the new before its first jog; lets go\n"
       "   when it gives up, after its stop when stopped, once on stop + shutdown, and\n"

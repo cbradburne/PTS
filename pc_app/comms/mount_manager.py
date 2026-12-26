@@ -55,7 +55,7 @@ from .protocol import (
     # camera and position names (the hub's)
     pkt_names_get, pkts_name_set, decode_names, decode_names_rev,
     # CV Track's claim on a camera, against the multicam tracker
-    pkt_mc_pc_track,
+    pkt_mc_pc_track, decode_mc_pc_track_lost,
     MOUNT_EVENT_PAYLOAD_LEN, MOUNT_EVENT_ISOLATED, MOUNT_EVENT_TX_WEDGE,
     MOUNT_EVENT_TX_WEDGE_REBOOT,
     MOUNT_EVENT_NOMEM_REBOOT, MOUNT_EVENT_NOMEM_CURED,
@@ -702,6 +702,10 @@ class MountManager(QObject):
 
     # No connection to the hub, so a command was dropped (True: an E-STOP)
     not_sent               = pyqtSignal(bool)
+    # E-STOP was pressed in this app, sent or not (mount_id, 0: all of them)
+    e_stopped              = pyqtSignal(int)
+    # The hub took a camera from CV Track: an E-STOP on another device (camera, how)
+    cv_track_lost          = pyqtSignal(int, str)
 
     # Pairing management (hub-owned mount table; nothing stored locally)
     mount_table_updated    = pyqtSignal(list)          # a 6-byte MAC per camera; all-zero = unbound
@@ -995,6 +999,7 @@ class MountManager(QObject):
         Logged, sent or not.  An E-STOP that did nothing used to look in the log like
         one that was never pressed (2026-12-23)."""
         sent = self._bridge.send_immediate(pkt_e_stop(mount_id))
+        self.e_stopped.emit(mount_id)          # after it: nothing here may delay it
         if sent is False:
             log.warning("E-STOP pressed, but NOT SENT to %s: no connection to the hub",
                         _whom(mount_id))
@@ -1589,6 +1594,11 @@ class MountManager(QObject):
 
         # Hub-level pairing packets carry the hub sentinel (0xFE), so they must
         # be handled BEFORE the 1-5 mount guard below.
+        if pkt.cmd == Cmd.MC_PC_TRACK:
+            lost = decode_mc_pc_track_lost(pkt.payload)
+            if lost is not None:
+                self.cv_track_lost.emit(*lost)
+            return
         if pkt.cmd == Cmd.MOUNT_TABLE:
             try:
                 self._mount_table = decode_mount_table(pkt.payload)
