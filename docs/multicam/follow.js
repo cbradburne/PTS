@@ -22,7 +22,9 @@
 // person when people cross is one of the things this watch-only stage is for.
 //
 // A person is { box: [x, y, w, h], head: [x, y] or null, from: 'face' |
-// 'shoulders' | '' }, in the pixels of the camera's window.
+// 'shoulders' | 'body' (not seen: where it must be) | '', sure: how sure the
+// detector is of the face, body: the middle of their { shoulders, hips }, those
+// that are seen }, in the pixels of the camera's window.
 //
 // Pure: no page, no browser. tools/test_multicam_follow.py runs it in node.
 
@@ -32,6 +34,20 @@ export const ARRIVE_FRACTION = 0.015;  // once moving, until it is back within t
 export const IOU_REANCHOR = 0.30;      // boxes overlapping this much are the same person
 export const REACQUIRE_WIDTHS = 1.5;   // else the nearest head within this many box widths
 export const MAX_LOST_S = 2.0;         // unseen this long and the tracker gives up
+export const SURE_FACE = 0.90;         // a face the detector is this sure of is one
+export const FACE_OFF = 0.06;          // another only this near, of their height, to where it must be
+
+// A HIDDEN HEAD. Something before somebody's head leaves a box of what shows
+// below it, and no head. The top of that box was aimed at then: the PC tracker
+// turned a camera 15 degrees down to somebody's belt (2026-12-26). So the head
+// is where it was to their hips, or their shoulders, when it was last seen.
+// With their shoulders hidden too, whatever hides them pushes the hips down, by
+// up to this share of their height: the tilt holds until they are further off
+// than that. Measured 2026-12-26 with RTMO-s, 126 pictures of people with
+// something before their head, down to 60% of their height: all of them found;
+// the hips up to 7% too low with the shoulders in sight, 19% without; the top of
+// the box 52%.
+export const HIDDEN_DOWN = 0.2;
 
 // A window whose picture has been exactly the same, to the last pixel, for
 // this long has frozen. A camera's picture never is: there is always noise in
@@ -54,7 +70,7 @@ export function iou(a, b) {
 }
 
 // The head, as the pose model places it; else the top centre of the box
-// (tracking_loop._head_or_top).
+// (tracking_loop._head_or_top). For the person followed: Follower._headOf.
 export function aimOf(p) {
   if (p.head) return [p.head[0], p.head[1]];
   const [x, y, w] = p.box;
@@ -62,6 +78,8 @@ export function aimOf(p) {
 }
 
 const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+const plus = (a, b) => [a[0] + b[0], a[1] + b[1]];
+const less = (a, b) => [a[0] - b[0], a[1] - b[1]];
 
 // One camera's window: the people in it, and the one being followed.
 export class Follower {
@@ -71,6 +89,10 @@ export class Follower {
     this.state = 'idle';          // idle | following | searching | lost
     this.box = null;              // the followed person's last box
     this.aim = null;              // ... and their head
+    this.ways = {};               // from their hips and shoulders to it, when it was last seen
+    this.tall = 0;                // how tall their box was then; 0: not seen since the pick
+    this.wide = 0;                // how wide they are, not what shows of them beside a pole
+    this.hidden = false;          // neither it nor their shoulders are seen
     this.picked = null;           // index into people, this round
     this.moving = [false, false]; // would the mount move: pan, tilt
     this.err = [0, 0];            // head minus target, pixels
@@ -136,11 +158,9 @@ export class Follower {
     this.picks += 1;
     this.note = '';
     this.state = 'following';
-    this.box = p.box;
-    this.aim = aimOf(p);
-    this.picked = this.people.indexOf(p);
-    this.lostSince = null;
-    this.lostFor = 0;
+    this.ways = {};
+    this.tall = this.wide = 0;
+    this._found(p);
     // A pick re-arms both axes: the PC tracker centres a new pick at once.
     this.moving = [true, true];
     this._judge();
@@ -161,11 +181,7 @@ export class Follower {
     if (match) {
       if (this.state === 'searching') this.switches += 1;
       this.state = 'following';
-      this.picked = this.people.indexOf(match);
-      this.box = match.box;
-      this.aim = aimOf(match);
-      this.lostSince = null;
-      this.lostFor = 0;
+      this._found(match);
       this._judge();
       return;
     }
@@ -173,6 +189,41 @@ export class Follower {
     this.lostFor = now - this.lostSince;
     this.state = this.lostFor >= MAX_LOST_S ? 'lost' : 'searching';
     this.moving = [false, false];    // the PC tracker stops: nothing to aim at
+  }
+
+  // This round's detection of the person followed.
+  _found(p) {
+    this.picked = this.people.indexOf(p);
+    this.box = p.box;
+    const [head, from] = this._headOf(p);
+    this.aim = head;
+    this.people[this.picked] = { ...p, head: from ? head : null, from };
+    this.wide = Math.max(p.box[2], p.box[3] / 3, 0.99 * this.wide);
+    this.lostSince = null;
+    this.lostFor = 0;
+  }
+
+  // Where their head must be, by p's hips or shoulders; null if those say nothing.
+  _byBody(p) {
+    const part = ['hips', 'shoulders'].find(k => p.body && p.body[k] && this.ways[k]);
+    return part ? plus(p.body[part], this.ways[part]) : null;
+  }
+
+  // Where it is, and by what (A HIDDEN HEAD, above).
+  _headOf(p) {
+    const must = this._byBody(p);
+    const face = p.from === 'face' &&
+                 (p.sure >= SURE_FACE || !must || dist(p.head, must) <= FACE_OFF * this.tall);
+    this.hidden = !face && !(p.body && p.body.shoulders);
+    if (face) {
+      for (const k of Object.keys(p.body || {})) this.ways[k] = less(p.head, p.body[k]);
+      this.tall = p.box[3];
+    }
+    if (face || !this.tall) return [aimOf(p), p.from];       // or never seen since the pick
+    if (must) return [must, 'body'];
+    if (p.head) return [p.head.slice(), p.from];
+    const [x, , w] = p.box;                                  // above what shows of them, somewhere
+    return [[Math.min(x + w, Math.max(x, this.aim[0])), this.aim[1]], 'body'];
   }
 
   // This round's detection of the person being followed: the box that overlaps
@@ -186,24 +237,25 @@ export class Follower {
       if (v > bestIou) { bestIou = v; best = p; }
     }
     if (bestIou >= IOU_REANCHOR) return best;
-    const reach = REACQUIRE_WIDTHS * this.box[2];
+    const reach = REACQUIRE_WIDTHS * this.wide;
     let near = null, nd = Infinity;
     for (const p of this.people) {
-      const d = dist(aimOf(p), this.aim);
+      const d = dist(p.from === 'face' ? p.head : this._byBody(p) || aimOf(p), this.aim);
       if (d <= reach && d < nd) { nd = d; near = p; }
     }
     return near;
   }
 
   // Hold or move, each axis for itself (tracking_loop.TrackingLoop._drive):
-  // pan against the width, tilt against the height.
+  // pan against the width, tilt against the height, and less readily while the
+  // head is hidden (HIDDEN_DOWN).
   _judge() {
     const [w, h] = this.size, hold = this.hold;
     const ex = this.aim[0] - this.target[0], ey = this.aim[1] - this.target[1];
     this.err = [ex, ey];
-    [[ex, w], [ey, h]].forEach(([e, size], i) => {
-      if (hold <= ARRIVE_FRACTION) this.moving[i] = true;
-      else if (!this.moving[i] && Math.abs(e) > hold * size) this.moving[i] = true;
+    [[ex, w, 0], [ey, h, this.hidden ? HIDDEN_DOWN * this.tall : 0]].forEach(([e, size, more], i) => {
+      if (hold <= ARRIVE_FRACTION && !more) this.moving[i] = true;
+      else if (!this.moving[i] && Math.abs(e) > hold * size + more) this.moving[i] = true;
       else if (this.moving[i] && Math.abs(e) <= ARRIVE_FRACTION * size) this.moving[i] = false;
     });
   }

@@ -49,8 +49,9 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 REPO = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "pc_app"))
 
-import numpy as np                                              # noqa: E402
 from PyQt6.QtWidgets import QApplication                        # noqa: E402
+
+from cv_picture import ground, in_part                          # noqa: E402
 
 app = QApplication.instance() or QApplication([])
 
@@ -105,7 +106,7 @@ class Camera:
     def get_frame(self):
         t = self.now()
         self.grabbed, self.at = self.grabbed + (self.fps or 0) * (t - self.at), t
-        return np.zeros((H, W, 3), np.uint8)
+        return ground(W, H)
 
     def __getattr__(self, name):
         if name == "frames_grabbed" and self.__dict__["fps"] is not None:
@@ -138,7 +139,7 @@ class Detector:
     people = ()
 
     def detect_people(self, frame):
-        return list(self.people)
+        return in_part(self.people, frame)
 
 
 class AtOnce:
@@ -215,6 +216,14 @@ class Run:
             self.workers.answer()
             self.loop._tick()
         return self.mounts.sent[n:]
+
+    def walk(self, x, secs=1.0):
+        """Across the picture to there, in that time: a person does not jump."""
+        x0, y = self.off
+
+        def step(since):
+            self.off = (x0 + (x - x0) * min(1.0, since / secs), y)
+        return self.run(secs, step)
 
     def follow(self, secs=1.0):
         """Picked and followed so long; what the last jog was."""
@@ -330,13 +339,13 @@ sent = jogs(r.run(1.0))
 assert [s[1:] for s in jogs(r.mounts.sent[n:])] == [still(2), gentle(3, 0, 0)], \
     f"another camera, with nothing to do: {r.mounts.sent[n:]}: one stop to the old one, and one " \
     "to the new, which takes its head"
-r.off = (300, 0)
+r.walk(300)
 r.run(1.0)
 n = len(r.mounts.sent)
 r.loop.set_mount(3)
 assert len(r.mounts.sent) == n, "the same camera chosen again, and it was sent something"
 r.loop.set_mount(4)
-sent = jogs(r.mounts.sent[n:]) + jogs(r.run(1 / 30))
+sent = jogs(r.mounts.sent[n:]) + jogs(r.run(2 / 30))         # at the next jog there is
 assert sent[0][1:] == gentle(3, 1, 0) and sent[1][2] == 4 and sent[1][3] > 1, \
     f"another camera chosen while the old one turned: {sent}"
 assert abs(r.loop._ramps[0].turned) < 1, "the new camera begins with what the old one had turned"
@@ -484,6 +493,14 @@ def turned(r, secs, each=None):
     return way
 
 
+def between(a, b, since, stay, period):
+    """Where somebody is who stands at a for the first `stay` seconds of every `period`, and
+    at b for the rest: a second's walk from one to the other."""
+    t = since % period
+    there = (1.0 if since < period else min(1.0, t)) if t < stay else max(0.0, 1.0 - (t - stay))
+    return b + (a - b) * there
+
+
 far = {}
 for name, off, axis in (("right", (300, 0), 0), ("left", (-300, 0), 0), ("down", (0, 200), 1), ("up", (0, -200), 1)):
     for hold in (0.06, 0.0):
@@ -497,8 +514,9 @@ for name, off, axis in (("right", (300, 0), 0), ("left", (-300, 0), 0), ("down",
             f"given up {name}: the last jogs {sent[-2:]}: it was to slow down first"
         far[name] = way
 for name, each in (
+        # The target is moved past them, so that they are never at it.
         ("to and fro, further one way than back",
-         lambda r: lambda t: setattr(r, "off", (300, 0) if t % 10 < 7 else (-300, 0))),
+         lambda r: lambda t: r.loop.set_target(0.0 if t % 10 < 7 else 600.0, -H / 6)),
         ("lost on the way, again and again",
          lambda r: lambda t: (setattr(r, "held", t % 6 < 5), setattr(r, "seen", t % 6 < 5)))):
     r = Run(300, 0)
@@ -508,7 +526,7 @@ for name, each in (
 # Somebody walking round the camera is reached again and again: no such thing.
 for hold in (0.06, 0.0):
     r = Run(300, 0, hold=hold)
-    way = turned(r, 90.0, lambda t: setattr(r, "off", (300, 0) if t % 8 < 6 else (8, 0)))[0]
+    way = turned(r, 90.0, lambda t: setattr(r, "off", (between(300, 8, t, 6, 9), 0)))[0]
     assert r.loop.is_tracking and not r.over and way > 800, \
         f"followed {way:.0f} degrees round, back at the target every few seconds, box {hold}: {r.over}"
 # ... and what the last one had turned is not the next one's.

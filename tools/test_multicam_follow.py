@@ -26,6 +26,13 @@ WHAT THIS TEST IS PROTECTING.
                             would run on towards someone it can never reach),
                             given up at the usual time, followed again if it
                             moves before; two new pictures a second are enough
+  a hidden head             something before it leaves a box of the legs, and
+                            its top is no head: the head is where it was to
+                            their hips, or their shoulders, and the tilt holds
+                            unless they are clearly further down; nothing but
+                            feet, and it stays as high as it was; a face the
+                            detector is not sure of, far from there, is none;
+                            behind a pole and out again, they are found
   hold or move              each axis for itself, as the PC tracker: hold until
                             the head leaves the box, then move until it is back
                             within the arrival margin; a hold box of 0 always
@@ -61,8 +68,8 @@ const follower = (people, hold = F.HOLD_FRACTION, now = 0) => {
   const f = new F.Follower(); f.update(people, W, H, THIRD, hold, now); return f;
 };
 const out = {
-  consts: Object.fromEntries(['HOLD_FRACTION', 'ARRIVE_FRACTION', 'IOU_REANCHOR', 'REACQUIRE_WIDTHS', 'MAX_LOST_S']
-                            .map(k => [k, F[k]])),
+  consts: Object.fromEntries(['HOLD_FRACTION', 'ARRIVE_FRACTION', 'IOU_REANCHOR', 'REACQUIRE_WIDTHS', 'MAX_LOST_S',
+                              'SURE_FACE', 'FACE_OFF'].map(k => [k, F[k]])),
   headHeight: L.DEFAULT_HEAD_HEIGHT,
 };
 
@@ -154,6 +161,47 @@ f = follower([right], F.HOLD_FRACTION, 300); f.pickAt(TX + 200, TY + 50);
 let ever = false;                                         // two new pictures a second, 12 rounds of them
 for (let i = 1; i <= 60; i++) ever = show(f, 300 + i / 12, i % 6 !== 0)[1] || ever;
 out.frozen.slow = [ever, f.state];
+
+// 7. a hidden head. Someone 300 px tall whose eyes are at (hx, hy), 20 px below their crown; what shows of them
+// is what is below `cut` of their height, and the hips are found `down` px too low.
+const body = (hx, hy, { cut = 0, down = 0, hips = true, shoulders = cut < 0.2, face = cut < 0.05, sure = 0.97, w = 100 } = {}) => {
+  const top = hy - 20, y = top + cut * 300, parts = {};
+  if (shoulders) parts.shoulders = [hx, hy + 45];
+  if (hips) parts.hips = [hx + 4, hy + 130 + down];
+  const from = face ? 'face' : shoulders ? 'shoulders' : '';
+  return { box: [hx - w / 2, y, w, top + 300 - y], head: face ? [hx, hy] : shoulders ? [hx, hy + 45 - 22] : null, from, sure, body: parts };
+};
+const HX = TX + 10, HY = TY + 5, last = f => [f.state, f.aim.map(Math.round), f.moving.slice(), f.people[f.picked] ? f.people[f.picked].from : null];
+// Followed, centred and at rest, then what `more` makes of them, a round each.
+const goOn = (more, start = body(HX, HY)) => {
+  const f = follower([start]); f.pickCentral(); let t = 0;
+  for (let i = 0; i < 3; i++) f.update([start], W, H, THIRD, F.HOLD_FRACTION, t += 0.1);
+  return [last(f), ...more.map(p => { f.update(p ? [p] : [], W, H, THIRD, F.HOLD_FRACTION, t += 0.1); return last(f); }), f];
+};
+out.hidden = {};
+out.hidden.comes = goOn([0.12, 0.3, 0.45, 0.6, 0.6].map((cut, i) => body(HX, HY, { cut, down: 14 * i })).concat([body(HX, HY)])).slice(0, -1);
+out.hidden.snap = goOn([body(HX, HY, { cut: 0.45 })]).pop().snapshot();
+out.hidden.feet = goOn([0.5, 0.65, 0.8].map((cut, i) => body(HX + 25 * (i + 1), HY, { cut, hips: false }))).slice(0, -1);
+const wrong = { box: body(HX, HY).box, head: [HX, HY + 55], from: 'face', body: { hips: [HX + 4, HY + 130] } };
+out.hidden.wrong = goOn([{ ...wrong, sure: 0.72 }]).slice(0, -1);
+out.hidden.sure = goOn([{ ...wrong, sure: 0.93 }]).slice(0, -1);
+out.hidden.near = goOn([{ ...wrong, head: [HX, HY + 15], sure: 0.72 }]).slice(0, -1);
+out.hidden.turned = goOn([body(HX, HY + 45, { face: false })]).slice(0, -1);      // their back to the camera, a step down
+out.hidden.lectern = goOn([body(HX, HY, { face: false, hips: false })]).slice(0, -1);
+const lamp = body(HX, HY, { face: false, down: 5 });      // their shoulders found 30 px too low, their hips 5
+lamp.body.shoulders[1] += 30;
+out.hidden.lamp = goOn([lamp]).slice(0, -1);
+out.hidden.little = goOn([body(HX, HY + 45, { cut: 0.5 })]).slice(0, -1);         // the same, and hidden down to the belt
+out.hidden.sits = goOn([body(HX, HY + 110, { cut: 0.4 })]).slice(0, -1);
+const strip = (x, w) => ({ ...body(HX, HY, { hips: false, face: false, shoulders: false }), box: [x, HY - 20, w, 300] });
+out.hidden.pole = goOn([strip(HX + 30, 20), strip(HX + 42, 8), null, null, body(HX + 120, HY)]).slice(0, -1);
+out.hidden.sudden = goOn([body(HX, HY, { cut: 0.75 })]).slice(0, -1);
+const never = body(HX, HY, { cut: 0.4 });
+out.hidden.never = goOn([never], never).slice(0, -1);
+f = goOn([]).pop();                                       // someone else is picked, of whom there is no head to see
+const other = { ...body(200, HY, { cut: 0.4 }), body: { hips: [200, HY + 170] } };
+f.update([body(HX, HY), other], W, H, THIRD, F.HOLD_FRACTION, 9);
+out.hidden.other = [f.pickAt(200, HY + 200), last(f), other.box];
 console.log(JSON.stringify(out));
 """
 
@@ -169,7 +217,8 @@ J = json.loads(r.stdout)
 # ---- 1. the PC tracker's numbers --------------------------------------------------
 print("1. the PC tracker's numbers:")
 src = (REPO / "pc_app" / "cv" / "tracking_loop.py").read_text()
-for name in ("HOLD_FRACTION", "ARRIVE_FRACTION", "IOU_REANCHOR", "REACQUIRE_WIDTHS", "MAX_LOST_S"):
+for name in ("HOLD_FRACTION", "ARRIVE_FRACTION", "IOU_REANCHOR", "REACQUIRE_WIDTHS", "MAX_LOST_S",
+             "SURE_FACE", "FACE_OFF"):
     m = re.search(rf"^{name}\s*=\s*([0-9.]+)", src, re.M)
     assert m, f"{name} is no longer in tracking_loop.py — what replaced it?"
     assert float(m.group(1)) == J["consts"][name], \
@@ -177,7 +226,7 @@ for name in ("HOLD_FRACTION", "ARRIVE_FRACTION", "IOU_REANCHOR", "REACQUIRE_WIDT
 assert re.search(r"_target_cy\s*=\s*-self\._frame_h\s*/\s*6", src), \
     "the PC tracker's default aim is no longer a sixth above the middle (a third down)"
 assert abs(J["headHeight"] - 1 / 3) < 1e-12, f"the page aims heads at {J['headHeight']} of the height, not a third"
-print("   hold box, arrival, overlap, re-find reach, give-up time, aim height: the same   OK")
+print("   hold box, arrival, overlap, re-find reach, give-up time, a sure face, aim height: the same   OK")
 
 # ---- 2. a pick is who was clicked ---------------------------------------------------
 print("\n2. a pick:")
@@ -260,5 +309,46 @@ assert Z["slow"] == [False, "following"], f"two new pictures a second were calle
 print("   half a second of exactly the same picture: the mount slowed down from that round\n"
       "   on, to a stop, the person given up at the usual time, followed again if it moves\n"
       "   before; two new pictures a second are enough   OK")
+
+# ---- 7. a hidden head -------------------------------------------------------------------
+print("\n7. a hidden head:")
+N = J["hidden"]
+HX, HY = W / 2 + 10, H / 3 + 5
+STILL = [False, False]
+start = ["following", [HX, HY], STILL, "face"]
+for i, (state, aim, moving, by) in enumerate(N["comes"]):
+    face = i in (0, len(N["comes"]) - 1)
+    assert state == "following" and moving == STILL and by == ("face" if face else "body"), \
+        f"something comes before their head, round {i}: {N['comes'][i]}"
+    assert abs(aim[0] - HX) <= 1 and 0 <= aim[1] - HY <= 0.2 * 300, f"round {i}: aimed at {aim}, their head is at {[HX, HY]}"
+who = N["snap"]["people"][0]
+assert who["from"] == "body" and who["head"] == N["snap"]["aim"], f"the page is not told where the head must be: {who}"
+assert N["feet"][1:] == [["following", [HX, HY], STILL, "body"]] * 2 + [["following", [HX + 25, HY], STILL, "body"]], \
+    f"nothing but their legs and feet, walking to the side: {N['feet']}"
+assert N["wrong"] == [start, ["following", [HX, HY], STILL, "body"]], \
+    f"a face where there is none, 55 px down, was believed: {N['wrong'][-1]}"
+assert N["sure"][-1] == ["following", [HX, HY + 55], [False, True], "face"], f"a sure face was not believed: {N['sure'][-1]}"
+assert N["near"][-1][1] == [HX, HY + 15] and N["near"][-1][3] == "face", N["near"][-1]
+assert N["turned"][-1] == ["following", [HX, HY + 45], [False, True], "body"], \
+    f"their back to the camera, a step down, and the tilt does not follow: {N['turned'][-1]}"
+assert N["lectern"][-1] == ["following", [HX, HY], STILL, "body"], \
+    f"turned away behind a lectern, only their shoulders to go by: {N['lectern'][-1]}"
+assert N["lamp"][-1] == ["following", [HX, HY + 5], STILL, "body"], \
+    f"the hips, further from what hides the head, know better than the shoulders: {N['lamp'][-1]}"
+assert N["little"][-1][2] == STILL and N["sits"][-1][2] == [False, True], \
+    f"hidden down to the belt: 45 px lower {N['little'][-1]}, 110 px lower {N['sits'][-1]}"
+states = [s for s, *_ in N["pole"]]
+assert states == ["following"] * 3 + ["searching"] * 2 + ["following"] and N["pole"][-1][1] == [HX + 120, HY], \
+    f"behind a pole and out again on the other side: {N['pole']}"
+assert N["sudden"][-1] == ["following", [HX, HY], STILL, "body"], f"three quarters of them hidden at once: {N['sudden'][-1]}"
+assert N["never"][-1][1] == [HX, HY - 20 + 0.4 * 300] and N["never"][-1][3] == "", \
+    f"no head since the pick: the top of the box, as ever: {N['never'][-1]}"
+picked, (state, aim, _, by), box = N["other"]
+assert picked and aim == [box[0] + box[2] / 2, box[1]] and by == "", \
+    f"someone else picked, and their head is looked for by the last one's hips: {N['other']}"
+print("   something before it, down to 60% of their height: the camera stays level; so does it\n"
+      "   with only the feet to see, and at a face that is none; a step down with their back\n"
+      "   to the camera is followed, and so is sitting down behind something; found again\n"
+      "   behind a pole   OK")
 
 print("\nALL CHECKS PASSED")

@@ -83,8 +83,8 @@ copy was made.
 ## Using it
 
 - Each PTS camera has a tile showing its window of the multiview, the people
-  found in it (a box each, and a dot on the head, or a ring when the head was
-  placed from the shoulders), the hold box and, when it is following someone,
+  found in it (a box each, and a dot on the head, or a ring where it must be
+  when the face is not seen), the hold box and, when it is following someone,
   what it would do: "Would pan left", "Holding". "Searching" counts the
   seconds since the person was last seen; after 2 s it gives up ("Lost").
   "Picture frozen" does the same for a window that has shown exactly the same
@@ -240,7 +240,10 @@ following five cameras this way can work:
 
 - **The head** comes from the 17 body keypoints by the PC tracker's rule
   (`head_from_keypoints` in `pc_app/cv/tracker.py`): the face points, or the
-  shoulders when the face is turned away.
+  shoulders when the face is turned away. Something before the head of the person
+  followed leaves only their body to see: their head is then where it was to
+  their hips, and the camera stays level instead of aiming at the top of what is
+  left of them.
 - **One box per person.** RTMO sometimes boxes a person twice. A weaker box
   lying almost on top of a stronger one is dropped, by the overlap rule (0.7)
   the PC tracker's YOLO uses.

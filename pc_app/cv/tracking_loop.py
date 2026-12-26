@@ -55,6 +55,7 @@ import math
 import os
 import sys
 import time
+from dataclasses import replace
 
 from PyQt6.QtCore import QObject, QTimer, Qt, pyqtSignal
 
@@ -62,6 +63,7 @@ import cv2
 import numpy as np
 
 from .capture import CaptureSource
+from .company import Company, apart, inside, overlap
 from .cv_claim import CvClaim
 from .follow_law import (DEADBAND_FRACTION, TOO_FAR, FollowSpeed, Pace, Ramp, axis_speed,
                          fastest, jog_at)
@@ -116,15 +118,39 @@ IOU_REANCHOR    = 0.30  # minimum IoU to accept a YOLO detection as the same per
 # little further off.  (The old loop did the same, at the same moment.)
 #
 # So when UNCONFIRMED_ROUNDS detections in a row see people but none where
-# the tracker is, the person is looked for near where YOLO last saw them —
-# within REACQUIRE_WIDTHS of their width, head to head — and re-anchored on;
-# failing that, the tracker is dropped and the lost path takes over.  A
-# detection that sees NOBODY does not count toward that: YOLO at 320 px
-# missed the speaker 16 times running in the same replay with the tracker
-# squarely on them.  The risk taken: someone else within that distance, seen
-# twice while the tracked person was not, is taken for them.
+# the tracker is, the tracker is dropped and the lost path takes over — unless
+# the person was found, twice running, near where YOLO last saw them: within
+# REACQUIRE_WIDTHS of their width, head to head.  A detection that sees NOBODY
+# does not count toward that: YOLO at 320 px missed the speaker 16 times
+# running in the same replay with the tracker squarely on them.
 UNCONFIRMED_ROUNDS = 2
 REACQUIRE_WIDTHS   = 1.5
+# Nobody known to be somebody else is taken for them: see company.py.  The risk left: somebody
+# who comes into the picture, that near, while they are out of sight.  And where there was
+# nobody else, the only person in the picture is them, however far they could have WALKED
+# meanwhile, in widths a second.
+WALKED             = 2.0
+# Covered all at once — a door, somebody stepping in front — the tracker can jump to anything
+# like them, and is as content there.  Further than this from one picture to the next, in
+# their widths and in the picture's, is no person moving, and it has lost them.
+HOP_WIDTHS, HOP_PICTURE = 0.3, 0.02
+# Of somebody who does not turn up where the tracker is, too little may show: their head and
+# shoulders over a table, say.  At the size it sees the whole picture in, YOLO is not sure of
+# those any more.  So it looks again, at the part of the picture they were in, CLOSER_WIDTHS
+# of their widths across.  Measured, of people half hidden the whole picture gives 70 %, the
+# closer look all but one in 200.  It costs a second look (28 ms on the iMac, 60 on the concert
+# PC), and only while they are missing.
+CLOSER_WIDTHS      = 2.6
+# But the closer one looks at a wall, the more often there is somebody in it: one look in 700,
+# though it is at least FOUND_SURE of them, as it is of nearly all the real ones.  So those
+# are asked of everybody the tracker is not on; the closer look goes to somebody it is less sure
+# of, near enough to be them, or else to where they were, and counts for CLOSER_REACH widths
+# around; and after UNSEEN_LOG_S out of sight, or away from the tracker, they are believed when
+# they are found twice running, in the same place.
+FOUND_SURE         = 0.70
+CLOSER_REACH       = 0.75
+# ... and nobody is given up between those two looks.
+AGAIN_S            = 0.5
 # ...but nobody, for long enough, does.  2026-10-01 at the hall: the operator
 # walked out through a door and the tracker stayed on a sliver of it — with
 # the frame empty there was no one to see elsewhere, so nothing ever
@@ -135,6 +161,37 @@ REACQUIRE_WIDTHS   = 1.5
 # looks for them near where it last saw them for MAX_LOST_S, then tracking
 # is given up.
 UNSEEN_DROP_S      = 3.0
+# On a moving slider something in the room passes between them and the camera sooner or later,
+# and the tracker takes hold of its edge and pulls the camera along with it.  There the head
+# has something better to go by, the slide itself (glide.along), so the tracker has to be
+# confirmed sooner: after two looks for them that found nobody, the closer ones included, they
+# are hidden.  How long they stay out of sight is then up to the slide: it is only from its
+# end that tracking is given up as anywhere else.
+HIDDEN_DROP_S      = 0.5
+# Out of sight for this long, they get a line in the log when they are back.
+UNSEEN_LOG_S       = 1.0
+
+# A head out of sight.  Somebody behind a lamp is still found: the rest of them, just as
+# surely, in a box that begins below the lamp and with no head in it.  Aimed at the top of
+# that box the camera dived 15 degrees and came back, 2026-12-26 on the operator's slide past
+# "an object between me and the camera".  So a head that is not seen stays where it was,
+# carried along with the tracked box, and what does show of them only leads it.
+#
+# A face is believed at once, unless it is a doubtful one in a strange place: of 156 hidden
+# heads 9 had a "face" found for them all the same, on the shoulder beside the lamp.  Nearly
+# all of those were under SURE_FACE, and most real ones over it; a real one under it is
+# believed all the same within FACE_OFF of where the head was, a share of the person's height.
+#
+# Without a face there are two witnesses.  The tracker keeps the head's height well, and is
+# dragged sideways by whatever passes in front.  The body — where the head was above the hips
+# and the shoulders when the face was last seen — is right sideways, and its points are pushed
+# down by what hides the rest, up to 9 % of the person's height.  So the head is where the
+# tracker has it, never further than HIDDEN_OFF of their height from where the body puts it,
+# and drawn there within HIDDEN_LEAN_S: across, and up or down.
+SURE_FACE     = 0.90
+FACE_OFF      = 0.06
+HIDDEN_OFF    = (0.05, 0.10)
+HIDDEN_LEAN_S = (1.0, 6.0)
 
 # The aim point without the pose model: this fraction of the box's height
 # from its top.  0.12 ≈ top of head, 0.20 ≈ eye-line.  A fraction of the
@@ -181,6 +238,11 @@ class _CvStats:
         self.show_ms: list  = []     # handing the frame to the display
         self.detect_ms: list = []    # YOLO, measured on its worker
         self.track_ms: list  = []    # tracker update, measured on its worker
+        self.closer: list    = []    # second looks (CLOSER_WIDTHS): was a head found?
+        self.hops           = 0      # tracker updates further off than a person can move
+        self.heads          = 0      # detections with their face to be seen...
+        self.led            = 0      # ...and without: see _hidden_head
+        self.company        = 0      # the most people about besides them
         self.detect_results = 0
         self.detect_gaps: list = []  # seconds between YOLO results
         self.track_ok       = 0
@@ -243,18 +305,6 @@ ARRIVE_FRACTION   = 0.015
 
 # The speeds the firmware ships, until the CV window hands over the mount's own.
 _SHIPPED = MountConfig(mount_id=0)
-
-
-def _iou(a: tuple, b: tuple) -> float:
-    """Intersection-over-Union of two (x, y, w, h) bboxes."""
-    ax, ay, aw, ah = a
-    bx, by, bw, bh = b
-    ix = max(ax, bx);  iy = max(ay, by)
-    iw = max(0, min(ax + aw, bx + bw) - ix)
-    ih = max(0, min(ay + ah, by + bh) - iy)
-    inter = iw * ih
-    union = aw * ah + bw * bh - inter
-    return inter / union if union > 0 else 0.0
 
 
 def _head_or_top(p: Person) -> tuple[float, float]:
@@ -336,6 +386,12 @@ class TrackingLoop(QObject):
         # a box grows down when legs come out from behind a lectern, and the
         # top stays at the head.  None: aim down the box instead.
         self._head_off: tuple[float, float] | None = None
+        # The way from their shoulders and from their hips to the head, px, and how tall
+        # they were, when the face was last seen; and when the head was last measured or
+        # led — see HIDDEN_OFF.
+        self._to_head: dict[str, tuple[float, float]] = {}
+        self._tall     = 0.0
+        self._head_at  = 0.0
         # Half the height of the box the tracker was last started on.  The
         # tracker's own box is not that box: MOSSE rounds it up to a size its
         # FFT likes, keeping the centre (a 514 px box came back 540 tall, its
@@ -345,6 +401,7 @@ class TrackingLoop(QObject):
         self._aim_px:   tuple[int, int] | None = None   # drawn on the frame
         self._lost_since   = 0.0      # when the person was lost; 0 = not lost
         self._lost_stopped = False    # the mount is being brought to rest for it
+        self._out_of_sight = False    # for long enough that the box in the picture says so
         self._grabbed      = None     # frames the device had sent at the last tick...
         self._picture_at   = self._clock()        # ...and when that last changed
         self._track_gen    = 0        # bumped on every tracker (re)start
@@ -352,8 +409,17 @@ class TrackingLoop(QObject):
         # many since have seen people but none where the tracker is — see
         # UNCONFIRMED_ROUNDS.
         self._last_seen: Person | None = None
+        # How wide they are, px, all of them in sight: the widest box of theirs, slowly
+        # forgotten.  Behind a pole only a strip of them shows, but that is as tall as ever,
+        # and nobody is narrower than a third of their height.
+        self._wide = 0.0
+        self._company: Company | None = None      # who else is in the picture
+        self._maybe: Person | None = None         # found again, but only once so far
+        self._complained: set[tuple] = set()
+        self._box_at = self._track_sent = 0.0     # the pictures of the tracked box, and of the update running
         self._unconfirmed  = 0
         self._confirmed_at = 0.0      # when YOLO last confirmed it — UNSEEN_DROP_S
+        self._rates = (0.0, 0.0)      # what the glides knew when all of them was in sight
         self._aim_side = (0, 0)       # which side of the target, by axis — crossings
 
         # Target point — offset from frame centre (full-res pixels).
@@ -510,18 +576,26 @@ class TrackingLoop(QObject):
         self._track_gen += 1
         if ok:
             self._selected_bbox = bbox
+            self._box_at        = self._clock()
             self._tracking      = True
             self._lost_since    = 0.0
-            self._lost_stopped  = False
+            self._lost_stopped  = self._out_of_sight = False
             self._last_track    = None
             # A new person: their head, not the last one's.
             self._head_off      = None
+            self._to_head, self._tall = {}, 0.0
             self._anchor_half_h = h / 2
             clicked = self._person_for(bbox)
             self._take_head(clicked)
             self._last_seen     = clicked if clicked is not None else Person(tuple(bbox))
             self._unconfirmed   = 0
+            self._maybe         = None
             self._confirmed_at  = self._clock()
+            self._rates         = tuple(g.rate for g in self._glides)
+            self._wide          = max(w, h / 3)
+            self._company       = Company(self._last_seen, self._confirmed_at)
+            if clicked is not None:
+                self._company.note(self._confirmed_at, self._people, clicked, clicked, 0.0)
             self._aim_side      = (0, 0)
             self._start_over()
             # The hub hears that CV Track has the camera before its first jog,
@@ -653,8 +727,10 @@ class TrackingLoop(QObject):
             self._last_detect_submit = now
             self._detect_ref_box = (self._selected_bbox
                                     if self._tracking and self._tracker.active else None)
+            mine = (self._me(), self._wide, self._tracker.active) \
+                if self._tracking and self._head_off is not None else None
             self._detect_pending = self._detect_exec.submit(
-                _timed, self._detect_fn, frame.copy(), st, "detect_ms")
+                _timed, lambda f: self._look(f, mine, st), frame.copy(), st, "detect_ms")
 
         if self._detect_pending is not None and self._detect_pending.done():
             st.detect_results += 1
@@ -674,27 +750,39 @@ class TrackingLoop(QObject):
                 # Caught up first: the detection is of an older frame.
                 if self._tracking and self._selected_bbox is not None and not frozen:
                     people = self._catch_up()
-                    match = self._person_for(self._selected_bbox, people)
+                    held  = self._tracker.active
+                    free  = self._company.free(now, people)
+                    match = self._person_for(self._selected_bbox,
+                                             [p for p in free if held or self._surely(p)])
+                    if match is None or not (held or now - self._confirmed_at < UNSEEN_LOG_S):
+                        # Not where the tracker is, or out of sight for a while:
+                        # found twice running, in the same place, or it is a wall
+                        # that looked like somebody for a moment.
+                        found = match or self._near_last_seen(free, len(people))
+                        near  = match is None
+                        match = found if (found is not None and self._maybe is not None
+                                          and apart(found, self._maybe) <= self._wide) else None
+                        self._maybe = found
+                        st.found_near += near and match is not None
+                    else:
+                        self._maybe = None
                     if match is None and people:
                         # People, but none where the tracker is — see
                         # UNCONFIRMED_ROUNDS.
                         self._unconfirmed += 1
-                        if self._unconfirmed >= UNCONFIRMED_ROUNDS:
-                            match = self._near_last_seen(people)
-                            if match is not None:
-                                st.found_near += 1
-                            elif self._tracker.active:
-                                st.dropped += 1
-                                self._tracker.stop()
-                                self._track_gen += 1
-                    if (match is None and self._tracker.active
-                            and now - self._confirmed_at >= UNSEEN_DROP_S):
-                        # Not confirmed for UNSEEN_DROP_S, whatever YOLO saw.
-                        st.dropped_unseen += 1
-                        self._tracker.stop()
-                        self._track_gen += 1
+                        if self._unconfirmed >= UNCONFIRMED_ROUNDS and self._tracker.active:
+                            st.dropped += 1
+                            self._drop_tracker(now)
+                    gone = now - self._confirmed_at
                     if match is not None:
+                        was = self._last_seen
                         self._reinit_tracker(match, frame)
+                        if gone >= UNSEEN_LOG_S:
+                            self._note_found(was, gone, now)
+                    self._company.note(now, free, match, self._last_seen,
+                                       (REACQUIRE_WIDTHS + WALKED * gone) * self._wide)
+                    st.company = max(st.company, len(self._company.others))
+                    if match is not None:
                         # A detection is a fresh position in its own right:
                         # drive on it.  Fed only by the tracker, the mount
                         # halted whenever a restarted tracker could not hold
@@ -703,8 +791,15 @@ class TrackingLoop(QObject):
                         # finding too little to lock onto in a dim, soft
                         # picture — though YOLO had them every 0.2 s.
                         self._drive_on(match.bbox)
+                    elif self._tracker.active and (
+                            gone >= (HIDDEN_DROP_S if self._slide.going(now) else UNSEEN_DROP_S)
+                            or self._company.before(now, _head_or_top(self._last_seen))):
+                        # Not confirmed for that long, whatever YOLO saw; or somebody else
+                        # is before them, and the tracker is about to go off with that one.
+                        st.dropped_unseen += 1
+                        self._drop_tracker(now)
             except Exception as exc:
-                log.debug(f"Detection future: {exc}")
+                self._complain("detection", exc)
             self._detect_pending = None
 
         # ── Tracker: collect the last update, then start the next ─────────
@@ -739,10 +834,15 @@ class TrackingLoop(QObject):
                             bbox=(int(bx * inv), int(by * inv),
                                   max(1, int(bw * inv)), max(1, int(bh * inv))),
                         )
+                    if raw.success and self._hopped(raw.bbox, self._track_sent - self._box_at):
+                        raw = TrackResult(success=False, cx=0.0, cy=0.0, bbox=None)
+                        st.hops += 1
+                        self._tracker.stop()
+                        self._track_gen += 1
                     self._last_track = raw
-                    fresh = raw
+                    fresh, fresh_at = raw, self._track_sent
             except Exception as exc:
-                log.debug(f"Tracker future: {exc}")
+                self._complain("tracker", exc)
             self._track_pending = None
 
         if self._tracking and self._tracker.active and self._track_pending is None:
@@ -753,6 +853,7 @@ class TrackingLoop(QObject):
             else:
                 small = frame.copy()
             self._track_pending_gen = self._track_gen
+            self._track_sent = now
             self._track_pending = self._track_exec.submit(
                 _timed, self._tracker.update, small, st, "track_ms")
 
@@ -764,23 +865,34 @@ class TrackingLoop(QObject):
             if fresh is not None and fresh.success and fresh.bbox is not None and not frozen:
                 if not self._tracker.active:
                     st.stale_drives += 1     # cannot happen now; kept as the check
-                self._selected_bbox = fresh.bbox
+                self._selected_bbox, self._box_at = fresh.bbox, fresh_at
                 self._drive_on(fresh.bbox)
             elif frozen or (fresh is not None and not fresh.success) or not self._tracker.active:
                 # Lost the person.  Nothing is sent from the last position; YOLO
                 # looks for them near where they were.  After LOST_STOP_S the
                 # mount is brought to rest; after MAX_LOST_S tracking is given up.
+                # While its slider moves, neither: the head goes on with the slide.
+                # And while somebody else stands before them they are waited for.
                 if not self._lost_since:
                     self._lost_since = self._picture_at if frozen else now
                 gone = now - self._lost_since
                 quiet = (now - self._jogged_at >= QUIET_S
                          and any(r.resting_jog(now) for r in self._ramps))
                 if gone >= LOST_STOP_S or quiet or self._lost_stopped:
-                    if not self._lost_stopped:
-                        self._lost_stopped = True
-                        st.stops += 1
-                    self._turn((0.0, 0.0), now)
-                if gone >= MAX_LOST_S and self._sent_zero:
+                    self._out_of_sight = True
+                    sliding = self._slide.going(now) and not frozen
+                    if sliding:
+                        self._lost_stopped = False
+                        self._turn(self._along(now), now)
+                    else:
+                        if not self._lost_stopped:
+                            self._lost_stopped = True
+                            st.stops += 1
+                        self._turn((0.0, 0.0), now)
+                    if sliding or (not frozen and self._company.before(now, _head_or_top(self._last_seen))):
+                        self._lost_since = now - LOST_STOP_S
+                        gone = 0.0
+                if gone >= MAX_LOST_S + AGAIN_S * (self._maybe is not None) and self._sent_zero:
                     self._give_up("no new picture came" if frozen else "lost from sight")
             if self._tracking and any(abs(r.turned) > far for r, far in zip(self._ramps, TOO_FAR)):
                 self._part()
@@ -792,21 +904,31 @@ class TrackingLoop(QObject):
         # so it stays crisp at any display scale.  The selected (CSRT) bbox is
         # drawn here with OpenCV because it updates every frame — and with it
         # the point the camera is actually aimed at, the head, rather than the
-        # middle of the box.
+        # middle of the box.  Out of sight, they are grey: where the person is
+        # waited for, and nothing that is followed.
         display = frame
         if self._tracking and self._selected_bbox is not None:
             x, y, w, h = self._selected_bbox
-            cv2.rectangle(display, (x, y), (x + w, y + h), (80, 210, 80), 2)
+            colour = (165, 165, 165) if self._out_of_sight else (80, 210, 80)
+            cv2.rectangle(display, (x, y), (x + w, y + h), colour, 2)
             if self._aim_px is not None:
                 ax, ay = self._aim_px
-                cv2.line(display, (ax - 10, ay), (ax + 10, ay), (80, 210, 80), 2)
-                cv2.line(display, (ax, ay - 10), (ax, ay + 10), (80, 210, 80), 2)
+                cv2.line(display, (ax - 10, ay), (ax + 10, ay), colour, 2)
+                cv2.line(display, (ax, ay - 10), (ax, ay + 10), colour, 2)
 
         # The display slot is connected directly on this thread, so the
         # emit IS the display: scaling, overlay and paint.
         t_show = time.perf_counter()
         self.frame_ready.emit(display)
         st.show_ms.append((time.perf_counter() - t_show) * 1000.0)
+
+    def _complain(self, what: str, exc: Exception) -> None:
+        """An error where none belongs: tracking goes on without that result.  Once for each
+        kind, or it would fill the log four times a second."""
+        kind = (what, type(exc).__name__, str(exc))
+        if kind not in self._complained and len(self._complained) < 20:
+            self._complained.add(kind)
+            log.warning("CV Track: a %s failed", what, exc_info=exc)
 
     def _log_context(self) -> None:
         """Once per feed: what the timings below were measured with."""
@@ -862,6 +984,10 @@ class TrackingLoop(QObject):
                          f"off the person, {st.dropped_unseen} as out of sight, "
                          f"brought to rest {st.stops} times, "
                          f"{st.gave_up} tracks given up")
+            parts.append(f"head seen {st.heads}, led while hidden {st.led}; looked closer "
+                         f"{len(st.closer)} times, found somebody {sum(st.closer)}; "
+                         f"{st.hops} trackers jumped off them; at most "
+                         f"{st.company} other people")
             preset, vmax, accel = fastest(self._pt_presets(self._mount_id))
             parts.append(f"mount jogged {st.jogs / secs:.1f}/s, turned at up to "
                          f"{st.asked[0]:.1f} deg/s, tilted at {st.asked[1]:.1f}; Speed "
@@ -897,7 +1023,7 @@ class TrackingLoop(QObject):
         tracked person, from the tracker or from a detection — ending any
         loss."""
         self._lost_since   = 0.0
-        self._lost_stopped = False
+        self._lost_stopped = self._out_of_sight = False
         ax, ay = self._aim(bbox)
         self._aim_px = (int(ax), int(ay))
         self._note_aim(ax - self._frame_w / 2 - self._target_cx,
@@ -930,7 +1056,7 @@ class TrackingLoop(QObject):
         ex, ey = float(bbox_cx - self._target_cx), float(bbox_cy - self._target_cy)   # numpy's, from a pose
         _, vmax, accel = fastest(self._pt_presets(self._mount_id))
         going = self._slide.going(now)
-        slide = self._slide.speed(now, max(v for v, _ in self._sl_presets(self._mount_id)))
+        slide = self._slide_speed(now)
         st, speeds = self._stats, []
         # Each axis for itself, on every fresh position (sent below at the jog rate).
         for i, (e, size) in enumerate(((ex, self._frame_w), (ey, self._frame_h))):
@@ -992,31 +1118,118 @@ class TrackingLoop(QObject):
         self._mm.send_jog(self._mount_id, jogs[0], -jogs[1], 0, 0,
                           pt_preset=preset, axis_mask=0x03)
 
+    def _along(self, now: float) -> list[float]:
+        """The speeds, pan and tilt in deg/s, for somebody out of sight while the slider
+        moves: the place where they were stays where it is in the picture."""
+        slide = self._slide_speed(now)
+        for glide, rate in zip(self._glides, self._rates):
+            glide.rate = rate                      # nothing learned from what hides them
+        self._moving = [True, True]
+        return [g.along(now, slide, r.at(now)) for g, r in zip(self._glides, self._ramps)]
+
+    def _slide_speed(self, now: float) -> float:
+        return self._slide.speed(now, max(v for v, _ in self._sl_presets(self._mount_id)))
+
+    def _drop_tracker(self, now: float) -> None:
+        """The tracker is not on the person any more: they are looked for where YOLO last saw
+        them.  On a moving slider that is where the head is kept, too — see _along."""
+        self._tracker.stop()
+        self._track_gen += 1
+        self._selected_bbox = self._last_seen.bbox
+        self._anchor_half_h = self._last_seen.bbox[3] / 2
+        self._aim_px = tuple(int(v) for v in self._aim(self._selected_bbox))
+        if self._slide.going(now):
+            self._lost_since = now - LOST_STOP_S              # on with the slide at once
+
+    def _hopped(self, bbox: tuple, gap: float) -> bool:
+        """The tracker is further from where it was, `gap` seconds before, than a person can
+        be — see HOP_WIDTHS."""
+        (x, y, w, h), (px, py, pw, ph) = bbox, self._selected_bbox
+        return (math.hypot(x + w / 2 - px - pw / 2, y + h / 2 - py - ph / 2)
+                > (HOP_WIDTHS * self._wide + HOP_PICTURE * self._frame_w) * max(1.0, gap * TRACK_RATE_HZ))
+
     def _person_for(self, ref: tuple, people: list[Person] | None = None) -> Person | None:
         """The detection (of the latest, or of `people`) that is the person
         in ref — the highest IoU, and at least IOU_REANCHOR — or None."""
         best_iou, best = IOU_REANCHOR, None
         for p in (self._people if people is None else people):
-            score = _iou(ref, p.bbox)
+            score = overlap(ref, p.bbox)
             if score > best_iou:
                 best_iou, best = score, p
         return best
 
-    def _near_last_seen(self, people: list[Person]) -> Person | None:
-        """Of `people`, the one nearest where YOLO last saw the tracked
-        person — head to head, or the box's top centre where there is no
-        head — if within REACQUIRE_WIDTHS of that person's width; else None."""
+    def _note_found(self, was: Person, gone: float, now: float) -> None:
+        """One line in the log for somebody who was out of sight, `gone` seconds."""
+        dx, dy = (a - b for a, b in zip(_head_or_top(self._last_seen), _head_or_top(was)))
+        log.info("CV Track: camera %d sees them again after %.1f s out of sight%s, %+.0f px across and "
+                 "%+.0f px down from where they were", self._mount_id, gone,
+                 " on the moving slider" if self._slide.going(now) else "", dx, dy)
+
+    def _me(self) -> Person:
+        """The followed person: where the tracker has them, or had them."""
+        box = self._selected_bbox
+        return Person(box, self._aim(box) if self._head_off is not None else None)
+
+    def _surely(self, person: Person) -> bool:
+        """Sure enough to be somebody the tracker is not on — see FOUND_SURE.  The plain
+        model gets no closer look, and has to be believed."""
+        return person.score >= FOUND_SURE or self._head_off is None
+
+    def _near_last_seen(self, free: list[Person], people: int) -> Person | None:
+        """Of the detections that are nobody else's, the one nearest where
+        YOLO last saw the tracked person — head to head, or the box's top
+        centre where there is no head — if within REACQUIRE_WIDTHS of that
+        person's width; or the only one there is, of `people` in all, if there
+        was nobody else (WALKED); else None."""
         seen = self._last_seen
         if seen is None:
             return None
-        sx, sy = _head_or_top(seen)
-        best, best_d = None, REACQUIRE_WIDTHS * seen.bbox[2]
-        for p in people:
-            px, py = _head_or_top(p)
-            d = math.hypot(px - sx, py - sy)
-            if d <= best_d:
+        there = _head_or_top(seen)
+        wide  = max(self._wide, seen.bbox[2])
+        best, best_d = None, REACQUIRE_WIDTHS * wide
+        if people == 1 and not self._company.others:
+            best_d += WALKED * (self._clock() - self._confirmed_at) * wide
+        for p in free:
+            d = math.dist(_head_or_top(p), there)
+            if self._surely(p) and d <= best_d:
                 best, best_d = p, d
         return best
+
+    def _look(self, frame: np.ndarray, mine: tuple | None, st: _CvStats) -> list[Person]:
+        """On YOLO's own thread: everybody in the picture.  mine: the followed person, how wide
+        they are, and whether the tracker is on them.  Not found there, or not surely, they
+        are looked for again, closer — see CLOSER_WIDTHS."""
+        people = self._detect_fn(frame)
+        if mine is None:
+            return people
+        me, wide, held = mine
+        known = self._person_for(me.bbox, people)
+        if known is not None and (held or known.score >= FOUND_SURE):
+            return people
+        # At somebody who may be them, if there is one, or at where they were.
+        at = min((p for p in people if p.score < FOUND_SURE and apart(p, me) <= REACQUIRE_WIDTHS * wide),
+                 key=lambda p: apart(p, me), default=me)
+        fh, fw = frame.shape[:2]
+        cw = int(min(max(CLOSER_WIDTHS * wide, fw / 4), 0.8 * fw))
+        ch = cw * fh // fw
+        (hx, hy) = _head_or_top(at)
+        left = int(max(0, min(fw - cw, hx - cw / 2)))
+        top  = int(max(0, min(fh - ch, hy - ch / 3)))
+        closer = [p.moved(left, top) for p in self._detect_fn(frame[top:top + ch, left:left + cw].copy())
+                  if p.head is not None and p.score >= FOUND_SURE]
+        closer = [p for p in closer if math.dist(p.head, (hx, hy)) <= CLOSER_REACH * wide]
+        st.closer.append(bool(closer))
+        people = list(people)
+        for p in closer:
+            # Of somebody found before, it knows better where the head is, and not how tall
+            # they are.
+            same = next((i for i, q in enumerate(people) if (inside(p.bbox, q.bbox) > 0.5 if q.head is None
+                                                             else apart(p, q) <= 0.3 * wide)), None)
+            if same is None:
+                people.append(p)
+            else:
+                people[same] = replace(p, bbox=people[same].bbox)
+        return people
 
     def _catch_up(self) -> list[Person]:
         """The latest detections, moved on by how far the tracked person has
@@ -1037,22 +1250,49 @@ class TrackingLoop(QObject):
         dy = (cur[1] + cur[3] / 2) - (ref[1] + ref[3] / 2)
         if not dx and not dy:
             return self._people
-        moved = []
-        for p in self._people:
-            x, y, w, h = p.bbox
-            head = (p.head[0] + dx, p.head[1] + dy) if p.head is not None else None
-            moved.append(Person((int(round(x + dx)), int(round(y + dy)), w, h), head, p.head_from))
-        return moved
+        return [p.moved(dx, dy) for p in self._people]
 
-    def _take_head(self, person: Person | None) -> None:
-        """Measure where the head sits in the box, from a detection that
-        placed it.  One that did not — the plain model, or neither face nor
-        shoulders seen — leaves the last measurement in place."""
-        if person is None or person.head is None:
+    def _take_head(self, person: Person | None, carried: tuple | None = None) -> None:
+        """Measure where the head sits in the box of a detection.  carried: where the head
+        is by the tracker's account, for a detection that does not see the face.  The plain
+        model never sees a head, and the aim stays down the box."""
+        if person is None or (person.head is None and self._head_off is None):
             return
         x, y, w, h = person.bbox
-        hx, hy = person.head
-        self._head_off = (hx - (x + w / 2), hy - y)
+        now  = self._clock()
+        face = person.head is not None and person.head_from != "shoulders"
+        if face and carried is not None and self._tall and person.sure < SURE_FACE:
+            face = math.dist(person.head, carried) <= FACE_OFF * self._tall
+        if face:
+            head = person.head
+            self._to_head.update({k: (head[0] - px, head[1] - py) for k, (px, py) in person.body.items()})
+            self._tall = h
+            self._stats.heads += 1
+        else:
+            head = self._hidden_head(person, carried, now - self._head_at)
+            self._stats.led += 1
+        self._head_at  = now
+        self._head_off = (head[0] - (x + w / 2), head[1] - y)
+
+    def _hidden_head(self, person: Person, carried: tuple | None, gap: float) -> tuple[float, float]:
+        """Where the head of somebody is whose face is not seen — see HIDDEN_OFF.  gap:
+        seconds since it was last measured or led."""
+        part = next((k for k in ("hips", "shoulders") if k in person.body and k in self._to_head), None)
+        if part:
+            at = [p + d for p, d in zip(person.body[part], self._to_head[part])]
+        elif person.head is not None:
+            at = person.head                 # nothing better is known
+        else:
+            x, _, w, _ = person.bbox         # above what shows of them, somewhere
+            return (min(x + w, max(x, carried[0])), carried[1])
+        if carried is None:
+            return at
+        head = []
+        for to, was, off, lean in zip(at, carried, HIDDEN_OFF, HIDDEN_LEAN_S):
+            left = (was - to) * max(0.0, 1.0 - gap / lean)
+            most = off * self._tall
+            head.append(to + max(-most, min(most, left)))
+        return tuple(head)
 
     def _aim(self, bbox: tuple) -> tuple[float, float]:
         """Where to aim, in frame pixels: the head, carried with the box — or,
@@ -1083,11 +1323,16 @@ class TrackingLoop(QObject):
             small, scaled = frame, person.bbox
         self._tracker.init(small, scaled, self._tracker_kind)
         self._track_gen += 1
-        self._selected_bbox = person.bbox
+        carried = self._aim(self._selected_bbox) if self._selected_bbox is not None else None
+        self._selected_bbox, self._box_at = person.bbox, self._clock()
         self._anchor_half_h = h / 2
-        self._take_head(person)
-        self._last_seen   = person
+        self._take_head(person, carried)
+        self._last_seen   = (person if self._head_off is None else
+                             Person(person.bbox, self._aim(person.bbox), person.head_from))
         self._unconfirmed = 0
         self._confirmed_at = self._clock()
+        self._wide = max(w, h / 3, 0.99 * self._wide)
+        if w > 0.8 * self._wide:         # half hidden, what shows of them moves by itself
+            self._rates = tuple(g.rate for g in self._glides)
         self._stats.reanchors += 1
         log.debug(f"tracker re-anchored to YOLO detection {person.bbox}")

@@ -23,13 +23,14 @@
 // picture, stacked with a grey gap, and the people found are handed back to
 // the window their box is centred in.
 //
-// The pure part (headFromKeypoints, packPlan, unpack) has no browser in it:
+// The pure part (headFromKeypoints, bodyFromKeypoints, packPlan, unpack) has no browser in it:
 // tools/test_multicam_web.py runs it in node.
 
 // ---- the PC tracker's head rule (pc_app/cv/tracker.py) ----------------------
 // COCO keypoints, numbered as YOLOv8-pose and RTMO both number them.
 export const KP_FACE = [0, 1, 2, 3, 4];      // nose, eyes, ears
 export const KP_SHOULDERS = [5, 6];
+export const KP_HIPS = [11, 12];
 export const KP_MIN_CONF = 0.5;
 // Eye level above the shoulder line, as a fraction of the shoulder width.
 // Only used when the face is not seen: turned to the screen, or away.
@@ -41,20 +42,30 @@ export const EYES_ABOVE_SHOULDERS = 0.55;
 // stretches to the floor when a lectern stops hiding the legs, and the head
 // does not.
 export function headFromKeypoints(kp) {
-  const seen = k => kp[k][2] >= KP_MIN_CONF && (kp[k][0] !== 0 || kp[k][1] !== 0);
-  const face = KP_FACE.filter(seen).map(k => kp[k]);
+  const face = KP_FACE.filter(k => seen(kp[k])).map(k => kp[k]);
   if (face.length) {
     return {
       head: [face.reduce((s, p) => s + p[0], 0) / face.length, face.reduce((s, p) => s + p[1], 0) / face.length],
       from: 'face',
     };
   }
-  if (KP_SHOULDERS.every(seen)) {
+  if (KP_SHOULDERS.every(k => seen(kp[k]))) {
     const [l, r] = [kp[KP_SHOULDERS[0]], kp[KP_SHOULDERS[1]]];
     const width = Math.abs(l[0] - r[0]);
     return { head: [(l[0] + r[0]) / 2, (l[1] + r[1]) / 2 - EYES_ABOVE_SHOULDERS * width], from: 'shoulders' };
   }
   return { head: null, from: '' };
+}
+
+const seen = ([x, y, score]) => score >= KP_MIN_CONF && (x !== 0 || y !== 0);
+
+// The middle of the shoulders, and of the hips, where both sides are seen: they
+// say where a head is that is hidden (follow.js).
+export function bodyFromKeypoints(kp) {
+  const body = {};
+  for (const [part, [a, b]] of [['shoulders', KP_SHOULDERS], ['hips', KP_HIPS]])
+    if (seen(kp[a]) && seen(kp[b])) body[part] = [(kp[a][0] + kp[b][0]) / 2, (kp[a][1] + kp[b][1]) / 2];
+  return body;
 }
 
 // ---- packing windows into the model's square picture -------------------------
@@ -120,7 +131,8 @@ export function unpack(picture, dets, kps, n, minScore = BOX_MIN_SCORE) {
       const o = (p * 17 + k) * 3;
       kp.push([X(kps[o]), Y(kps[o + 1]), kps[o + 2]]);
     }
-    out[j].push({ box: [x1, y1, x2 - x1, y2 - y1], score, ...headFromKeypoints(kp) });
+    out[j].push({ box: [x1, y1, x2 - x1, y2 - y1], score, ...headFromKeypoints(kp),
+                  sure: Math.max(...KP_FACE.map(k => kp[k][2])), body: bodyFromKeypoints(kp) });
   }
   return out.map(onePerPerson);
 }

@@ -99,12 +99,29 @@
     close shot of somebody near, what holds the mount back is how quickly it gets up to
     speed: give that speed more <strong>acceleration</strong>.</div>
 
+    <h2 id="hidden">When something comes between</h2>
+    <p>A lamp, a pillar or somebody else can hide the person for a moment. If it hides only
+    their head, the camera keeps its height and follows the rest of them. If it hides all of
+    them, the green box and cross turn <strong>grey</strong> and stay where the person was
+    last seen:</p>
+    <ul>
+      <li><strong>While the slider moves</strong>, the camera goes on turning along with the
+      slide, and looks for them until the slide ends. They come out close to where they went
+      in; a little further off on a camera's very first slide, which it is still learning
+      from.</li>
+      <li><strong>With the slider standing still</strong>, the camera waits for two seconds.
+      It waits for as long as it takes if somebody else is standing in front of them.</li>
+    </ul>
+    <p>People who walk past in front do not take the camera with them. If somebody new comes
+    into the picture just where the hidden person was, though, the camera may take them for
+    that person: click the right one.</p>
+
     <h2>When it stops by itself</h2>
     <p>The camera comes to rest, and the bottom of the window says why, when the person has
-    been out of sight for two seconds, when no new picture arrives, or when the camera has
-    turned a full circle without reaching them. In that last case the picture is most
-    likely another camera's: check <strong>Camera</strong> and <strong>Device</strong>.
-    Click a person to start again.</p>
+    been <a href="#hidden">out of sight</a> for too long, when no new picture arrives, or
+    when the camera has turned a full circle without reaching them. In that last case the
+    picture is most likely another camera's: check <strong>Camera</strong> and
+    <strong>Device</strong>. Click a person to start again.</p>
 
     <h2>What you need installed</h2>
     <p><code>ultralytics</code> finds the people, and <code>opencv-contrib-python</code>

@@ -18,9 +18,11 @@ WHAT THIS TEST IS PROTECTING.
                           folder has its licence and is the one the page uses;
                           every file the runtime loads is there
   the head                the page finds the head by the PC tracker's own rule
-                          (pc_app/cv/tracker.py head_from_keypoints), checked
-                          against that Python function on the same keypoints,
-                          with its numbers read from its source
+                          (pc_app/cv/tracker.py head_from_keypoints), and the
+                          shoulders and hips that lead a hidden one by its
+                          body_from_keypoints, checked against those Python
+                          functions on the same keypoints, with their numbers
+                          read from their source
   packing                 windows of one size go two to a picture and come
                           back to their own window in their own pixels: a
                           person centred in the gap or the grey is dropped, a
@@ -309,12 +311,13 @@ HARNESS = r"""
 const [detectUrl, engineUrl, layoutUrl, headsPath] = process.argv.slice(2);
 const D = await import(detectUrl), E = await import(engineUrl), L = await import(layoutUrl);
 const fs = await import('node:fs');
-const out = { consts: { KP_FACE: D.KP_FACE, KP_SHOULDERS: D.KP_SHOULDERS, KP_MIN_CONF: D.KP_MIN_CONF,
+const out = { consts: { KP_FACE: D.KP_FACE, KP_SHOULDERS: D.KP_SHOULDERS, KP_HIPS: D.KP_HIPS, KP_MIN_CONF: D.KP_MIN_CONF,
                         EYES_ABOVE_SHOULDERS: D.EYES_ABOVE_SHOULDERS } };
 
 // the head rule, on the Python side's keypoints
-out.heads = JSON.parse(fs.readFileSync(headsPath, 'utf8')).map(([xy, conf]) =>
-  D.headFromKeypoints(xy.map((p, k) => [p[0], p[1], conf[k]])));
+const points = JSON.parse(fs.readFileSync(headsPath, 'utf8')).map(([xy, conf]) => xy.map((p, k) => [p[0], p[1], conf[k]]));
+out.heads = points.map(D.headFromKeypoints);
+out.bodies = points.map(D.bodyFromKeypoints);
 
 // packing
 const small = [472, 262], large = [952, 532];
@@ -523,10 +526,16 @@ J = json.loads(r.stdout)
 print("\n4. the head:")
 C = J["consts"]
 assert C["KP_FACE"] == list(T.KP_FACE) and C["KP_SHOULDERS"] == list(T.KP_SHOULDERS), C
+assert C["KP_HIPS"] == list(T.KP_HIPS), C
 assert C["KP_MIN_CONF"] == T.KP_MIN_CONF and C["EYES_ABOVE_SHOULDERS"] == T.EYES_ABOVE_SHOULDERS, \
     f"the page's head numbers differ from the PC tracker's: {C}"
 kinds = {"face": 0, "shoulders": 0, "": 0}
-for (xy, conf), got in zip(HEADS, J["heads"]):
+parts = set()
+for (xy, conf), got, body in zip(HEADS, J["heads"], J["bodies"]):
+    must = T.body_from_keypoints(xy, conf)
+    parts.add(tuple(sorted(must)))
+    assert set(body) == set(must) and all(abs(a - b) < 1e-9 for k in must for a, b in zip(must[k], body[k])), \
+        f"PC tracker: body {must}, page: {body}, for {xy}, {conf}"
     head, src = T.head_from_keypoints(xy, conf)
     kinds[src] += 1
     assert got["from"] == src, f"PC tracker: {src!r}, page: {got['from']!r} for {xy}, {conf}"
@@ -536,6 +545,7 @@ for (xy, conf), got in zip(HEADS, J["heads"]):
         assert all(abs(a - b) < 1e-9 for a, b in zip(head, got["head"])), \
             f"PC tracker: head at {head}, page: at {got['head']}, for {xy}, {conf}"
 assert all(kinds.values()), f"the cases did not reach every rule: {kinds}"
+assert len(parts) == 4, f"the cases did not reach shoulders and hips, one of them, and neither: {parts}"
 print(f"   the PC tracker's rule and numbers, on {len(HEADS)} sets of keypoints "
       f"({kinds['face']} face, {kinds['shoulders']} shoulders, {kinds['']} none)   OK")
 
@@ -575,8 +585,10 @@ assert len(top) == 2 and len(bottom) == 2, \
 a = top[0]
 assert all(abs(p - q) < 1e-6 for p, q in zip(a["box"], [100, 50, 100, 200])), a["box"]
 assert a["from"] == "face" and abs(a["head"][0] - 142) < 1e-6 and abs(a["head"][1] - 70) < 1e-6, a
+assert abs(a["sure"] - 0.9) < 1e-9 and a.get("body") == {}, a
 assert abs(top[1]["score"] - 0.3) < 1e-9, "the person just at the cut-off was dropped, or a weaker one kept"
 b, edge = bottom
+assert abs(edge["sure"] - 0.1) < 1e-9, edge
 assert all(abs(p - q) < 1e-6 for p, q in zip(b["box"], [300, 20, 100, 180])), b["box"]
 m1 = J["pairMembers"][1]
 assert edge["box"][0] == 0 and abs(edge["box"][1] + edge["box"][3] - m1["h"]) < 1e-6, \

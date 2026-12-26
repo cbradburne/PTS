@@ -25,6 +25,10 @@ Somebody the box held off the target is not fetched as the slider sets off: a pa
 them first, perhaps against the slide, is what everybody would see.  They stay where they stand
 in the picture, and are eased to the target along the way (EASE_MM).
 
+And somebody hidden by something the slider passes?  The head goes on at the learned rate alone,
+which keeps the place where they were in the picture, and there they are when they come out on
+the other side (Glide.along).
+
 The multicam tracker has no part in this: there a slide takes the camera away from it.
 
 No Qt, no OpenCV.  tools/test_cv_slide.py runs it, in the tracking loop, against a simulated
@@ -118,6 +122,8 @@ EASE_MM   = 300.0
 # A head that stood, or did something else, goes over to all this in about this long: at once
 # after somebody far off.
 SOFT_S    = 1.0
+# ... and somebody out of sight: what it did last may have been after what hides them.
+ALONE_S   = 0.5
 # What the pull has to do all the time goes over into the rate in about this long.  Less: it
 # swings past.  More: the first slide carries the person further off before the rate is known.
 LEARN_S   = 4.0
@@ -141,6 +147,7 @@ class Glide:
         # out, and where they are to be, on the way from where they were held to the target.
         self._at  = self._to = 0.0
         self._was = self._t = 0.0
+        self._alone = False         # nobody in sight: see along()
 
     def speed(self, now: float, err_px: float, frame_w: int, size: int, usual: float, follow,
               slide: float, going: bool, doing: float, held: bool) -> float:
@@ -152,7 +159,8 @@ class Glide:
         half = frame_w / 2.0
         share = err_px / half
         dt = min(now - self._t, BREAK_S) if self.on else 0.0
-        fresh = not self.on or now - self._t > BREAK_S
+        fresh = not self.on or self._alone or now - self._t > BREAK_S
+        self._alone = False
         if fresh:
             self.on, self._at, self._to = True, share, share if held else 0.0
         self._t = now
@@ -176,4 +184,16 @@ class Glide:
         if fresh:
             self._was = doing - v
         self._was *= 1.0 - dt / max(dt, SOFT_S * (1.0 - far), 1e-6)
+        return v + self._was
+
+    def along(self, now: float, slide: float, doing: float) -> float:
+        """deg/s while the slider moves and the person is out of sight: what keeps the place
+        they were in where it is in the picture.  slide, doing: as above."""
+        v = self.rate * slide
+        if not self._alone:
+            self.on = self._alone = True
+            self._was = doing - v
+        else:
+            self._was *= 1.0 - min(1.0, (now - self._t) / ALONE_S)
+        self._t = now
         return v + self._was

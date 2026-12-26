@@ -46,10 +46,12 @@ sys.path.insert(0, str(REPO / "pc_app"))
 import numpy as np                                              # noqa: E402
 from PyQt6.QtWidgets import QApplication                        # noqa: E402
 
+from cv_picture import ground, in_part                          # noqa: E402
+
 app = QApplication.instance() or QApplication([])
 
 import cv.tracking_loop as tl                                   # noqa: E402
-from cv.tracker import (Person, TrackResult, head_from_keypoints,  # noqa: E402
+from cv.tracker import (Person, TrackResult, body_from_keypoints, head_from_keypoints,  # noqa: E402
                         EYES_ABOVE_SHOULDERS, KP_MIN_CONF)
 
 # ---- 1. where the head is, from 17 keypoints -----------------------------------
@@ -70,8 +72,14 @@ assert res[1] == "shoulders" and res[0] is not None, \
 (hx, hy), src = res
 assert hx == 100 and abs(hy - (90 - EYES_ABOVE_SHOULDERS * 40)) < 1e-6, \
     f"with the face unseen the head is not placed above the shoulders: {(hx, hy, src)}"
+assert body_from_keypoints(xy, cf) == {"shoulders": (100.0, 90.0)}, body_from_keypoints(xy, cf)
+xy[11], xy[12], cf[11], cf[12] = (85, 160), (115, 162), 0.9, 0.9          # hips
+assert body_from_keypoints(xy, cf) == {"shoulders": (100.0, 90.0), "hips": (100.0, 161.0)}, body_from_keypoints(xy, cf)
 cf[6] = 0.1                                               # one shoulder hidden too
 assert head_from_keypoints(xy, cf) == (None, ""), "a head was invented from one shoulder"
+assert body_from_keypoints(xy, cf) == {"hips": (100.0, 161.0)}, "the middle of two shoulders, from one"
+moved = Person((10, 20, 30, 40), (25.0, 26.0), "face", {"hips": (24.0, 40.0)}, 0.7, 0.8).moved(5.4, -3.6)
+assert moved == Person((15, 16, 30, 40), (30.4, 22.4), "face", {"hips": (29.4, 36.4)}, 0.7, 0.8), moved
 print("   the face seen; above the shoulders without it; nothing without both   OK")
 
 
@@ -97,7 +105,7 @@ class FakeMM:
 
 class FakeCapture:
     def __init__(self):
-        self.frame = np.zeros((720, 1280, 3), np.uint8)
+        self.frame = ground(1280, 720)
 
     def get_frame(self):
         return self.frame.copy()
@@ -137,7 +145,7 @@ class PoseDetector:
         self.people = []
 
     def detect_people(self, frame):
-        return list(self.people)
+        return in_part(self.people, frame)
 
 
 tl.TRACK_SCALE = 1.0                  # boxes in the tests' own pixels
@@ -306,7 +314,7 @@ class SlowPose(PoseDetector):
 
     def detect_people(self, frame):
         self.go.wait(5)
-        return list(self.people)
+        return in_part(self.people, frame)
 
 
 slow = SlowPose()
@@ -504,13 +512,14 @@ class _Arr:
 
 
 class _Box:
-    def __init__(self, xyxy):
+    def __init__(self, xyxy, conf):
         self.xyxy = [types.SimpleNamespace(tolist=lambda v=xyxy: list(v))]
+        self.conf = np.array([conf], np.float32)
 
 
 class _Result:
-    def __init__(self, boxes, kxy=None, kconf=None):
-        self.boxes = [_Box(b) for b in boxes]
+    def __init__(self, boxes, kxy=None, kconf=None, conf=0.75):
+        self.boxes = [_Box(b, conf) for b in boxes]
         self.keypoints = (types.SimpleNamespace(xy=_Arr(kxy), conf=_Arr(kconf))
                           if kxy is not None else None)
 
@@ -544,6 +553,9 @@ ppl = d.detect_people(np.zeros((720, 1280, 3), np.uint8))
 assert [p.bbox for p in ppl] == [(100, 40, 80, 260), (400, 150, 60, 250)], ppl
 assert ppl[0].head == (140.0, 60.0) and ppl[0].head_from == "face", ppl[0]
 assert ppl[1].head_from == "shoulders" and ppl[1].head[0] == 430.0, ppl[1]
+# How sure it is of them, and of their face; and the middle of the shoulders, both seen.
+assert [(p.score, round(p.sure, 3)) for p in ppl] == [(0.75, 0.9), (0.75, 0.0)], ppl
+assert ppl[0].body == {} and ppl[1].body == {"shoulders": (430.0, 200.0)}, ppl
 assert d.detect(np.zeros((720, 1280, 3), np.uint8)) == [p.bbox for p in ppl], \
     "detect() no longer gives the same boxes the CV window draws"
 
@@ -555,7 +567,7 @@ assert asked == [trk.PersonDetector.POSE_MODEL, trk.PersonDetector.MODEL_NAME] \
     and d2.available and not d2.has_pose and d2.model_name == trk.PersonDetector.MODEL_NAME, \
     f"with the pose model unobtainable the plain one was not used: {asked}"
 ppl2 = d2.detect_people(np.zeros((720, 1280, 3), np.uint8))
-assert ppl2 == [Person((100, 40, 80, 260))], ppl2
+assert ppl2 == [Person((100, 40, 80, 260), score=0.75)], ppl2
 print("   the pose model first; offline, the plain one; heads from the face or\n"
       "   the shoulders; detect() still the CV window's boxes   OK")
 

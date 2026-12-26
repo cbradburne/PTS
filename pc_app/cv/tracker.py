@@ -23,7 +23,7 @@ import ssl
 import subprocess
 import sys
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Optional
@@ -68,16 +68,42 @@ class Person:
     bbox: tuple[int, int, int, int]           # (x, y, w, h) in frame coords
     head: tuple[float, float] | None = None   # frame coords
     head_from: str = ""                       # "face" | "shoulders" | ""
+    # The middle of the "shoulders" and of the "hips", where both sides were seen: they
+    # tell where a hidden head is (tracking_loop._hidden_head).
+    body: dict[str, tuple[float, float]] = field(default_factory=dict)
+    sure: float = 1.0                         # how sure the finder is of the surest point of the face,
+    score: float = 1.0                        # and that this is a person at all
+
+    def moved(self, dx: float, dy: float) -> "Person":
+        """The same person that much further right and down."""
+        x, y, w, h = self.bbox
+        return Person((int(round(x + dx)), int(round(y + dy)), w, h),
+                      (self.head[0] + dx, self.head[1] + dy) if self.head is not None else None,
+                      self.head_from, {k: (px + dx, py + dy) for k, (px, py) in self.body.items()},
+                      self.sure, self.score)
 
 
 # COCO keypoints, as YOLOv8-pose numbers them.
 KP_FACE       = (0, 1, 2, 3, 4)      # nose, eyes, ears
 KP_SHOULDERS  = (5, 6)
+KP_HIPS       = (11, 12)
 KP_MIN_CONF   = 0.5
 # Eye level above the shoulder line, as a fraction of the shoulder width: about
 # 25 cm above for 40 cm across on an adult.  Only used when the face is not
 # seen — the speaker has turned to the screen, or away.
 EYES_ABOVE_SHOULDERS = 0.55
+
+
+def _seen(xy, conf, k) -> bool:
+    return bool((conf is None or conf[k] >= KP_MIN_CONF) and (xy[k][0] or xy[k][1]))
+
+
+def body_from_keypoints(xy, conf) -> dict[str, tuple[float, float]]:
+    """The middle of a person's shoulders and of their hips, from their 17 keypoints: each
+    only where both sides were seen."""
+    return {name: ((float(xy[a][0]) + float(xy[b][0])) / 2, (float(xy[a][1]) + float(xy[b][1])) / 2)
+            for name, (a, b) in (("shoulders", KP_SHOULDERS), ("hips", KP_HIPS))
+            if _seen(xy, conf, a) and _seen(xy, conf, b)}
 
 
 def head_from_keypoints(xy, conf) -> tuple[tuple[float, float] | None, str]:
@@ -90,13 +116,11 @@ def head_from_keypoints(xy, conf) -> tuple[tuple[float, float] | None, str]:
     old aim point, 15% down the box, sat on the face behind the lectern and on
     the chin beside it.)
     """
-    def seen(k):
-        return (conf is None or conf[k] >= KP_MIN_CONF) and (xy[k][0] or xy[k][1])
-    face = [xy[k] for k in KP_FACE if seen(k)]
+    face = [xy[k] for k in KP_FACE if _seen(xy, conf, k)]
     if face:
         return ((sum(p[0] for p in face) / len(face),
                  sum(p[1] for p in face) / len(face)), "face")
-    if all(seen(k) for k in KP_SHOULDERS):
+    if all(_seen(xy, conf, k) for k in KP_SHOULDERS):
         (lx, ly), (rx, ry) = xy[KP_SHOULDERS[0]], xy[KP_SHOULDERS[1]]
         width = abs(lx - rx)
         return (((lx + rx) / 2, (ly + ry) / 2 - EYES_ABOVE_SHOULDERS * width), "shoulders")
@@ -236,11 +260,15 @@ class PersonDetector:
                       if kps is not None and kps.conf is not None else None)
                 for i, box in enumerate(r.boxes):
                     x1, y1, x2, y2 = [int(v) for v in box.xyxy[0].tolist()]
-                    head, src = (None, "")
+                    head, src, body, sure = None, "", {}, 1.0
                     if xy is not None and i < len(xy):
-                        head, src = head_from_keypoints(
-                            xy[i], cf[i] if cf is not None else None)
-                    people.append(Person((x1, y1, x2 - x1, y2 - y1), head, src))
+                        points = xy[i], cf[i] if cf is not None else None
+                        head, src = head_from_keypoints(*points)
+                        body = body_from_keypoints(*points)
+                        if points[1] is not None:
+                            sure = float(max(points[1][k] for k in KP_FACE))
+                    people.append(Person((x1, y1, x2 - x1, y2 - y1), head, src, body, sure,
+                                         float(box.conf[0])))
             return people
         except Exception as exc:
             log.warning(f"Detection error: {exc}")
