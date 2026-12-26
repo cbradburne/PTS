@@ -115,7 +115,7 @@ blk = hb[hb.index("if (pkt.cmd == CMD_START_SLIDE) {"):]
 blk = blk[:blk.index("}")]
 assert "prun_stop(" in blk and "run_stop(" in blk and "return" not in blk, \
     "a slide does not end a run, or is consumed instead of reaching the Teensy"
-before(hb, "if (pkt.cmd == CMD_START_SLIDE) {", "Serial1.write(fwd, build_packet(fwd, pkt.mount_id",
+before(hb, "if (pkt.cmd == CMD_START_SLIDE) {", "pass_to_teensy(fwd, fwd_len, estops);",
        "the slide is checked after the packet has gone to the Teensy")
 print("   a slide ends any run and goes on to the Teensy                    OK")
 assert re.search(r"if \(pkt\.cmd == CMD_START_SLIDE && pkt\.payload_len >= 1\) \{\s*"
@@ -289,6 +289,8 @@ cwm.CaptureSource = FakeCapture
 
 
 class FakeLoop:
+    gliding = False                            # test_cv_slide.py
+
     def __init__(self):
         self.is_tracking = True
         self.calls = []

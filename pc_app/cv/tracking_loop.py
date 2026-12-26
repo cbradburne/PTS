@@ -65,9 +65,10 @@ from .capture import CaptureSource
 from .cv_claim import CvClaim
 from .follow_law import (DEADBAND_FRACTION, TOO_FAR, FollowSpeed, Pace, Ramp, axis_speed,
                          fastest, jog_at)
+from .glide import Glide, Slide
 from .tracker import Tracker, TrackResult, PersonDetector, TrackerKind, Person
 from comms.mount_manager import MountManager
-from config.mount_config import AxisGroupPresets
+from config.mount_config import MountConfig
 
 log = logging.getLogger(__name__)
 
@@ -198,6 +199,8 @@ class _CvStats:
                                      # overshoot, or the person turning back)
         self.drive_calls    = 0      # fresh positions the drive saw...
         self.held           = 0      # ...with both axes holding (HOLD_FRACTION)
+        self.glided         = 0      # ...while the slider moved, or the head still settled
+        self.slid           = 0.0    # the fastest it slid, mm/s
         self.jogs           = 0      # jogs sent to the mount (see JOG_RATE_HZ)
         self.asked          = [0.0, 0.0]   # the most it was turned at, deg/s: pan, tilt
         self.stops          = 0      # times it was brought to rest for a lost track
@@ -231,15 +234,15 @@ def _avg_max(v: list) -> str:
 # mount starts to move and puts the subject back to the centre".  The CV
 # window draws the box and sets its size (its Hold slider); 0 follows every
 # movement, as before.
+#
+# All that is for a mount that stands.  While its slider moves there is no box:
+# glide.py.
 HOLD_FRACTION     = 0.06
 ARRIVE_FRACTION   = 0.015
 
 
-def _default_pt_presets(mount_id: int) -> list[tuple[float, float]]:
-    """The pan/tilt speeds the firmware ships (deg/s, deg/s^2), until the CV
-    window hands over the mount's own."""
-    ps = AxisGroupPresets()
-    return [(float(p.max_speed), float(p.accel)) for p in map(ps.get, (1, 2, 3, 4))]
+# The speeds the firmware ships, until the CV window hands over the mount's own.
+_SHIPPED = MountConfig(mount_id=0)
 
 
 def _iou(a: tuple, b: tuple) -> float:
@@ -307,7 +310,8 @@ class TrackingLoop(QObject):
         # pan/tilt speeds, what each axis is doing, and how often the head's
         # position comes.
         self.follow      = FollowSpeed()
-        self._pt_presets = _default_pt_presets
+        self._pt_presets = lambda mount_id: _SHIPPED.pan_tilt_presets.speeds()
+        self._sl_presets = lambda mount_id: _SHIPPED.slider_presets.speeds()
         self._ramps      = (Ramp(), Ramp())       # pan, tilt
         self._pace       = Pace()
         self._clock      = time.monotonic
@@ -316,6 +320,9 @@ class TrackingLoop(QObject):
         self._hold      = HOLD_FRACTION
         self._moving    = [True, True]
         self._sent_zero = False       # the stop for this hold has been sent
+        # What the slider does, and each axis while it moves: see glide.py.
+        self._slide     = Slide(mount_manager)
+        self._glides    = (Glide(), Glide())      # pan, tilt
 
         # ── State ──────────────────────────────────────────────────────────
         self._detections:    list[tuple] = []    # latest YOLO person bboxes
@@ -435,6 +442,8 @@ class TrackingLoop(QObject):
             self._part()
         self._mount_id = mount_id
         self._start_over()
+        self._slide.forget()
+        self._glides = (Glide(), Glide())
 
     def set_hold(self, fraction: float) -> None:
         """The hold box's half-size, a fraction of the frame's width and
@@ -446,6 +455,15 @@ class TrackingLoop(QObject):
         acceleration deg/s^2) each.  The drive asks for SPEEDS, so it has to
         know what the one named in each jog will run at."""
         self._pt_presets = fn
+
+    def set_sl_presets(self, fn) -> None:
+        """The same for the slider, mm/s and mm/s^2: how fast it can be, at the most."""
+        self._sl_presets = fn
+
+    @property
+    def gliding(self) -> bool:
+        """The head goes along with the slider: there is no hold box (glide.py)."""
+        return any(g.on for g in self._glides)
 
     def set_tracker_kind(self, kind: TrackerKind) -> None:
         """Change the correlation tracker; takes effect on the next re-anchor."""
@@ -562,8 +580,9 @@ class TrackingLoop(QObject):
         self._aim_px        = None
         self._tracker.stop()
         self._track_gen    += 1
-        for ramp in self._ramps:
+        for ramp, glide in zip(self._ramps, self._glides):
             ramp.stopped()
+            glide.on = False
 
     def _give_up(self, why: str) -> None:
         """Tracking ends by itself, the mount at rest."""
@@ -625,6 +644,8 @@ class TrackingLoop(QObject):
         if grabbed is None or grabbed != self._grabbed:
             self._grabbed, self._picture_at = grabbed, now
         frozen = now - self._picture_at >= LOST_STOP_S        # see LOST_STOP_S
+        if self._tracking:
+            self._slide.watch(self._mount_id, now)
 
         # ── YOLO detection (at most every DETECT_MIN_GAP_S) ───────────────
         if (self._detect_pending is None and self._detector.available
@@ -855,6 +876,11 @@ class TrackingLoop(QObject):
             if st.drive_calls:
                 parts.append(f"held still {100.0 * st.held / st.drive_calls:.0f}% "
                              f"(hold box {100.0 * self._hold:.0f}%)")
+            if st.glided:
+                pan, tilt = self._glides
+                parts.append(f"with the slider {100.0 * st.glided / st.drive_calls:.0f}% "
+                             f"(up to {st.slid:.0f} mm/s; for each mm {pan.rate:+.4f} deg "
+                             f"of pan, {tilt.rate:+.4f} of tilt)")
         else:
             parts.append("not tracking")
 
@@ -896,32 +922,43 @@ class TrackingLoop(QObject):
     def _drive(self, bbox_cx: float, bbox_cy: float) -> None:
         """Drive the mount to bring the aim point onto the target: each axis at a
         speed in proportion to how far off it is (follow_law.py), or holding still
-        while the aim stays in the hold box (see HOLD_FRACTION).  CV's jogs only —
-        the joystick's go their own way, curve and all."""
+        while the aim stays in the hold box (see HOLD_FRACTION); while the slider
+        moves, along with it (glide.py).  CV's jogs only — the joystick's go their
+        own way, curve and all."""
         now = self._clock()
         gap = self._pace.fresh(now)
-        ex, ey = bbox_cx - self._target_cx, bbox_cy - self._target_cy
-        # Hold or move, each axis for itself, decided on every fresh position
-        # (sent below at the jog rate).  A box no bigger than the arrival
-        # margin is no box: follow every movement.
-        st = self._stats
+        ex, ey = float(bbox_cx - self._target_cx), float(bbox_cy - self._target_cy)   # numpy's, from a pose
+        _, vmax, accel = fastest(self._pt_presets(self._mount_id))
+        going = self._slide.going(now)
+        slide = self._slide.speed(now, max(v for v, _ in self._sl_presets(self._mount_id)))
+        st, speeds = self._stats, []
+        # Each axis for itself, on every fresh position (sent below at the jog rate).
         for i, (e, size) in enumerate(((ex, self._frame_w), (ey, self._frame_h))):
-            if abs(e) <= max(self._hold, ARRIVE_FRACTION) * size:
-                self._ramps[i].turned = 0.0
-            if self._hold <= ARRIVE_FRACTION:
-                self._moving[i] = True
-            elif not self._moving[i] and abs(e) > self._hold * size:
-                self._moving[i] = True
-            elif self._moving[i] and abs(e) <= ARRIVE_FRACTION * size:
-                self._moving[i] = False
+            glide, ramp = self._glides[i], self._ramps[i]
+            v = axis_speed(e, self._frame_w, self.follow.speed, self.follow.view, vmax, accel, gap)
+            if going or glide.on:
+                v = glide.speed(now, e, self._frame_w, size, v, self.follow, slide, going,
+                                ramp.at(now), held=not self._moving[i])
+                self._moving[i] = glide.on
+            else:
+                # Hold or move.  A box no bigger than the arrival margin is no box:
+                # follow every movement.
+                if abs(e) <= max(self._hold, ARRIVE_FRACTION) * size:
+                    ramp.turned = 0.0
+                if self._hold <= ARRIVE_FRACTION:
+                    self._moving[i] = True
+                elif not self._moving[i] and abs(e) > self._hold * size:
+                    self._moving[i] = True
+                elif self._moving[i] and abs(e) <= ARRIVE_FRACTION * size:
+                    self._moving[i] = False
+            speeds.append(max(-vmax, min(vmax, v)) if self._moving[i] else 0.0)
         st.drive_calls += 1
         if not any(self._moving):
             st.held += 1
-
-        _, vmax, accel = fastest(self._pt_presets(self._mount_id))
-        self._turn([axis_speed(e, self._frame_w, self.follow.speed, self.follow.view,
-                               vmax, accel, gap) if moving else 0.0
-                    for e, moving in zip((ex, ey), self._moving)], now)
+        elif self.gliding:
+            st.glided += 1
+            st.slid = max(st.slid, abs(slide))
+        self._turn(speeds, now)
 
     def _turn(self, speeds, now: float) -> None:
         """Turn the head at these speeds, pan and tilt in deg/s: right and down

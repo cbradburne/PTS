@@ -25,6 +25,7 @@ import threading
 import queue
 import time
 import logging
+from collections import Counter
 from datetime import datetime, timedelta
 from typing import Callable, Optional
 
@@ -32,7 +33,8 @@ import serial
 import serial.tools.list_ports
 
 from .protocol import (PacketReader, Packet, Cmd, decode_health, bridge_reinits, ParseError,
-                       build_packet, HEALTH_FLAG_BLE_BUILD, HEALTH_FLAG_BLE_LINK,
+                       build_packet, sets_moving, MOUNT_BROADCAST,
+                       HEALTH_FLAG_BLE_BUILD, HEALTH_FLAG_BLE_LINK,
                        HEALTH_FLAG_CAM_WR_ERR,
                        HEALTH_FLAG_CAM_SUBSCR,
                        HEALTH_FLAG_CAM_RX,
@@ -390,6 +392,15 @@ class Bridge:
     STOP_AGAIN_S = (0.05, 0.15)
     _stops: tuple[tuple[float, bytes], ...] = ()      # to come: when, and what
 
+    def _estops_for(self, data: bytes) -> int:
+        """Goes up with every E-STOP for the mount that this packet is for.
+
+        Everything queued carries the number of its moment.  An E-STOP goes past the
+        queue, and a move that was still waiting there used to go out right after it and
+        set the mount going again until the E-STOP's next time (2026-12-26)."""
+        mount = data[_PKT_OFF_MOUNT] if len(data) > _PKT_OFF_CMD else None
+        return self._estops[MOUNT_BROADCAST] + self._estops[mount]
+
     @property
     def startup(self) -> StartupQuiet:
         """Which mounts are starting up (powered up or flashed), so their
@@ -420,7 +431,8 @@ class Bridge:
 
     def __init__(self):
         self._transport: Optional[_SerialTransport | _TcpTransport] = None
-        self._send_queue: queue.Queue[bytes] = queue.Queue()
+        self._send_queue: queue.Queue[tuple[bytes, int]] = queue.Queue()   # and _estops_for() it
+        self._estops: Counter = Counter()       # E-STOPs so far, by mount
         self._callbacks: list[PacketCallback] = []
         self._sent_cbs: list[Callable[[bytes, float], None]] = []
         self._reconnect_cbs: list[Callable] = []
@@ -629,11 +641,14 @@ class Bridge:
     def send(self, packet_bytes: bytes) -> None:
         """Queue a packet for transmission. Non-blocking."""
         self._tx_queued_count += 1
-        self._send_queue.put(packet_bytes)
+        self._send_queue.put((packet_bytes, self._estops_for(packet_bytes)))
 
     def send_immediate(self, packet_bytes: bytes) -> bool:
         """Write directly to the transport, bypassing the queue. Use for E-STOP only.
         True if it went out; then it goes out again, see STOP_AGAIN_S."""
+        if len(packet_bytes) > _PKT_OFF_CMD:
+            with self._link_lock:                    # first: no move from before it goes out now
+                self._estops[packet_bytes[_PKT_OFF_MOUNT]] += 1
         sent_t = self._write_stop(packet_bytes)
         if sent_t is None:
             return False
@@ -730,7 +745,7 @@ class Bridge:
         if not late.empty():
             log.warning("Not sent, as it would be late now: %d command(s) from before this "
                         "connection (%s)", late.qsize(), ", ".join(sorted(
-                            {_cmd_name(d[_PKT_OFF_CMD]) for d in late.queue
+                            {_cmd_name(d[_PKT_OFF_CMD]) for d, _ in late.queue
                              if len(d) > _PKT_OFF_CMD})))
         # Commands in flight before this are void (the transport — and possibly
         # the hub, if this followed a CMD_HUB_RESTART — was reset), and will
@@ -881,12 +896,16 @@ class Bridge:
             while self._mine(link):
                 self._stop_again()
                 try:
-                    data = self._send_queue.get(timeout=0.01 if self._stops else 0.05)
+                    data, estops = self._send_queue.get(timeout=0.01 if self._stops else 0.05)
                 except queue.Empty:
                     continue
                 sent_t = None
                 transport, lock = self._for_sending()
                 with lock:
+                    if estops != self._estops_for(data) and sets_moving(data):
+                        log.info("E-STOP: %s for cam%d was asked for before it, and is not sent",
+                                 _cmd_name(data[_PKT_OFF_CMD]), data[_PKT_OFF_MOUNT])
+                        continue
                     if transport and transport.alive:
                         try:
                             transport.write(data)

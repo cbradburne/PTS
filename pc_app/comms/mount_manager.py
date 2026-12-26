@@ -664,9 +664,10 @@ class MountState_:
     # user edits are never overwritten by a late-arriving response.
     last_config_report: Optional[object] = None   # ConfigReportPayload
 
-    # Live axis positions (CMD_POSITION — 5 Hz moving / 1 Hz at rest).
-    # None until the first POSITION packet arrives from this mount.
-    position: Optional[object] = None   # PositionPayload
+    # Where its axes were when it was last asked (ask_position), and when that answer
+    # came, time.monotonic().  None until the first one.
+    position:    Optional[object] = None   # PositionPayload
+    position_at: float = 0.0
 
 
 class MountManager(QObject):
@@ -1013,6 +1014,11 @@ class MountManager(QObject):
 
     def send_get_state(self, mount_id: int) -> None:
         self._send(pkt_get_state(mount_id))
+
+    def ask_position(self, mount_id: int) -> None:
+        """Where are its axes?  The answer is state(mount_id).position: a mount says it when
+        it is asked, and only then."""
+        self._send(pkt_get_position(mount_id))
 
     def send_store_pos(self, mount_id: int, slot: int) -> None:
         self._send(pkt_store_pos(mount_id, slot))
@@ -2128,8 +2134,8 @@ class MountManager(QObject):
         elif pkt.cmd == Cmd.POSITION:
             try:
                 pos = decode_position(pkt.payload)
-                prev = st.position
                 st.position = pos
+                st.position_at = time.monotonic()      # after it: another thread reads the two
                 self.position_updated.emit(mid, pos)
             except Exception as e:
                 log.warning(f"Bad POSITION from mount {mid}: {e}")

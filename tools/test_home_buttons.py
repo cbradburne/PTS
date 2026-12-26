@@ -204,7 +204,7 @@ def out(*cmds):
     """What has gone out of these commands since the last time: (camera, payload)."""
     rd = PacketReader()
     while not bridge._send_queue.empty():
-        rd.feed(bridge._send_queue.get())
+        rd.feed(bridge._send_queue.get()[0])
     return [(p.mount_id, bytes(p.payload)) for p in rd.packets() if p.cmd in cmds]
 
 

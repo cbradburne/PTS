@@ -57,10 +57,10 @@
   }
  },
  "amoled": {
-  "version": 3,
+  "version": 4,
   "made_of": {
    "firmware/esp_mount_amoled175/ble_camera.h": "4d1565ecf2a6dba5",
-   "firmware/esp_mount_amoled175/esp_mount_amoled175.ino": "d84678bf76756878",
+   "firmware/esp_mount_amoled175/esp_mount_amoled175.ino": "65187225a3fd59f4",
    "firmware/esp_mount_amoled175/lv_conf.h": "95b20d0de425685d",
    "firmware/esp_mount_amoled175/status_ring.h": "8253a6094f8a09d1",
    "firmware/esp_mount_amoled175/ui_types.h": "e00a20eb3ab8ac3d",
@@ -69,6 +69,7 @@
    "firmware/shared/cam_cmd_queue.h": "99ecdee52e5802e5",
    "firmware/shared/clock_age.h": "a8a97dd0cb2dbaa1",
    "firmware/shared/crash_report.h": "a0e4bcdf3d5c6a08",
+   "firmware/shared/estop_first.h": "2e1182e5e0f5414e",
    "firmware/shared/fw_esp.h": "4c054e514be98561",
    "firmware/shared/fw_esp_update.h": "03934c7ae6583b86",
    "firmware/shared/fw_info.h": "6b05b32b28c4adb7",
@@ -76,11 +77,13 @@
    "firmware/shared/fw_update.h": "dc3461da32da9eaa",
    "firmware/shared/link_run.h": "9c0ebb0bcb204d61",
    "firmware/shared/locations.h": "c4475e399534071b",
+   "firmware/shared/multicam_hold.h": "3db5823c653c6d4e",
    "firmware/shared/on_air.h": "b0e314e3cd427d60",
    "firmware/shared/pos_run.h": "c2ce2d7a782268ec",
    "firmware/shared/protocol.h": "9d290fc900996e76",
    "firmware/shared/sha256.h": "f60e80bd527fa9a9",
    "firmware/shared/tx_pacer.h": "eb152e1ec15f0a2a",
+   "firmware/shared/tx_queue.h": "9c2544985593b5cf",
    "libraries/GFX_Library_for_Arduino/": "40a336f541e42215",
    "libraries/SensorLib/": "e79032b48909d317",
    "libraries/lvgl/": "638e204f421370cc"

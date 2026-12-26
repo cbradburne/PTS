@@ -15,7 +15,8 @@ it is uneven; the middle one of the three speeds below loses just what the bench
   1. with 256 bytes: an update takes many times as long, and commands are lost
   2. with the size the sketch asks for: nothing is sent twice and nothing is lost, at any
      of the speeds, beside a stick's stream, and while loop() is held up for half a second
-  3. the E-STOP, from the app's own bridge: at once, twice more, never on another link
+  3. the E-STOP, from the app's own bridge: at once, twice more, never on another link; and
+     of what still waits in the app, or is just being sent, no move goes out after it
   4. the sketch asks for the size before the port is opened
 
 Run directly, or via tools/run_tests.sh with the rest.
@@ -27,6 +28,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -34,7 +36,8 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(REPO / "pc_app"), str(REPO / "tools")]
 from comms import fw_update as fu                                     # noqa: E402
 from comms.bridge import Bridge                                       # noqa: E402
-from comms.protocol import MOUNT_BROADCAST, Cmd, build_packet, pkt_e_stop   # noqa: E402
+from comms.protocol import (MOUNT_BROADCAST, AxisGroup, Cmd, build_packet, pkt_e_stop, pkt_get_status,   # noqa: E402
+                            pkt_goto_slot, pkt_jog, pkt_set_active_preset)
 from fw_sim import PASSWORD, WRITES, Board, made                      # noqa: E402
 
 logging.disable(logging.CRITICAL)                 # the bridge misses a hub that talks
@@ -203,6 +206,42 @@ other.alive = False
 assert not b.send_immediate(pkt_e_stop(MOUNT_BROADCAST)) and not b._stops, "one that could not be sent goes out later"
 b._end_link()
 print("   out at once, twice more within 0.2 s, and never on another connection OK")
+
+
+# 2026-12-26: it goes past the queue, and a jog or a recall that was waiting there went out right after it.
+# The mount ran on until the next E-STOP, 50 ms later.
+def pressed(mount, slow):
+    """That E-STOP, pressed while the port is busy (slow) or while the sender holds one thing: what went out."""
+    wire = Wire(); b = live(wire)
+    before = [pkt_goto_slot(1, 3), pkt_jog(1, 0, 0, 0, 500), pkt_jog(1, 0, 0, 0, 0),
+              pkt_set_active_preset(1, AxisGroup.PAN_TILT, 4), pkt_goto_slot(2, 5)] if slow else [pkt_goto_slot(1, 3)]
+    busy = b._lock                                  # held while something is being written
+    with busy:
+        for f in ([pkt_get_status(1)] if slow else []) + before: b.send(f)
+        wait(lambda: b._send_queue.qsize() == (len(before) if slow else 0))      # one is in the sender's hands
+        stop = threading.Thread(target=b.send_immediate, args=(pkt_e_stop(mount),)); stop.start()
+        wait(lambda: b._estops[mount])
+        after = pkt_goto_slot(1, 7); b.send(after)
+    stop.join()
+    wait(lambda: len([d for _, d in wire.sent if d[6] == Cmd.E_STOP]) >= 3 and wire.when(after))
+    b._end_link()
+    assert wire.when(after), "a recall pressed after the E-STOP is not sent"
+    return [f in [d for _, d in wire.sent] for f in before]
+
+
+said = []
+class Keep(logging.Handler):
+    def emit(self, r): said.append(r.getMessage())
+keep = Keep(); logging.getLogger("comms.bridge").addHandler(keep)
+logging.getLogger("comms.bridge").setLevel(logging.INFO); logging.disable(logging.NOTSET)
+assert pressed(1, slow=True) == [False, False, True, True, True], "camera 1's moves go out after its E-STOP, or more than those is lost"
+assert [s for s in said if s.startswith("E-STOP")] == [f"E-STOP: {c} for cam1 was asked for before it, and is not sent"
+                                                       for c in ("GOTO_SLOT", "JOG")], said
+logging.disable(logging.CRITICAL)
+assert pressed(MOUNT_BROADCAST, slow=True) == [False, False, True, True, False], "a move goes out after the E-STOP of all"
+assert pressed(2, slow=True) == [True, True, True, True, False], "camera 2's E-STOP takes camera 1's moves"
+assert pressed(1, slow=False) == [False], "a move the sender had already taken goes out after the E-STOP"
+print("   a move that still waited in the app is not sent after it, a stop is   OK")
 
 
 print("\n4. the sketch:")

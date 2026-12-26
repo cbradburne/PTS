@@ -78,6 +78,7 @@ print("   the face seen; above the shoulders without it; nothing without both   
 # ---- the loop, with fakes --------------------------------------------------------
 class St:
     active_pt_preset = active_sl_preset = 1
+    has_slider = False                       # with one: test_cv_slide.py
 
 
 class FakeMM:

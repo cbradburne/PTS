@@ -218,8 +218,8 @@ class Cmd(IntEnum):
     HUB_RESTART       = 0x97   # PC→hub: full esp_restart() — escalation when 0x96 doesn't clear the wedge
     HUB_EVENT         = 0x98   # hub→USB-PC only: kind(1)+mount(1)+rssi(1)+state(1)+flags(1)+uptime_s(u32)
     HEALTH            = 0x99   # node→PC log: uniform 24B health record (see HealthPayload)
-    POSITION          = 0x9A   # mount→clients: live positions, 17B (see PositionPayload);
-                               # 5 Hz while moving / 1 Hz at rest / instant on GET_POSITION
+    POSITION          = 0x9A   # mount→clients: live positions, 17B (see PositionPayload):
+                               # the answer to GET_POSITION
 
     # Pairing management — hub mount-table access for all clients (hub owns the
     # table in NVS; these give the PC/web app the same view/set/clear the 7"
@@ -402,6 +402,24 @@ def build_packet(mount_id: int, cmd: Cmd, payload: bytes = b"",
     crc = crc16(crc_input)
 
     return bytes([PACKET_START_1, PACKET_START_2, length]) + header + bytes([crc >> 8, crc & 0xFF])
+
+
+# The hub and the round screens go by the same list: shared/multicam_hold.h, mc_move_why().
+_MOVES = frozenset({
+    Cmd.GOTO, Cmd.GOTO_SLOT, Cmd.MOVE_REL, Cmd.START_LOOK_AT_MOVE, Cmd.SWITCH_SUBJECT,
+    Cmd.ADD_SUBJECT_START, Cmd.ADD_SUBJECT_SET_A, Cmd.ADD_SUBJECT_SET_B,
+    Cmd.START_SLIDE, Cmd.START_RUN, Cmd.FIND_HOME, Cmd.FIND_LIMITS})
+
+
+def sets_moving(frame: bytes) -> bool:
+    """Would this packet set its mount moving?  Not a jog of zeros: that is a stick let go,
+    or a speed preset announced."""
+    if len(frame) < 9 or frame[6] != Cmd.JOG:
+        return len(frame) >= 9 and frame[6] in _MOVES
+    p = frame[7:-2]
+    mask = p[10] if len(p) > 10 and p[10] in (0x03, 0x0C) else 0x0F     # as the Teensy reads it
+    return len(p) >= 8 and any(mask >> axis & 1 and any(p[2 * axis:2 * axis + 2])
+                               for axis in range(4))
 
 
 # ---------------------------------------------------------------------------

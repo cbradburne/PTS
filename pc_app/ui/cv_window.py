@@ -102,8 +102,10 @@ class VideoLabel(QLabel):
         self._target_cy: float = -self._frame_h / 6.0
         self._target_user_set = False
         # The hold box around it — a fraction of the frame's width and height
-        # either side (TrackingLoop.set_hold); 0 draws none.
+        # either side (TrackingLoop.set_hold); 0 draws none.  Nor is it drawn
+        # while there is none: the slider moves, and the head goes along.
         self._hold: float = 0.0
+        self._gliding = False
 
         # Manual-mode draw state
         self._drawing     = False
@@ -148,6 +150,10 @@ class VideoLabel(QLabel):
         """Draw the hold box around the target: while the subject stays in
         it the mount holds still; once they leave it, it brings them back."""
         self._hold = max(0.0, float(fraction))
+
+    def set_gliding(self, gliding: bool) -> None:
+        """TrackingLoop.gliding: the hold box does not count at the moment."""
+        self._gliding = gliding
 
     def set_move_target_mode(self, enabled: bool) -> None:
         """Toggle the 'click to reposition target' mode."""
@@ -310,7 +316,7 @@ class VideoLabel(QLabel):
 
         # The hold box: inside it the mount holds still (dashed, the target's
         # orange, so it reads as the target's own).
-        if self._hold > 0:
+        if self._hold > 0 and not self._gliding:
             hw = int(self._hold * self._frame_w * sx)
             hh = int(self._hold * self._frame_h * sy)
             painter.setPen(QPen(QColor("#FF9800"), 1, Qt.PenStyle.DashLine))
@@ -682,7 +688,8 @@ class CVWindow(QWidget):
             0, 20,
             "Hold box, % of the frame either side of the target: the mount holds "
             "still while the subject stays inside it, and brings them back to the "
-            "middle once they leave it.  0 follows every movement.")
+            "middle once they leave it.  0 follows every movement.  While the slider "
+            "moves there is no box: the head turns along with it.")
         self._hold_box.setValue(round(HOLD_FRACTION * 100))
         self._hold_box.setFixedWidth(110)
         row.addWidget(self._hold_box)
@@ -810,6 +817,7 @@ class CVWindow(QWidget):
         loop.set_mount(self._mount_id)
         loop.follow = self._follow_speed()
         loop.set_pt_presets(self._pt_presets)
+        loop.set_sl_presets(self._sl_presets)
         loop.set_hold(self._hold_box.value() / 100.0)
         # A target the operator set carries over to the new loop; a fresh loop
         # would otherwise aim at its default while the crosshair stayed put.
@@ -936,8 +944,14 @@ class CVWindow(QWidget):
         report = self._mm.state(mount_id).last_config_report
         if report is not None:
             return [(float(v), float(a)) for v, a in report.pt_presets]
-        ps = self._config.mount(mount_id).pan_tilt_presets
-        return [(float(p.max_speed), float(p.accel)) for p in map(ps.get, (1, 2, 3, 4))]
+        return self._config.mount(mount_id).pan_tilt_presets.speeds()
+
+    def _sl_presets(self, mount_id: int) -> list[tuple[float, float]]:
+        """The slider's four, mm/s and mm/s², likewise."""
+        report = self._mm.state(mount_id).last_config_report
+        if report is not None:
+            return [(float(v), float(a)) for v, a in report.sl_presets]
+        return self._config.mount(mount_id).slider_presets.speeds()
 
     @pyqtSlot(tuple)
     def _on_person_clicked(self, bbox: tuple) -> None:
@@ -1044,6 +1058,8 @@ class CVWindow(QWidget):
         # tick — so this is time the tracking gets back, not just tidiness.
         if not self.isVisible():
             return
+        loop = self._tracking_loop
+        self._video.set_gliding(loop is not None and loop.gliding)
         self._video.set_frame(frame)
 
     def _on_no_first_frame(self) -> None:

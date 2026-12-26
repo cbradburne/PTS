@@ -15,7 +15,9 @@ WHAT THIS TEST IS PROTECTING.
   only a real move          a jog takes the camera only if it moves something
                             (jog_moves(), the test that ends a run): the PC's
                             speed-preset announcement and a screen's safety stop
-                            are zero jogs and do not
+                            are zero jogs and do not.  The PC app has the same list
+                            (comms/protocol.py, sets_moving) for what still waits in
+                            it when an E-STOP is pressed
   the jog that goes         the tracker's jog leaves the hub as the PC tracker's
                             CMD_JOG, byte for byte: pan and tilt clamped to
                             ±1000, slider and zoom 0, the axis mask 0x03, at the
@@ -81,7 +83,7 @@ import tempfile
 REPO = pathlib.Path(__file__).resolve().parent.parent
 SHARED = REPO / "firmware" / "shared"
 sys.path.insert(0, str(REPO / "pc_app"))
-from comms.protocol import build_packet, Cmd, NUM_MOUNTS, encode_jog      # noqa: E402
+from comms.protocol import build_packet, Cmd, NUM_MOUNTS, encode_jog, sets_moving      # noqa: E402
 
 HOLD = (SHARED / "multicam_hold.h").read_text()
 PROTO = (SHARED / "protocol.h").read_text()
@@ -268,6 +270,9 @@ got = run([f"WHY {COMMANDS[c]:02x} {'00' * 40}" for c in names])
 for c, g in zip(names, got):
     want = WHY["MC_WHY_" + TAKES[c]] if c in TAKES else 0
     assert int(g) == want, f"{c}: mc_move_why gave {g}, the decision here is {want}"
+    for n in (0, 40):                    # what stops a mount is no move that an E-STOP calls off
+        assert sets_moving(build_packet(1, COMMANDS[c], bytes(n))) == (c in TAKES and c not in ("CMD_E_STOP", "CMD_STOP_RUN")), \
+            f"{c}: the PC app's sets_moving says otherwise"
 # a jog: only one that moves something.  From real packets, as test_mount_run.py
 JOGS = [
     (jog_hex(0, 0, 0, 0, 4, 1), 0, "the PC's speed-preset announcement"),
@@ -283,8 +288,10 @@ JOGS = [
 got = run([f"WHY 01 {h}" for h, _, _ in JOGS])
 for (h, want, what), g in zip(JOGS, got):
     assert int(g) == want, f"a jog, {what} ({h}): mc_move_why gave {g}, not {want}"
+    assert sets_moving(build_packet(1, Cmd.JOG, bytes.fromhex(h))) == bool(want), f"a jog, {what} ({h}): the PC app's sets_moving"
 print("   compiled, mc_move_why agrees for every one; a jog takes the camera only if it\n"
-      "   moves something: not the PC's preset announcement, a safety stop, a zero   OK")
+      "   moves something: not the PC's preset announcement, a safety stop, a zero;\n"
+      "   the PC app's own list is the same   OK")
 
 # ---- 2. the jog that goes -----------------------------------------------------------------------
 print("\n2. the tracker's jog, as the hub sends it on:")

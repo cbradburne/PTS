@@ -3,15 +3,17 @@
     python3 tools/amoled_host.py <folder>          draws them, to PNG
 
 The code is the sketch's own (firmware/esp_mount_amoled175), cut out of it: the main
-screen and its ring, the level (without its sensor), SETUP with its number pad, the
-camera's pairing screen, what the mount does with a packet from the hub and with a finger,
-and the parts of loop() for them.  LVGL is the repo's, built with the sketch's lv_conf.h.  The radio, the Teensy, the
-glass and the finger on it are stand-ins, and the clock is a fake one.
+screen and its ring, the level, SETUP with its number pad, the camera's pairing screen, what
+the mount does with a finger, with what the radio hears and with what the Teensy says, its
+runs, and the parts of loop() for them.  LVGL is the repo's, built with the sketch's
+lv_conf.h.  The radio, the Teensy, the tilt sensor, the glass and the finger on it are
+stand-ins, and the clock is a fake one.
 
 play() gives it a script to act out: a C++ function plan(), with CHECK(what must be so,
 "what is wrong when it is not") in it.  It starts as camera 2, or once for each of the
 numbers asked for (0 is a mount that has none yet); _mount_id tells the script which.
-Used by tools/test_amoled_ring.py, test_amoled_dots.py and test_amoled_setup.py.
+Used by tools/test_amoled_ring.py, test_amoled_dots.py, test_amoled_setup.py and
+test_amoled_estop.py.
 """
 import concurrent.futures
 import math
@@ -64,10 +66,14 @@ def screen_code(src: str) -> str:
     return "".join((
         cut(src, '#define HUB_SSID_PREFIX      "PTS-"', "// ---------------------------------------------------------------------------\n// Pin definitions"),
         cut(src, "#define HUB_TIMEOUT_MS", "\n", True),
+        cut(src, "#define ESPNOW_RX_DEPTH  16", "static volatile uint32_t _estops = 0;\n", True),
         cut(src, "static volatile bool  _touch_irq = false;", "// ---------------------------------------------------------------------------\n// IMU"),
         cut(src, "static void lvgl_touch_cb(lv_indev_t *indev, lv_indev_data_t *data) {", "\n}\n", True),
         cut(src, "struct MsState {", "\n};\n\nstatic MsState _ms = {", True),
         cut(src, "    .state            = STATE_IDLE,", "\n};", True),
+        cut(src, "static bool     _run_active  = false;", "static uint32_t _last_heartbeat_ms   = 0;"),
+        cut(src, "static void send_estop_to_teensy() {", "\n}\n", True),
+        cut(src, "static void on_espnow_recv(const esp_now_recv_info_t *recv_info,", "\n}\n", True),
         cut(src, "static const uint32_t MOUNT_ACCENT_HEX[5]", "// ---------------------------------------------------------------------------\n// ESP-NOW / Teensy helpers"),
         cut(src, "static void build_arc_strip(ArcStrip *s, lv_obj_t *scr,", "\n}\n", True),
         cut(src, "static void update_arc_strip(ArcStrip *s, uint8_t preset) {", "\n}\n", True),
@@ -75,21 +81,29 @@ def screen_code(src: str) -> str:
         cut(src, "static const char *state_str(uint8_t s) {", "\n}\n", True),
         cut(src, "static void _ring_obj(", "\n}\n", True),
         cut(src, "static void build_level_screen() {", "\n}\n", True),
+        cut(src, "static void update_level_screen() {", "\n}\n", True),
         cut(src, "static lv_obj_t *_setup_scr        = nullptr;", "// ---------------------------------------------------------------------------\n// Hub reacquire"),
         cut(src, "#define CAMPAIR_IDLE_MS", "static void campair_build() {"),
         cut(src, "static void campair_build() {", "// ---------------------------------------------------------------------------\n// UI build"),
         cut(src, "static void ui_build() {", "\n}\n", True),
         cut(src, "static void ui_update() {", "\n}\n", True),
         cut(src, "static void lvgl_rounder_cb(lv_event_t *e) {", "\n}\n", True),
-        cut(src, "static void handle_hub_packet(const ParsedPacket &pkt) {", "\n}\n", True),
+        cut(src, "static void handle_hub_packet(const ParsedPacket &pkt, uint32_t estops) {", "\n}\n", True),
+        cut(src, "#define TEENSY_FWD_FILTER 1", "\n", True),
+        cut(src, "#define STATE_REFRESH_MS   MOUNT", "\n}\n\nstatic void handle_teensy_packet("),
+        "}\n",
+        cut(src, "static void handle_teensy_packet(const ParsedPacket &pkt) {", "\n}\n", True),
     ))
 
 
 def loop_code(src: str) -> str:
-    """The parts of loop() that draw, watch for a long touch, and see to SETUP."""
+    """The parts of loop() that draw, watch for a long touch, see to SETUP and the level, and
+    do what the radio has heard."""
     return (cut(src, "    static uint32_t _prev_ms = 0;\n    const uint32_t now = millis();", "    MARK(MSEC_LVGL);")
             + cut(src, "    if (_press_started_ms && ", "\n    }\n", True)
-            + cut(src, "    setup_poll_scan();\n    campair_poll(millis());\n", "    hub_reacquire_poll();"))
+            + cut(src, "    setup_poll_scan();\n    campair_poll(millis());\n", "    hub_reacquire_poll();")
+            + cut(src, "    if (_level_active) {\n        update_level_screen();", "\n    }\n", True)
+            + cut(src, "    EspNowMsg en_msg;\n", "    MARK(MSEC_RX);"))
 
 
 def boot_code(src: str) -> str:
@@ -101,6 +115,8 @@ BEFORE = r'''
 #include "../esp32_display_p4/host/stubs/Arduino.h"
 #include "../esp32_display_p4/host/stubs/Preferences.h"
 #include <stdarg.h>
+#include <deque>
+#include <functional>
 #include <set>
 #include <string>
 #include <vector>
@@ -110,6 +126,7 @@ BEFORE = r'''
 #include "../shared/on_air.h"
 #include "../shared/pos_run.h"
 #include "../shared/fw_update.h"
+#include "../shared/estop_first.h"
 #include "ui_types.h"
 #include "status_ring.h"
 
@@ -167,25 +184,66 @@ static void ble_cam_pair_end() { _pairing = BCP_OFF; }
 static bool ble_cam_pair_submit(uint32_t) { return true; }
 static void ble_cam_forget() {}
 
-// What handle_hub_packet() needs of the rest of the mount.
+// The tilt sensor.
+struct IMUdata { float x, y, z; };
+static IMUdata _tilt = { 0.03f, -0.02f, 1 }, _acc;
+static bool    _qmi_ok = true;
+static struct {
+    bool getDataReady() { return true; }
+    void getAccelerometer(float &x, float &y, float &z) { x = _tilt.x; y = _tilt.y; z = _tilt.z; }
+} _qmi;
+
+// The queue between the radio's task and the loop, as FreeRTOS has it.
+struct HostQueue { size_t depth; std::deque<std::vector<uint8_t>> q; };
+typedef HostQueue *QueueHandle_t;
+template <class T> static int host_send(HostQueue *h, const T *m, bool front) {
+    if (h->q.size() >= h->depth) return pdFALSE;
+    std::vector<uint8_t> b((const uint8_t *)m, (const uint8_t *)m + sizeof(T));
+    if (front) h->q.push_front(b); else h->q.push_back(b);
+    return pdTRUE;
+}
+template <class T> static int xQueueSend(HostQueue *h, const T *m, int) { return host_send(h, m, false); }
+template <class T> static int xQueueSendToFront(HostQueue *h, const T *m, int) { return host_send(h, m, true); }
+template <class T> static int xQueueReceive(HostQueue *h, T *m, int) {
+    if (h->q.empty()) return pdFALSE;
+    memcpy(m, h->q.front().data(), sizeof(T));
+    h->q.pop_front();
+    return pdTRUE;
+}
+static size_t uxQueueSpacesAvailable(HostQueue *h) { return h->depth - h->q.size(); }
+static size_t uxQueueMessagesWaiting(HostQueue *h) { return h->q.size(); }
+
+// The radio: what it has sent, and whether there is no room for more just now.
+struct HostRx { int rssi, noise_floor; };
+struct esp_now_recv_info_t { const HostRx *rx_ctrl; };
 static std::vector<std::vector<uint8_t>> _aired;            // to the hub
-static std::vector<std::vector<uint8_t>> _to_teensy;
+static bool     _radio_full;
+static uint16_t _espnow_drain_deferred, _rf_rx_dropped;
+static uint32_t _espnow_rx_total;
+static bool     _watchdog_fired;
+static bool espnow_tx_saturated() { return _radio_full; }
 static void espnow_tx(const uint8_t *p, uint8_t n) { _aired.push_back({ p, p + n }); }
-static struct { void write(const uint8_t *p, size_t n) { _to_teensy.push_back({ p, p + n }); } } Serial1;
+static void link_heard(int8_t, int8_t) {}
+static void rf_accumulate(int8_t, int8_t) {}
+
+// The wire to the Teensy: what has gone down it, and what happens just before the next.
+static std::vector<std::vector<uint8_t>> _to_teensy;
+static std::function<void()> _just_before;
+static struct { void write(const uint8_t *p, size_t n) {
+    if (_just_before) { auto f = _just_before; _just_before = nullptr; f(); }
+    _to_teensy.push_back({ p, p + n });
+} } Serial1;
 static struct { void on_ctrl(const uint8_t *, uint8_t, uint32_t) {}
                 void on_data(const uint8_t *, uint8_t, uint32_t) {} } _fw_update;
 static struct { void on_ctrl(const uint8_t *, uint8_t, uint32_t) {}
-                void on_data(const uint8_t *, uint8_t) {} } _fw_relay;
+                void on_data(const uint8_t *, uint8_t) {}
+                void on_state(const uint8_t *, uint8_t, uint32_t) {} } _fw_relay;
 static uint32_t _last_hub_rx_ms, _last_jog_fwd_ms, _last_getpos_ms;
+static uint32_t _last_teensy_st_ms, _teensy_heard_ms, _last_heartbeat_ms;
 static uint16_t _tx_seq;
-static bool     _run_active, _run_leg_active;
-static uint8_t  _run_subj, _run_dir, _run_preset;
-static PosRun   _prun;
+static PacketParser _espnow_parser;
 static void ble_cam_send(const uint8_t *, uint8_t) {}
-static void run_stop(const char *) {}
-static void prun_stop(const char *) {}
-static void prun_goto(uint8_t) {}
-static void runs_changed() {}
+static void ui_update();
 
 '''
 
@@ -219,12 +277,27 @@ static void picture(const char *name) {
     if (FILE *f = fopen(path, "wb")) { fwrite(_fb, 1, sizeof _fb, f); fclose(f); }
 }
 
-// A packet from the hub, as the radio hands it over.
+// A frame from the hub is heard, and waits for the loop.
+static void heard(const uint8_t *frame, int n) {
+    static const HostRx rx = { -50, -95 };
+    const esp_now_recv_info_t info = { &rx };
+    on_espnow_recv(&info, frame, n);
+}
+static void hears(uint8_t mount, CmdType cmd, const uint8_t *p = nullptr, uint8_t n = 0) {
+    uint8_t b[PKT_BUF_SIZE];
+    heard(b, build_packet(b, mount, 7, cmd, p, n));
+}
+// ...and the loop goes round.
 static void from_hub(uint8_t mount, CmdType cmd, const uint8_t *p, uint8_t n) {
+    hears(mount, cmd, p, n);
+    loop_pass();
+}
+// The Teensy says this.
+static void from_teensy(CmdType cmd, const uint8_t *p, uint8_t n) {
     ParsedPacket pkt = {};
-    pkt.mount_id = mount; pkt.cmd = cmd; pkt.seq = 7;
+    pkt.mount_id = _mount_id; pkt.cmd = cmd; pkt.seq = 9;
     pkt.payload = (uint8_t *)p; pkt.payload_len = n;
-    handle_hub_packet(pkt);
+    handle_teensy_packet(pkt);
 }
 // The hub's own ping, to every mount: the time, and who is on air and on preview, as bits.
 static void hub_ping(uint8_t who, uint32_t program, uint32_t preview, uint8_t mount = MOUNT_BROADCAST) {
@@ -264,6 +337,8 @@ int main() {
     if (number) stored(number);
     cfg_load();
     _last_hub_rx_ms = millis();
+    _espnow_rx_q = new HostQueue{ ESPNOW_RX_DEPTH };
+    pkt_parser_init(&_espnow_parser);
 #include "boot.inc"
     plan();
     for (int line : _checked) printf("REACHED %d\n", line);

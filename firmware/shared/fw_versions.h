@@ -61,6 +61,12 @@
 #define FW_VERSION_SAT        4
 
 // ── amoled ──────────────────────────────────────────────────────────────────
+//   4  2026-12-26  With the spirit level open the mount keeps up with its commands. One
+//                  stray tap on the screen opens it, and used to make the mount do
+//                  everything about a second late, and after a while start itself
+//                  again. An E-STOP goes to the Teensy the moment the radio hears it,
+//                  whatever the screen is doing, and no move that was still waiting is
+//                  carried out after it.
 //   3  2026-12-25  Stored positions have a white ring, no longer a red dot. Red is left
 //                  to the camera on air.
 //   2  2026-12-25  Passes new versions on to the Teensy behind it. One on trial waits
@@ -68,7 +74,7 @@
 //   1  2026-12-25  Says which version it runs, and takes new ones without a cable. The
 //                  ring is red on air and green on preview. Camera numbers up to 20,
 //                  from a number pad in SETUP.
-#define FW_VERSION_AMOLED     3
+#define FW_VERSION_AMOLED     4
 
 // ── teensy ──────────────────────────────────────────────────────────────────
 //   3  2026-12-25  A pan, tilt or zoom arrow in the PC app no longer stops a slider

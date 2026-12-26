@@ -77,6 +77,7 @@ logging.getLogger("cv.tracking_loop").setLevel(logging.INFO)
 
 class Dial:
     active_pt_preset, active_sl_preset = 2, 3
+    has_slider = False                       # with one: test_cv_slide.py
 
 
 class Mounts:

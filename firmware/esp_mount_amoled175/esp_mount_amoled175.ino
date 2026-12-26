@@ -52,6 +52,7 @@
 #include "../shared/fw_esp_update.h" // which firmware this is, and taking a new one
 #include "../shared/fw_relay.h"     // passing one on to the Teensy
 #include "../shared/on_air.h"       // which cameras are on air, in the hub's own ping
+#include "../shared/estop_first.h"  // an E-STOP does not wait for the loop
 // What a wireless update must be signed with.  Not needed for anything else here:
 // see shared/ap_secret.h.example.
 #if __has_include("../shared/ap_secret.h")
@@ -329,10 +330,14 @@ static bool _evt_pending = false;   // set at boot, cleared once sent
 #define ESPNOW_MAX_LEN   250
 
 struct EspNowMsg {
-    uint8_t data[ESPNOW_MAX_LEN];
-    uint8_t len;
+    uint8_t  data[ESPNOW_MAX_LEN];
+    uint8_t  len;
+    uint32_t estops;        // how many had been heard when it came: _estops
 };
 static QueueHandle_t _espnow_rx_q;
+// E-STOPs heard since the start.  Only the radio's task counts, in on_espnow_recv(); what it
+// is for is in shared/estop_first.h.
+static volatile uint32_t _estops = 0;
 
 // ---------------------------------------------------------------------------
 // Display — Arduino_GFX SH8601 driver
@@ -584,12 +589,25 @@ static uint8_t  _run_preset  = 2;
 // from a known edge — a value left over from the previous run would otherwise
 // fire a leg change off the first packet of the next one.
 static bool     _run_leg_active = false;
+// How many E-STOPs had been heard when the run was started, this kind or the other: they are
+// never both going.  To a run, a leg that an E-STOP has ended looks like one that has arrived.
+static uint32_t _run_estops     = 0;
+
+static void send_estop_to_teensy();
+
+// Everything that can set the mount moving goes to the Teensy through here, with the count of
+// E-STOPs at the time it was asked for.
+static void pass_to_teensy(const uint8_t *frame, uint16_t n, uint32_t estops) {
+    estop_pass_on(frame, n, estops, _estops,
+                  [](const uint8_t *p, uint16_t len) { Serial1.write(p, len); },
+                  send_estop_to_teensy);
+}
 
 static void run_send_leg() {
     uint8_t p[3] = { (uint8_t)(_run_subj & 0x07), (uint8_t)(_run_dir & 1), _run_preset };
     uint8_t buf[PKT_BUF_SIZE + 4];
-    Serial1.write(buf, build_packet(buf, _mount_id, ++_tx_seq,
-                                    CMD_START_LOOK_AT_MOVE, p, sizeof(p)));
+    pass_to_teensy(buf, build_packet(buf, _mount_id, ++_tx_seq,
+                                     CMD_START_LOOK_AT_MOVE, p, sizeof(p)), _run_estops);
 }
 
 // ── The position run, owned here too ─────────────────────────────────────
@@ -620,8 +638,8 @@ static void prun_goto(uint8_t slot) {
     // dial turned mid-run takes effect on the next leg — as it did when the PC
     // sent each goto with the dials' presets.
     uint8_t buf[PKT_BUF_SIZE + 4];
-    Serial1.write(buf, build_packet(buf, _mount_id, ++_tx_seq,
-                                    CMD_GOTO_SLOT, &slot, 1));
+    pass_to_teensy(buf, build_packet(buf, _mount_id, ++_tx_seq,
+                                     CMD_GOTO_SLOT, &slot, 1), _run_estops);
 }
 
 static void prun_stop(const char *why) {
@@ -2250,9 +2268,22 @@ static void on_espnow_recv(const esp_now_recv_info_t *recv_info,
     }
     if (len <= 0 || len > ESPNOW_MAX_LEN) return;
     EspNowMsg msg;
-    msg.len = (uint8_t)len;
+    // An E-STOP goes to the Teensy from here, now: the loop may be busy with the screen
+    // (shared/estop_first.h).  The rest of it, its ACK and the end of a run, is the loop's,
+    // and for that it goes to the front of the queue, if need be in place of the oldest.
+    const bool estop = estop_frame(data, len, _mount_id);
+    if (estop) {
+        _estops = _estops + 1;                  // before it is written, not after
+        Serial1.write(data, len);
+        if (uxQueueSpacesAvailable(_espnow_rx_q) == 0 &&
+                xQueueReceive(_espnow_rx_q, &msg, 0) == pdTRUE)
+            _rf_rx_dropped = _rf_rx_dropped + 1;
+    }
+    msg.len    = (uint8_t)len;
+    msg.estops = _estops;
     memcpy(msg.data, data, len);
-    if (xQueueSend(_espnow_rx_q, &msg, 0) != pdTRUE) {
+    if ((estop ? xQueueSendToFront(_espnow_rx_q, &msg, 0)
+               : xQueueSend(_espnow_rx_q, &msg, 0)) != pdTRUE) {
         // NB: ++ on a volatile is deprecated in C++20, so read-modify-write.
         _rf_rx_dropped = _rf_rx_dropped + 1;
     }
@@ -2438,7 +2469,8 @@ static bool espnow_wifi_restart() {
 
 static void ui_update();  // forward declaration
 
-static void handle_hub_packet(const ParsedPacket &pkt) {
+// estops: how many E-STOPs had been heard when it came in.
+static void handle_hub_packet(const ParsedPacket &pkt, uint32_t estops) {
     if (pkt.mount_id != _mount_id && pkt.mount_id != MOUNT_BROADCAST) return;
     _last_hub_rx_ms = millis();
     if (pkt.cmd == CMD_JOG) _last_jog_fwd_ms = _last_hub_rx_ms;  // health-send deferral
@@ -2472,6 +2504,16 @@ static void handle_hub_packet(const ParsedPacket &pkt) {
     if (pkt.cmd != CMD_JOG) {
         uint8_t ack[PKT_BUF_SIZE + 4];
         espnow_tx(ack, build_ack(ack, _mount_id, ++_tx_seq, pkt.seq));
+    }
+
+    // The same packet, as the Teensy gets it, unless it ends here.
+    uint8_t fwd[PKT_BUF_SIZE + 4];
+    const uint16_t fwd_len = build_packet(fwd, pkt.mount_id, pkt.seq,
+                                          pkt.cmd, pkt.payload, pkt.payload_len);
+    // A move that was still waiting here when an E-STOP went past it is over.
+    if (estops != _estops && txq_sets_moving(fwd)) {
+        Serial.printf("[ESTOP] 0x%02X was given before it: not passed on\n", pkt.cmd);
+        return;
     }
 
     // "A satellite just came up — look again."  One scan, not a schedule.
@@ -2511,6 +2553,7 @@ static void handle_hub_packet(const ParsedPacket &pkt) {
             return;
         }
         run_stop("a position run was started");
+        _run_estops = estops;
         uint8_t first = pos_run_start(&_prun, _ms.slot_occupied, millis());
         if (first == 0xFF) {
             Serial.println("[RUN] positions: not started — fewer than two stored");
@@ -2538,6 +2581,7 @@ static void handle_hub_packet(const ParsedPacket &pkt) {
         _run_subj   = pkt.payload[0] & 0x07;
         _run_dir    = pkt.payload[1] & 1;
         _run_preset = pkt.payload[2];
+        _run_estops = estops;
         // Byte 3 is `repeat`.  Absent (an older client) means a single leg,
         // which is the behaviour that has always existed.
         bool rep = (pkt.payload_len >= 4) && pkt.payload[3];
@@ -2576,9 +2620,7 @@ static void handle_hub_packet(const ParsedPacket &pkt) {
         prun_stop("a move was commanded");
     }
 
-    uint8_t fwd[PKT_BUF_SIZE + 4];
-    Serial1.write(fwd, build_packet(fwd, pkt.mount_id, pkt.seq,
-                                    pkt.cmd, pkt.payload, pkt.payload_len));
+    pass_to_teensy(fwd, fwd_len, estops);
 }
 
 // ---------------------------------------------------------------------------
@@ -2979,22 +3021,11 @@ static void update_level_screen() {
     int16_t new_x = (lv_coord_t)(LEVEL_CX + (int16_t)roundf(-dx) - LEVEL_DOT_R);
     int16_t new_y = (lv_coord_t)(LEVEL_CY + (int16_t)roundf(dy) - LEVEL_DOT_R);
 
-    // Invalidate the bounding box covering old + new dot positions.
-    // LVGL redraws the background in this area, clearing the trail,
-    // then redraws the dot at its new position.
-    static int16_t prev_x = new_x, prev_y = new_y;
-    lv_coord_t x1 = LV_MIN(LV_MIN(prev_x, new_x) - LEVEL_DOT_R, (lv_coord_t)0);
-    lv_coord_t y1 = LV_MIN(LV_MIN(prev_y, new_y) - LEVEL_DOT_R, (lv_coord_t)0);
-    lv_coord_t x2 = LV_MAX(LV_MAX(prev_x, new_x) + LEVEL_DOT_R * 2, (lv_coord_t)SCR_W - 1);
-    lv_coord_t y2 = LV_MAX(LV_MAX(prev_y, new_y) + LEVEL_DOT_R * 2, (lv_coord_t)SCR_H - 1);
-    lv_area_t inv_area = { x1, y1, x2, y2 };
-    lv_obj_invalidate_area(_level_scr, &inv_area);
-
-    // Move dot after invalidating so LVGL redraws it at the new position
+    // LVGL redraws where the dot was and where it is now, and nothing while it stands still.
+    // This asked for the whole screen as well, 12 times a second: with the level open a pass
+    // of the loop took 100 ms, and the mount did what it was told about a second late.  One
+    // stray tap opens it, and it closes by itself only after a minute (2026-12-26).
     lv_obj_set_pos(_level_dot, new_x, new_y);
-
-    prev_x = new_x;
-    prev_y = new_y;
 
     bool centred = (dist < (float)LEVEL_SNAP_R);
     if (centred != _level_centred) {
@@ -4976,7 +5007,7 @@ void loop() {
         for (int i = 0; i < en_msg.len; i++) {
             ParsedPacket pkt;
             if (pkt_feed(&_espnow_parser, en_msg.data[i], &pkt))
-                handle_hub_packet(pkt);
+                handle_hub_packet(pkt, en_msg.estops);
         }
         if (espnow_tx_saturated()) {
             // Counted only if something is actually LEFT. Without the queue

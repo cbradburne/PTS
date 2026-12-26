@@ -233,7 +233,7 @@ print("\n2. the bridge (esp_mount_amoled175.ino):")
 assert '#include "../shared/pos_run.h"' in MOUNT
 hub = body_of(MOUNT, "static void handle_hub_packet(")
 start = hub.index("if (pkt.cmd == CMD_START_RUN)")
-fwd = hub.index("Serial1.write(fwd, build_packet(fwd, pkt.mount_id, pkt.seq,")
+fwd = hub.index("pass_to_teensy(fwd, fwd_len, estops);")
 blk = body_of(hub[start:], "if (pkt.cmd == CMD_START_RUN)")
 assert start < fwd and blk.rstrip().endswith("return;\n    }") or blk.count("return;") >= 2, blk
 assert blk.strip().split("\n")[-2].strip() == "return;", \

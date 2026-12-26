@@ -43,6 +43,10 @@ class AxisGroupPresets:
     def set(self, preset: int, sp: SpeedPreset) -> None:
         setattr(self, f"preset_{preset}", sp)
 
+    def speeds(self) -> list[tuple[float, float]]:
+        """The four of them, (top speed, acceleration) each, as a mount reports them."""
+        return [(float(p.max_speed), float(p.accel)) for p in map(self.get, (1, 2, 3, 4))]
+
 
 # Default presets for pan/tilt (deg/sec, deg/sec²)
 _DEFAULT_PT_PRESETS = lambda: AxisGroupPresets(

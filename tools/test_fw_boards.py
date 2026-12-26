@@ -268,7 +268,7 @@ print("   each to the one it is for; no restart while anything moves   OK")
 
 
 print("\n5. a round screen:")
-h = AMO[AMO.index("static void handle_hub_packet(const ParsedPacket &pkt) {"):]
+h = AMO[AMO.index("static void handle_hub_packet(const ParsedPacket &pkt, uint32_t estops) {"):]
 own = h.index("if (pkt.cmd == CMD_FW_CTRL || pkt.cmd == CMD_FW_DATA) {")
 assert own < h.index("Everything gets an ACK except JOG"), "every piece of an update is ACKed"
 taking = h[own:h.index("\n    }\n", own) + 7]
