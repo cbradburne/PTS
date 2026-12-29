@@ -63,7 +63,7 @@ print("   moving -> the blend; parked -> aimAtSubject()      OK")
 print("\n2. a switch while the slider IS moving:")
 aimnow = code_only(CPP[CPP.index("void MountMotion::_laAimNow("):])
 aimnow = aimnow[:aimnow.index("\n}")]
-assert "*pan_deg  = pan_a  + dpan * e;" in aimnow and \
+assert "*pan_deg  = pan_a  + (pan_b  - pan_a)  * e;" in aimnow and \
        "*tilt_deg = tilt_a + (tilt_b - tilt_a) * e;" in aimnow, \
     "the blend no longer drives both axes from one phase"
 assert aimnow.count("_laBlendPhase()") == 1, \

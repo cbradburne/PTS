@@ -43,7 +43,7 @@ aim = CPP[CPP.index("void MountMotion::_laAimNow("):]
 aim = aim[:aim.index("\n}")]
 assert aim.count("_laBlendPhase()") == 1 and "* e;" in aim, \
     "pan and tilt no longer share one phase; they would land separately"
-assert "*pan_deg  = pan_a  + dpan * e;" in aim, "pan is not blended"
+assert "*pan_deg  = pan_a  + (pan_b  - pan_a)  * e;" in aim, "pan is not blended"
 assert "*tilt_deg = tilt_a + (tilt_b - tilt_a) * e;" in aim, "tilt is not blended"
 print("   pan and tilt share one phase, so they land together  OK")
 
@@ -75,9 +75,9 @@ setter = setter[:setter.index("\n}\n")]
 assert "if (tracking_now && subject_id == _la_subject_id &&" in setter and \
        setter.index("memcmp(&fix, &_la_fix, sizeof(fix)) == 0) return;") < setter.index("bool switching"), \
     "re-selecting the SAME subject gives up the switch to it, or starts another"
-assert "const bool switching = (tracking_now && _hasHead() && _la_subject_id != 0xFF);" in setter, \
+assert re.search(r"const bool switching = tracking_now && _hasHead\(\) && _la_subject_id != 0xFF &&\s+_laBlendPhase\(\) >= 1\.0f;", setter), \
     "the first selection would blend from a subject that was never set, or one\n" \
-    "    the head is not on"
+    "    the head is not on (yet)"
 assert "_look_at_mode &&" in setter, "the blend can arm with look-at disabled"
 # Taken over from the joystick, or from wherever it was left, the head has no
 # subject to blend from: _takeHead() blends from where it points.  Whatever is
@@ -91,21 +91,18 @@ for what, code in (("a first selection", setter), ("a head taken over", take)):
     assert re.search(r"_la_blend_ms\s*=\s*0;", code), f"{what} does not cancel any previous blend"
     assert re.search(r"_la_blend_brake\s*=\s*0\.0f;", code), \
         f"{what} leaves the previous blend's speed cap in force"
-assert "_headAimAngles(&hpan, &htilt);" in take and "_blendFrom(x, y, z, SubjectAimFix());" in take, \
+assert "_headAimAngles(&hpan, &htilt);" in take and "_blendFrom(x, y, z, head);" in take, \
     "a head taken over is not eased from where it points"
 print("   only when already tracking; the SAME one is left be OK")
 
-# A switch during a switch must continue from where the aim actually is.
-assert "if (switching) _laSubjectNow(&from_x, &from_y, &from_z, &from_fix);" in setter and \
-       "_blendFrom(from_x, from_y, from_z, from_fix);" in setter, \
-    "a switch mid-blend restarts from the old subject — the aim would snap back"
-# _laSubjectNow now reconstructs that point from the live AIM rather than from
-# a position lerp, so it is still the place the camera is actually looking.
-now_fn = CPP[CPP.index("void MountMotion::_laSubjectNow("):]
-now_fn = now_fn[:now_fn.index("\n}")]
-assert "_laAimNow(" in now_fn, \
-    "the hand-off point is no longer derived from where the camera is pointing"
-print("   a switch mid-blend continues from the live aim     OK")
+# A switch from a subject the head is on leaves from that one: its own point, taken
+# before the new one is written over it.  A switch during a switch must continue from
+# where the head actually is: that is _takeHead(), above.
+assert "const float from_x = _la_subject_x, from_y = _la_subject_y, from_z = _la_subject_z;" in setter and \
+       setter.index("from_x = _la_subject_x") < setter.index("_la_subject_x  = sx;") and \
+       re.search(r"if \(switching\) \{\s+_blendFrom\(from_x, from_y, from_z, from_fix\);\s+\} else if", setter), \
+    "a switch does not leave from the old subject — the aim would step"
+print("   a switch mid-blend continues from where the head is OK")
 
 # clearLaSubject() moved from the header into MountMotion.cpp when it gained
 # the job of STOPPING pan and tilt as well as forgetting the subject — the

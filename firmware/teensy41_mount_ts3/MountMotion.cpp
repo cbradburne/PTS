@@ -2172,11 +2172,11 @@ float MountMotion::_laRunOn(float e) const {
 }
 
 void MountMotion::_aimFrom(float sx, float sy, float sz, float wx, float wy,
-                           float *pan_deg, float *tilt_deg) const {
+                           int32_t half_turns, float *pan_deg, float *tilt_deg) const {
     float dx = sx - wx;
     float dy = sy - wy;
-    float dz = sz;                                // Z positive = into the room
-    *pan_deg  = atan2f(dx, dz) * (180.0f / (float)M_PI);
+    float dz = sz;                                // Z positive = into the room, negative = behind the rail
+    *pan_deg  = subject_pan(dx, dz, half_turns);
     *tilt_deg = atan2f(dy, sqrtf(dx * dx + dz * dz)) * (180.0f / (float)M_PI);
 }
 
@@ -2211,31 +2211,42 @@ void MountMotion::_railTurns(float cx, float sx, float sy, float sz,
                             (_slider_invert ? -_slider_mm_per_step : _slider_mm_per_step);
     float wx, wy, pan, tilt, fp, ft, pan_next, tilt_next, fp_next, ft_next;
     _railWorldPos(cx, &wx, &wy);
-    _aimFrom(sx, sy, sz, wx, wy, &pan, &tilt);
+    _aimFrom(sx, sy, sz, wx, wy, fix.half_turns, &pan, &tilt);
     subject_fix_at(fix, cx, &fp, &ft);
     _railWorldPos(next, &wx, &wy);
-    _aimFrom(sx, sy, sz, wx, wy, &pan_next, &tilt_next);
+    _aimFrom(sx, sy, sz, wx, wy, fix.half_turns, &pan_next, &tilt_next);
     subject_fix_at(fix, next, &fp_next, &ft_next);
     *pan_dps  = (pan_next  + fp_next - pan  - fp) / dt;
     *tilt_dps = (tilt_next + ft_next - tilt - ft) / dt;
 }
 
-// One copy of "a point looked at from here, at these angles, this far away".
-// Two callers need it, and a third hand-rolled projection is exactly how the
-// aim geometry drifted apart before.
+// One copy of "a point looked at from here, at these angles, so far off the rail".
+// A hand-rolled projection beside it is exactly how the aim geometry drifted apart
+// before.
+//
+// So far off the rail, not so far away: with the head looking along the rail that
+// would be right beside it, and as the slider ran past, the aim swung half round
+// after it, at full speed.
+//
+// The point was never taught, so what goes with it is only which way round the head is.
 void MountMotion::_pointFromAim(float wx, float wy, float pan_deg, float tilt_deg,
-                                float h, float *sx, float *sy, float *sz) const {
-    float pan_r  = pan_deg  * ((float)M_PI / 180.0f);
-    float tilt_r = tilt_deg * ((float)M_PI / 180.0f);
-    *sx = wx + h * sinf(pan_r);
-    *sy = wy + h * tanf(tilt_r);
-    *sz =      h * cosf(pan_r);
+                                float off_rail, float *sx, float *sy, float *sz,
+                                SubjectAimFix *fix) const {
+    const float pan_r  = pan_deg  * ((float)M_PI / 180.0f);
+    const float tilt_r = tilt_deg * ((float)M_PI / 180.0f);
+    const float range  = off_rail / fmaxf(fabsf(cosf(pan_r)), 0.01f);
+    *sx = wx + range * sinf(pan_r);
+    *sy = wy + range * tanf(tilt_r);
+    *sz =      range * cosf(pan_r);
+    *fix = SubjectAimFix();
+    fix->half_turns = subject_half_turns(pan_deg);
 }
 
 void MountMotion::_subjectAim(float cx, float *pan_deg, float *tilt_deg) const {
     float wx, wy;
     _railWorldPos(cx, &wx, &wy);
-    _aimFrom(_la_subject_x, _la_subject_y, _la_subject_z, wx, wy, pan_deg, tilt_deg);
+    _aimFrom(_la_subject_x, _la_subject_y, _la_subject_z, wx, wy, _la_fix.half_turns,
+             pan_deg, tilt_deg);
     float fp, ft;
     subject_fix_at(_la_fix, cx, &fp, &ft);
     *pan_deg  += fp;
@@ -2245,7 +2256,7 @@ void MountMotion::_subjectAim(float cx, float *pan_deg, float *tilt_deg) const {
 void MountMotion::_laAimNow(float cx, float wx, float wy,
                             float *pan_deg, float *tilt_deg) const {
     float pan_b, tilt_b;
-    _aimFrom(_la_subject_x, _la_subject_y, _la_subject_z, wx, wy,
+    _aimFrom(_la_subject_x, _la_subject_y, _la_subject_z, wx, wy, _la_fix.half_turns,
              &pan_b, &tilt_b);
     float fp, ft;
     subject_fix_at(_la_fix, cx, &fp, &ft);     // so where it was taught it aims as it was set
@@ -2260,62 +2271,24 @@ void MountMotion::_laAimNow(float cx, float wx, float wy,
 
     float pan_a, tilt_a;
     _aimFrom(_la_blend_from[0], _la_blend_from[1], _la_blend_from[2], wx, wy,
-             &pan_a, &tilt_a);
+             _la_blend_from_fix.half_turns, &pan_a, &tilt_a);
     // The side the blend leaves from keeps ITS miss too, or the first tick of
     // a switch would step the aim by it — the very jump the blend is for.
     subject_fix_at(_la_blend_from_fix, cx, &fp, &ft);
     pan_a  += fp;
     tilt_a += ft;
 
-    // Shortest way round.  dz is positive for anything in front of the rail so
-    // both angles land in (-90, 90) and this never fires in practice, but a
-    // wrapped difference here would be a 358 degree spin rather than a 2
-    // degree correction, and that is not a failure worth discovering on air.
-    float dpan = pan_b - pan_a;
-    while (dpan > 180.0f)  dpan -= 360.0f;
-    while (dpan < -180.0f) dpan += 360.0f;
-
-    *pan_deg  = pan_a  + dpan * e;
+    // Not the shortest way round, but the way the operator turned the camera: from a
+    // subject in front of the rail to one behind it that is sometimes the longer one.
+    // Any other would leave the head a whole turn from where a stored position, or the
+    // same switch with the slider parked, takes it, and its cables wound up.  (Neither
+    // angle ever jumps by a turn: subject_pan().)
+    *pan_deg  = pan_a  + (pan_b  - pan_a)  * e;
     *tilt_deg = tilt_a + (tilt_b - tilt_a) * e;
 
     const float on = _laRunOn(e);
     *pan_deg  += _la_run_on[0] * on;
     *tilt_deg += _la_run_on[1] * on;
-}
-
-// The aim expressed as a POINT, for the one caller that needs one: starting a
-// new switch while a switch is running.  Reconstructed from the blended ANGLE
-// at the blended range, so the next blend begins exactly where the camera is
-// pointing rather than somewhere along the old chord.
-void MountMotion::_laSubjectNow(float *sx, float *sy, float *sz,
-                                SubjectAimFix *fix) const {
-    float e = _laBlendPhase();
-    if (e >= 1.0f) {
-        *sx = _la_subject_x;  *sy = _la_subject_y;  *sz = _la_subject_z;
-        if (fix) *fix = _la_fix;          // the subject's own miss goes with it
-        return;
-    }
-    // Rebuilt from where the camera aims NOW, misses included — so the point
-    // carries none of its own.
-    if (fix) *fix = SubjectAimFix();
-
-    int32_t sl_phys = _stepper[AXIS_SLIDER]->getPosition();
-    float   cx      = (float)sl_phys * _slider_mm_per_step;
-    if (_slider_invert) cx = -cx;
-    float wx, wy;
-    _railWorldPos(cx, &wx, &wy);
-
-    float pan_deg, tilt_deg;
-    _laAimNow(cx, wx, wy, &pan_deg, &tilt_deg);
-
-    // Horizontal range, blended the same way, so a switch-during-switch does
-    // not jump the subject nearer or further as well as sideways.
-    float ax = _la_blend_from[0] - wx, az = _la_blend_from[2];
-    float bx = _la_subject_x    - wx, bz = _la_subject_z;
-    float h  = sqrtf(ax * ax + az * az) * (1.0f - e)
-             + sqrtf(bx * bx + bz * bz) * e;
-
-    _pointFromAim(wx, wy, pan_deg, tilt_deg, h, sx, sy, sz);
 }
 
 void MountMotion::setLookAtSubject(float sx, float sy, float sz, uint8_t subject_id,
@@ -2332,14 +2305,15 @@ void MountMotion::setLookAtSubject(float sx, float sy, float sz, uint8_t subject
         sx == _la_subject_x && sy == _la_subject_y && sz == _la_subject_z &&
         memcmp(&fix, &_la_fix, sizeof(fix)) == 0) return;
 
-    // Switching subject while already tracking one: ease the target across
-    // instead of stepping it.  Start from where we are aiming NOW, which may
-    // itself be part-way through an earlier blend, so a switch during a switch
-    // stays continuous rather than snapping back to the previous subject.
-    const bool switching = (tracking_now && _hasHead() && _la_subject_id != 0xFF);
-    float from_x = 0.f, from_y = 0.f, from_z = 0.f;
-    SubjectAimFix from_fix;              // none, unless leaving a subject that has one
-    if (switching) _laSubjectNow(&from_x, &from_y, &from_z, &from_fix);
+    // Switching subject while already on one: ease the aim across from it instead of
+    // stepping it.  Part-way through such a turn there is no subject to leave from, and
+    // the head is taken as from the joystick, where it is and at the speed it has.  (It
+    // used to leave from a point made up out of the two subjects, which the slider turned
+    // at another rate, and the head hesitated: 21.6 degrees/s, 17.4, 20.)
+    const bool switching = tracking_now && _hasHead() && _la_subject_id != 0xFF &&
+                           _laBlendPhase() >= 1.0f;
+    const float from_x = _la_subject_x, from_y = _la_subject_y, from_z = _la_subject_z;
+    const SubjectAimFix from_fix = _la_fix;      // the miss of the one it leaves
 
     // Whatever the operator was doing with pan/tilt, the tracker owns them
     // again from this moment.  Leaving the jog bookkeeping set would have
@@ -2365,7 +2339,7 @@ void MountMotion::setLookAtSubject(float sx, float sy, float sz, uint8_t subject
     if (switching) {
         _blendFrom(from_x, from_y, from_z, from_fix);
     } else if (_tracking() && _ref_set) {
-        _takeHead();                 // from the joystick, or wherever it was left
+        _takeHead();                 // from the joystick, or wherever it is
     } else {
         // Nothing is tracking: whoever asked sends the head there.
         _la_blend_ms    = 0;
@@ -2410,29 +2384,63 @@ void MountMotion::_takeHead() {
     const float runs = plan_run_on(fmaxf(fabsf(pan_dps), fabsf(tilt_dps)), dial_a, INFINITY);
     if (off <= LOOK_AT_AIM_ARRIVE_DEG && runs <= LOOK_AT_AIM_ARRIVE_DEG) return;
 
-    // At the subject's range: the blend interpolates angles, so the range only
-    // has to be sane, and matching the destination keeps the start and end of
-    // the turn the same distance away.
+    // As far off as the subject: the blend interpolates angles, so that only has
+    // to be sane, and matching the destination keeps the start and end of the
+    // turn alike.
     float wx, wy, x, y, z;
     _railWorldPos(cx, &wx, &wy);
     const float bx = _la_subject_x - wx, bz = _la_subject_z;
     const float range = sqrtf(bx * bx + bz * bz);
-    _pointFromAim(wx, wy, hpan, htilt, range, &x, &y, &z);
+    SubjectAimFix head;              // no miss, only which way round it is
+    _pointFromAim(wx, wy, hpan, htilt, range, &x, &y, &z, &head);
 
     // As far ahead of a turning head as the tracker keeps the aim of one at
     // that speed, or its first tick would brake it: _driveTowardTarget()'s
     // two profiles, turned round.  They have nothing to do with the share of the
     // speed that the slider calls for.
     float pan_rail, tilt_rail;
-    _railTurns(cx, x, y, z, SubjectAimFix(), &pan_rail, &tilt_rail);
+    _railTurns(cx, x, y, z, head, &pan_rail, &tilt_rail);
     pan_dps  -= pan_rail;
     tilt_dps -= tilt_rail;
     const float kp_s = _la_max_steps_s[0] > 0.0f
                      ? LOOK_AT_KP_STEPS / _la_max_steps_s[0] : 0.0f;
     hpan  += pan_dps  * fmaxf(kp_s, fabsf(pan_dps)  / (2.0f * LOOK_AT_TRACK_ACCEL_MIN));
     htilt += tilt_dps * fmaxf(kp_s, fabsf(tilt_dps) / (2.0f * LOOK_AT_TRACK_ACCEL_MIN));
-    _pointFromAim(wx, wy, hpan, htilt, range, &x, &y, &z);
-    _blendFrom(x, y, z, SubjectAimFix());
+    _pointFromAim(wx, wy, hpan, htilt, range, &x, &y, &z, &head);
+    _blendFrom(x, y, z, head);
+}
+
+// How far the aim has to turn from that point to the subject, seen from a place on the
+// rail: pan and tilt.  Same helper the tracker uses, so this cannot drift away from the
+// angles actually flown — sighting misses included, on both sides, exactly as
+// _laAimNow() will fly them.
+void MountMotion::_turnToSubject(float cx, float from_x, float from_y, float from_z,
+                                 const SubjectAimFix &from_fix, float turn[2]) const {
+    float wx, wy, pan_a, tilt_a, pan_b, tilt_b, fp, ft;
+    _railWorldPos(cx, &wx, &wy);
+    _aimFrom(from_x, from_y, from_z, wx, wy, from_fix.half_turns, &pan_a, &tilt_a);
+    subject_fix_at(from_fix, cx, &fp, &ft);
+    _subjectAim(cx, &pan_b, &tilt_b);
+    turn[0] = pan_b  - (pan_a  + fp);
+    turn[1] = tilt_b - (tilt_a + ft);
+}
+
+// Where the slider will be so many seconds from now, mm along the rail: on its way to
+// where it was sent, or going on as the stick has it, and never past the end.
+float MountMotion::_sliderMmIn(float s) const {
+    const Glide  &move = _glide[AXIS_SLIDER];
+    const int32_t at   = _stepper[AXIS_SLIDER]->getPosition();
+    int32_t to = move.target;
+    float   v  = move.v;
+    if (move.stage == Glide::NONE) {
+        const float jog = _stepper[AXIS_SLIDER]->getSpeed();
+        to = !_limits_set[AXIS_SLIDER] || jog == 0.0f ? at
+           : jog > 0.0f ? _max_limit[AXIS_SLIDER] : _min_limit[AXIS_SLIDER];
+        v  = fabsf(jog);
+    }
+    const float way = fminf((float)labs(to - at), v * s);
+    const float mm  = ((float)at + (to < at ? -way : way)) * _slider_mm_per_step;
+    return _slider_invert ? -mm : mm;
 }
 
 // ---------------------------------------------------------------------------
@@ -2446,17 +2454,8 @@ void MountMotion::_blendFrom(float from_x, float from_y, float from_z,
     // current rail position: a nudge between two people standing together
     // should not take as long as a sweep across the room.
     const float cx = getSliderMm();
-    float wx, wy;
-    _railWorldPos(cx, &wx, &wy);
-
-    // Same helper the tracker uses, so the travel this duration is computed
-    // from cannot drift away from the angles actually flown — sighting misses
-    // included, on both sides, exactly as _laAimNow() will fly them.
-    float pan_a, tilt_a, pan_b, tilt_b, fp, ft;
-    _aimFrom(from_x, from_y, from_z, wx, wy, &pan_a, &tilt_a);
-    subject_fix_at(from_fix, cx, &fp, &ft);
-    pan_a += fp;  tilt_a += ft;
-    _subjectAim(cx, &pan_b, &tilt_b);
+    float left[2];
+    _turnToSubject(cx, from_x, from_y, from_z, from_fix, left);
 
     // The speed the head has over what it takes to stay on the point it leaves
     // from: on a moving rail that is a speed too, and it is in the aim already.
@@ -2469,7 +2468,6 @@ void MountMotion::_blendFrom(float from_x, float from_y, float from_z,
     // It runs out as in any other move: at the dial's acceleration, within a
     // second at a gentle one, and up to twice as hard for a subject just ahead,
     // so as not to go past it, or no further than it must (shared/move_plan.h).
-    float left[2] = { pan_b - pan_a, tilt_b - tilt_a };
     const int   most   = fabsf(_la_run_on[1]) > fabsf(_la_run_on[0]) ? 1 : 0;
     const float run_on = fabsf(_la_run_on[most]);
     const float ahead  = _la_run_on[most] > 0.0f ? left[most] : -left[most];
@@ -2482,14 +2480,40 @@ void MountMotion::_blendFrom(float from_x, float from_y, float from_z,
 
     // The turn covers what is left from there: on the way if that lies ahead,
     // and once the head has come to rest if it lies behind.
-    for (int i = 0; i < 2; i++) left[i] -= _la_run_on[i] * 0.0005f * (float)_la_run_on_ms;
-    const float travel = fmaxf(fabsf(left[0]), fabsf(left[1]));
+    const float gone[2] = { _la_run_on[0] * 0.0005f * (float)_la_run_on_ms,
+                            _la_run_on[1] * 0.0005f * (float)_la_run_on_ms };
+    for (int i = 0; i < 2; i++) left[i] -= gone[i];
+    float       travel = fmaxf(fabsf(left[0]), fabsf(left[1]));
     const bool  behind = left[0] * _la_run_on[0] + left[1] * _la_run_on[1] < 0.0f;
     _la_blend_wait_ms  = behind ? _la_run_on_ms : 0;
 
     // As long as the pan/tilt dial's speed and acceleration need — see
     // _switchMs().  The floor keeps a nudge from being a twitch.
     float ms = _switchMs(travel);
+
+    // With the slider under way, both ends of the turn move while it is flown.  In
+    // front of the rail they go the same way and stay about as far apart as they are
+    // now.  From a subject in front of it to one behind it they go opposite ways: a
+    // turn of 96 degrees had 160 to do half-way through, was flown at 36 degrees/s
+    // with the dial at 30, and stopped with a jerk.  So it takes as long as the most
+    // there will be to do needs.  That makes it longer, and the slider gets further
+    // meanwhile, so it looks again until that changes little: twice for most of
+    // them, and with fewer than eight a few still outrun the dial.
+    for (int look = 0; look < 8; look++) {
+        const float was = travel;
+        for (int i = 1; i < 8; i++) {
+            const float u = 0.125f * (float)i;             // of the way through it
+            float then[2];
+            _turnToSubject(_sliderMmIn(0.001f * ((float)_la_blend_wait_ms + ms * u)),
+                           from_x, from_y, from_z, from_fix, then);
+            // The curve is at its fastest in the middle, and what there is to do
+            // counts by how fast it is at that point.
+            const float share = 4.0f * u * (1.0f - u);
+            for (int a = 0; a < 2; a++) travel = fmaxf(travel, share * fabsf(then[a] - gone[a]));
+        }
+        ms = _switchMs(travel);
+        if (travel < 1.01f * was) break;
+    }
     if (ms < (float)LOOK_AT_BLEND_MIN_MS) ms = (float)LOOK_AT_BLEND_MIN_MS;
     // Speeding up for as long as the head slows down, they never add up.
     if (!behind && ms < 2.0f * run_on_ms) ms = 2.0f * run_on_ms;
@@ -2922,11 +2946,9 @@ void MountMotion::_updateLookAt(bool check_slider_arrival) {
         int32_t tilt_pos = _stepper[AXIS_TILT]->getPosition();
         float pan_err  = (float)(pan_target  - pan_pos);
         float tilt_err = (float)(tilt_target - tilt_pos);
-        float sx_now, sy_now, sz_now;
-        _laSubjectNow(&sx_now, &sy_now, &sz_now, nullptr);
         Serial.printf("[LA] sl_phys=%ld  cx=%.1fmm  subj=(%.1f,%.1f,%.1f)\n",
                       (long)sl_phys, cx,
-                      sx_now, sy_now, sz_now);
+                      _la_subject_x, _la_subject_y, _la_subject_z);
         Serial.printf("[LA] rail=(%.1f,%.1f)  pan=%.3f° tilt=%.3f°  blend=%.2f\n",
                       wx, wy, pan_deg, tilt_deg, _laBlendPhase());
         Serial.printf("[LA] ref: pan_ref=%.3f° tilt_ref=%.3f°\n",

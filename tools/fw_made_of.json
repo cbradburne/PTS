@@ -90,7 +90,7 @@
   }
  },
  "teensy": {
-  "version": 3,
+  "version": 4,
   "made_of": {
    "firmware/shared/clock_age.h": "a8a97dd0cb2dbaa1",
    "firmware/shared/clock_window.h": "cb300e40649ff58e",
@@ -104,18 +104,18 @@
    "firmware/shared/sg_reader.h": "61bfb6092765a320",
    "firmware/shared/sg_readout.h": "5742081f4e52098a",
    "firmware/shared/sha256.h": "f60e80bd527fa9a9",
-   "firmware/shared/subject_aim.h": "14b263b55a56ac4b",
+   "firmware/shared/subject_aim.h": "7aadec3ceccc7c0b",
    "firmware/shared/teensy41_place.ld": "a425f771d7b78d92",
-   "firmware/teensy41_mount/MountMotion.cpp": "60e736d344947079",
-   "firmware/teensy41_mount/MountMotion.h": "365aa2229be12e19",
+   "firmware/teensy41_mount/MountMotion.cpp": "1b16710327a647ae",
+   "firmware/teensy41_mount/MountMotion.h": "26523b57319776da",
    "firmware/teensy41_mount/protocol.h": "63ac7ec0d6761d99",
-   "firmware/teensy41_mount/teensy41_mount.ino": "e589c2434dbdbfaa",
+   "firmware/teensy41_mount/teensy41_mount.ino": "9f1cb04ae8b4ab14",
    "libraries/TMCStepper/": "7378c33a68cb69ee",
    "libraries/TeensyStep4/": "ce7f7c71714c3eda"
   }
  },
  "teensyts3": {
-  "version": 3,
+  "version": 4,
   "made_of": {
    "firmware/shared/clock_age.h": "a8a97dd0cb2dbaa1",
    "firmware/shared/clock_window.h": "cb300e40649ff58e",
@@ -129,12 +129,12 @@
    "firmware/shared/sg_reader.h": "61bfb6092765a320",
    "firmware/shared/sg_readout.h": "5742081f4e52098a",
    "firmware/shared/sha256.h": "f60e80bd527fa9a9",
-   "firmware/shared/subject_aim.h": "14b263b55a56ac4b",
+   "firmware/shared/subject_aim.h": "7aadec3ceccc7c0b",
    "firmware/shared/teensy41_place.ld": "a425f771d7b78d92",
-   "firmware/teensy41_mount_ts3/MountMotion.cpp": "60e736d344947079",
-   "firmware/teensy41_mount_ts3/MountMotion.h": "58fbb5d6461a7eb5",
+   "firmware/teensy41_mount_ts3/MountMotion.cpp": "1b16710327a647ae",
+   "firmware/teensy41_mount_ts3/MountMotion.h": "596b895f5708c822",
    "firmware/teensy41_mount_ts3/protocol.h": "63ac7ec0d6761d99",
-   "firmware/teensy41_mount_ts3/teensy41_mount_ts3.ino": "ccd87882542fc5c9",
+   "firmware/teensy41_mount_ts3/teensy41_mount_ts3.ino": "8f2ca6f4dd1665bc",
    "firmware/teensy41_mount_ts3/ts4_on_ts3.h": "75f68e021f932b50",
    "libraries/TMCStepper/": "7378c33a68cb69ee",
    "libraries/TeensyStep/": "3973c7eabe47228b"

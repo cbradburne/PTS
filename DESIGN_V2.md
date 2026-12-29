@@ -46,6 +46,19 @@ pan_rad  = atan2(dx, dz)                       // horizontal
 tilt_rad = atan2(dy, sqrt(dx*dx + dz*dz))      // vertical
 ```
 
+`sz` is negative for a subject behind the rail.  The arc tangent alone would jump
+from 180° to -180° there as the camera passes the subject, and the camera can be
+turned to it either way round.  So each subject also keeps the head's half turns
+`n` from the last aim taken: 0 in front, 1 or -1 behind, 2 more for each whole turn.
+
+```
+side = (n is odd) ? -1 : 1
+pan  = atan2(side*dx, side*dz) + 180° * n
+```
+
+The pan never jumps, and the camera always goes back to a subject the way the
+operator turned it, as it does to a stored position.
+
 These are converted to motor steps using the existing
 `physToUSteps` / degrees-to-steps calibration.
 

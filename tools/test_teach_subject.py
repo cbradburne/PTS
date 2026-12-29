@@ -32,11 +32,22 @@ off, really.
               is everything when look-at is switched off
   the others  neither the reference nor any other subject changes with what a third
               aim finds out: they point where they did, to the step
+  behind it   "If the subject is on the other side of the slider look at doesn't seem to
+              work" (2026-12-29): the camera turned round to a subject behind the rail,
+              by the right or by the left.  Any aim more than 85 degrees from Ref 0/0 was
+              taken for a missing reference, and none was ever stored.  The four that were
+              taught on the bench that evening are here as its log has them
+  to and fro  between a subject in front and one behind, parked and during a slide: round
+              the way the operator turned the camera, never the other, or its cables wind up
+  at any time a subject chosen at any moment of a slide, in the middle of the turn to
+              another, or with the camera left looking along the rail: no faster than the
+              dial and the slider ask for, and without a jerk
 
 Skips cleanly with no C++ compiler.  Run directly, or via tools/run_tests.sh.
 """
 import math
 import pathlib
+import random
 import re
 import shutil
 import struct
@@ -68,6 +79,9 @@ char *__brkval = _heap_end - 400000;
 // Ref was pressed; and x is along the rail, y up, z into the room.
 struct Mount : Rig {
     double X[3] = {0, 0, 1000}, climb = 0, worst = 0, worstAt = 0; int sent_[256] = {}; bool looking = false;
+    // The way round the operator turns the camera to it, in half turns from Ref 0/0; and from `watch` on,
+    // how far to either side it turned, how fast, how hard it changed that, and when it was last off it.
+    double way = 0, least = 0, most = 0, fast = 0, hard = 0, from = 0, late = 0;
     Mount() : Rig(0, 100, 0, 0) {
         m.release(); m.reset(&mount); program = ::loop;
         Serial6.sent = [this](HardwareSerial &, const uint8_t *d, size_t n) {
@@ -79,14 +93,17 @@ struct Mount : Rig {
         };
         setup();
         gap = 0.04;                             // what the longest pass of loop() takes on the bench, every 2 s
-        watch = [this] { if (looking && (m->movingMask() & 4)) { const double o = off(); if (o > worst) { worst = o; worstAt = along(); } } };
+        watch = [this] { if (!looking) return;
+            least = std::min(least, at(0) * sign(0)); most = std::max(most, at(0) * sign(0)); fast = std::max(fast, fabs(speed(0)) * UNIT[0]); hard = std::max(hard, jolt(0));
+            if (off() > 0.1) late = g_now;
+            if (m->movingMask() & 4) { const double o = off(); if (o > worst) { worst = o; worstAt = along(); } } };
     }
     double sign(int i) const { return (i == 0 && _cfg.pan_invert) || (i == 1 && _cfg.tilt_invert) || (i == 2 && _cfg.slider_invert) ? -1 : 1; }
     double along() const { return at(2) * sign(2); }
     // Where the head has to be for the subject to be in the middle of the picture.
     void wants(double *pan, double *tilt) const {
-        const double c = along(), dx = X[0] - c * cos(climb), dy = X[1] - c * sin(climb);
-        *pan = atan2(dx, X[2]) * 180 / M_PI; *tilt = atan2(dy, hypot(dx, X[2])) * 180 / M_PI;
+        const double c = along(), dx = X[0] - c * cos(climb), dy = X[1] - c * sin(climb), side = fmod(way, 2) ? -1 : 1;
+        *pan = atan2(side * dx, side * X[2]) * 180 / M_PI + 180 * way; *tilt = atan2(dy, hypot(dx, X[2])) * 180 / M_PI;
     }
     double off() const {
         double p, t; wants(&p, &t);
@@ -116,8 +133,9 @@ int main(int, char **v) {
         // The operator's aim: the stick takes the head, and leaves it on the subject, or that far off it.
         if (o == "aim")    { if (scanf("%lf %lf", &a, &b) != 2) return 2; s.stick(40, 0); s.run(0.1); s.stick(0, 0); if (!s.stands(20)) printf("! the stick does not let go\n"); double p, t; s.wants(&p, &t); s.head(p + a, t + b); }
         if (o == "push")   { if (scanf("%lf", &a) != 1) return 2; const double end = g_now + a; while (g_now < end) { s.stick(0, 500); s.run(0.05); } s.stick(0, 0); }
-        if (o == "watch")  { s.looking = true; s.worst = 0; }
-        if (o == "say")    { printf("@ %d %d %d %.4f %.4f %.4f %.4f %.4f %.1f %d\n", (int)s.m->getState(), s.m->movingMask(), s.m->getLaSubjectId(), s.along(), s.at(0) * s.sign(0), s.at(1) * s.sign(1), s.off(), s.worst, s.worstAt, _slot_occupied); }
+        if (o == "way")    { if (scanf("%lf", &a) != 1) return 2; s.way = a; }
+        if (o == "watch")  { s.looking = true; s.worst = s.fast = s.hard = 0; s.least = s.most = s.at(0) * s.sign(0); s.from = s.late = g_now; }
+        if (o == "say")    { printf("@ %d %d %d %.4f %.4f %.4f %.4f %.4f %.1f %d %.3f %.3f %.2f %.1f %.2f\n", (int)s.m->getState(), s.m->movingMask(), s.m->getLaSubjectId(), s.along(), s.at(0) * s.sign(0), s.at(1) * s.sign(1), s.off(), s.worst, s.worstAt, _slot_occupied, s.least, s.most, s.fast, s.hard, s.late - s.from); }
     }
     if (FILE *f = fopen(v[1], "wb")) { fwrite(EEPROM.bytes, 1, sizeof EEPROM.bytes, f); fclose(f); }
     return 0;
@@ -131,12 +149,14 @@ TMP = pathlib.Path(tempfile.mkdtemp(prefix="teach-"))
 
 
 class Now:
-    """The mount at one `say`.  turning: which motors do, 4 for the slider's."""
+    """The mount at one `say`.  turning: which motors do, 4 for the slider's.  Since `watch`:
+    least and most, the pan; fast and hard, how it turned; took, the seconds until it was there."""
     def __init__(self, line):
         f = line.split()
         self.state, self.turning, self.subject = int(f[0]), int(f[1]), int(f[2])
         self.mm, self.pan, self.tilt, self.off, self.worst, self.worst_at = map(float, f[3:9])
         self.stored = int(f[9])
+        self.least, self.most, self.fast, self.hard, self.took = map(float, f[10:15])
 
 
 class Prompt:
@@ -148,7 +168,8 @@ class Prompt:
         return f"{self.what.name}{(self.aim, self.at_end) if self.aim else len(self.payload)}"
 
 
-SAID = {Cmd.CALIB_PROMPT: Prompt, Cmd.SUBJECT_LIST: P.decode_subject_list, Cmd.NACK: P.decode_nack, Cmd.LOOK_AT_STATUS: P.decode_look_at_status}
+SAID = {Cmd.CALIB_PROMPT: Prompt, Cmd.SUBJECT_LIST: P.decode_subject_list, Cmd.NACK: P.decode_nack, Cmd.LOOK_AT_STATUS: P.decode_look_at_status,
+        Cmd.REF_CONFIRMED: P.decode_ref_confirmed}
 BUSY = f"until {int(Cmd.CALIB_PROMPT)} 120"                 # until the next prompt
 START = lambda slot=4: P.pkt_add_subject_start(CAM, slot, f"Subj {slot + 1}")
 SET, SKIP = P.pkt_add_subject_set_b(CAM), P.pkt_add_subject_abort(CAM)
@@ -202,9 +223,24 @@ TWO = P.SUBJECT_MISS_APPLIED
 THREE = P.SUBJECT_MISS_APPLIED | P.SUBJECT_MISS_THREE_AIMS
 
 
-def teach(subject, first=5.0, aims=((0, 0), (0, 0)), slot=4):
+def pan_at(subject, mm, way):
+    """The pan at a subject, level with the rail or not, the head round by so many half turns."""
+    side = -1 if way % 2 else 1
+    return math.degrees(math.atan2(side * (subject[0] - mm), side * subject[2])) + 180 * way
+
+
+def tilt_at(subject, mm):
+    return math.degrees(math.atan2(subject[1], math.hypot(subject[0] - mm, subject[2])))
+
+
+def is_at(subject, way):
+    """What the operator sees, and how they turn the camera to it."""
+    return f"true {subject[0]} {subject[1]} {subject[2]} way {way}"
+
+
+def teach(subject, first=5.0, aims=((0, 0), (0, 0)), slot=4, way=0):
     """The first two aims: it is on its way to the third place."""
-    return (f"true {subject[0]} {subject[1]} {subject[2]}", f"slider {first}", f"aim {aims[0][0]} {aims[0][1]}", START(slot), BUSY, BUSY,
+    return (is_at(subject, way), f"slider {first}", f"aim {aims[0][0]} {aims[0][1]}", START(slot), BUSY, BUSY,
             f"aim {aims[1][0]} {aims[1][1]}", SET, BUSY)
 
 
@@ -215,15 +251,18 @@ FLIGHT = ("watch", FLY(0), "run 0.5", "stands", "say", FLY(1), "run 0.5", "stand
 def check_three(exe, who):
     cases = [("Subj 4", dict(), SUBJ4, 5.0), ("Subj 5", dict(), SUBJ5, 5.0), ("inverted", dict(inverted=True), SUBJ5, 5.0),
              ("climbing", dict(climb=21.0), (300.0, 500.0, 500.0), 5.0), ("climbing, inverted", dict(inverted=True, climb=-12.0), (600.0, 100.0, 400.0), 5.0),
-             ("from the other end", dict(), SUBJ4, RAIL - 5), ("well in", dict(), (200.0, 150.0, 350.0), 480.0)]
+             ("from the other end", dict(), SUBJ4, RAIL - 5), ("well in", dict(), (200.0, 150.0, 350.0), 480.0),
+             ("behind it", dict(), (458.0, 330.0, -426.0), 5.0, 1), ("behind, by the left", dict(), (670.0, -214.0, -211.0), 5.0, -1),
+             ("behind, inverted", dict(inverted=True), (670.0, -214.0, -211.0), RAIL - 5, 1), ("behind, climbing", dict(climb=21.0), (300.0, 500.0, -500.0), 5.0, -1),
+             ("once more round", dict(), SUBJ4, 5.0, 2)]
 
     def one(case):
-        name, how, subject, first = case
+        name, how, subject, first, way = (*case, 0)[:5]
         # On an inverted slider the logical rail is still 0 to RAIL, its home at the other end.
         at_end = name == "well in"
         m = lambda n: Mount(exe, f"three-{name}-{n}".replace(" ", "-").replace(",", ""), **how)
-        two = nows(m(2).do(*teach(subject, first), SKIP, "stands", *FLIGHT))
-        said = m(3).do(*teach(subject, first), "say", BUSY, "say", "aim 0 0", SET, "run 0.1", "say", *FLIGHT)
+        two = nows(m(2).do(*teach(subject, first, way=way), SKIP, "stands", *FLIGHT))
+        said = m(3).do(*teach(subject, first, way=way), "say", BUSY, "say", "aim 0 0", SET, "run 0.1", "say", *FLIGHT)
         told = f"{who}, {name}"
         steps = prompts(said)
         assert [(p.what, p.aim) for p in steps[:-1]] == [(MOVING, 2), (WAIT, 2), (MOVING, 3), (WAIT, 3)] and steps[-1].what == SOLVED, f"{told}: the steps are {steps}"
@@ -240,11 +279,12 @@ def check_three(exe, who):
         # And in the log's words: which way Set Ref was out, and the camera with two aims.
         climb = math.radians(how.get("climb", 0.0))
         dx, dy = subject[0] - there.mm * math.cos(climb), subject[1] - there.mm * math.sin(climb)
-        out = there.pan - math.degrees(math.atan2(dx, subject[2])), there.tilt - math.degrees(math.atan2(dy, math.hypot(dx, subject[2])))
+        out = there.pan - pan_at((dx, 0, subject[2]), 0, way), there.tilt - math.degrees(math.atan2(dy, math.hypot(dx, subject[2])))
         words = re.search(r"pressed (\S+)° towards (.) from square to the rail and (\S+)° (\w+) level.*pointed (\S+)° towards (.) and (\S+)° (\w+) at", describe_subject_solved(CAM, solved)[1])
         ref, reflevel, pan, tilt = (float(words[i]) for i in (1, 3, 5, 7))
         assert words[2] == "▶" and abs(ref - 1.7) < 0.05 and words[4] == "above" and abs(reflevel - 0.4) < 0.15, f"{told}: Set Ref 1.7 towards ▶ and 0.4 up is told as {words[0]}"
-        assert abs((pan if words[6] == "▶" else -pan) - out[0]) < 0.1 and abs((tilt if words[8] == "high" else -tilt) - out[1]) < 0.1, f"{told}: with two aims it points {out} beside it, and that is told as {words[0]}"
+        # (Turned round, the camera goes towards ◀ for a bigger pan.)
+        assert abs((pan if (words[6] == "▶") == (subject[2] > 0) else -pan) - out[0]) < 0.1 and abs((tilt if words[8] == "high" else -tilt) - out[1]) < 0.1, f"{told}: with two aims it points {out} beside it, and that is told as {words[0]}"
         got = subjects(said)[4]
         miss = math.dist((got.x_mm, got.y_mm, got.z_mm), subject)
         assert got.valid and miss < 4.0, f"{told}: the subject is {miss:.1f} mm from where it is stored: {got}"
@@ -255,6 +295,9 @@ def check_three(exe, who):
         assert worst3 < 0.1, f"{told}: with three aims the camera is up to {worst3:.2f} degrees off it"
         assert worst2 > 10 * worst3 and worst2 > 0.7, f"{told}: with two it is only {worst2:.2f} off, and this shows nothing"
         assert {round(n.mm) for n in flight} == {0, round(RAIL)}, f"{told}: it did not go the whole way: {[n.mm for n in flight]}"
+        ends = sorted((flight[-2].pan, flight[-1].pan))
+        assert ends[0] - 0.1 < flight[-1].least and flight[-1].most < ends[1] + 0.1, f"{told}: from {ends[0]:.0f} to {ends[1]:.0f} degrees the camera turns by way of {flight[-1].least:.0f} and {flight[-1].most:.0f}"
+        assert flight[-1].fast < 1.05 * math.degrees(100 / abs(subject[2])) + 0.5, f"{told}: it turns at {flight[-1].fast:.1f} degrees/s, and the slider asks for {math.degrees(100 / abs(subject[2])):.1f}"
         return f"{name} {worst2:.1f} -> {worst3:.2f}"
 
     with ThreadPoolExecutor(3) as pool:
@@ -323,6 +366,12 @@ def check_arrows(exe, who):
     said = m.do(*teach(SUBJ4)[:4], "run 4", "say", arrow(slider=16000), *arrives)
     was, there = nows(said)
     assert [p.what for p in prompts(said)] == [MOVING, WAIT] and was.mm + 100 < there.mm < was.mm + 250 and not there.turning, f"{who}: its own arrow, of 100 mm, takes the slider from {was.mm:.0f} to {there.mm:.0f} mm: {prompts(said)}"
+    # And once more at the third place, to right in front of a close subject: that is where an error shows most.
+    said = m.do(*teach(SUBJ5), BUSY, "say", arrow(slider=-24000), "run 0.1", "stands", "say", "aim 0 0", SET, "run 0.1", *FLIGHT)
+    was, there, *flight = nows(said)
+    solved = P.decode_subject_solved(prompts(said)[-1].payload)
+    assert abs(there.mm - was.mm + 150) < 0.2 and solved.flags == THREE and abs(solved.mm[2] - there.mm) < 0.1, f"{who}: nudged by 150 mm from {was.mm:.0f} mm, the third aim is taken at {solved.mm[2]:.0f}, and the slider stands at {there.mm:.0f}: {solved}"
+    assert max(n.worst for n in flight) < 0.1, f"{who}: nudged before the third Set, it is {max(n.worst for n in flight):.2f} degrees off"
     # Another subject is still chosen when a new one is begun; and the zoom held for a second on the way.
     zoom = tuple(x for _ in range(20) for x in (P.pkt_jog(CAM, 0, 0, 0, 300), "run 0.05")) + (P.pkt_jog(CAM, 0, 0, 0, 0),)
     said = m.do(*teach(SUBJ5, slot=1), BUSY, "aim 0 0", SET, "run 0.2", "say", START(4), "run 1", "say", *zoom, "say", *arrives)
@@ -332,7 +381,7 @@ def check_arrows(exe, who):
     assert (there.pan, there.tilt) == (chosen.pan, chosen.tilt), f"{who}: with the zoom held on the way the head swings from {chosen.pan:.2f}, {chosen.tilt:.2f} to {there.pan:.2f}, {there.tilt:.2f}"
     states = [x for x in said if isinstance(x, P.LookAtStatusPayload)]
     assert states and states[-1].subject_id == 255, f"{who}: a new subject begun, and the clients still hear of subject {states and states[-1].subject_id}"
-    return "aimed with the arrows on the way, the slider goes on to its place, and three aims are three aims"
+    return "aimed with the arrows on the way, the slider goes on to its place, and three aims are three aims, nudged before the last or not"
 
 
 def check_no_third(exe, who):
@@ -464,8 +513,153 @@ def check_gone(exe, who):
     return "deleted meanwhile from any client, or look-at switched off: gone, and the clients stop asking"
 
 
+# The four subjects taught on the bench on 2026-12-29, the first, second and last of them behind the rail: slider,
+# pan and tilt of both aims as the PC's log has them, and where those sightlines come closest.
+BENCH = [((1283.39, 200.45, 14.04), (11.94, 238.45, 8.64), (-1663, 283, -1017)), ((11.94, 183.58, 20.25), (1283.33, 119.54, 18.25), (-73, 364, -711)),
+         ((1283.32, 42.19, -17.44), (11.94, -65.28, -9.44), (-911, -169, 412)), ((1283.39, 144.01, -16.26), (11.94, 219.91, -14.86), (-694, -287, -813))]
+FRONT, BEHIND = SUBJ4, (800.0, -200.0, -700.0)
+
+
+def check_behind(exe, who):
+    for i, (a, b, point) in enumerate(BENCH):
+        m = Mount(exe, f"bench-{i}", off_square=0.0, off_level=0.0)
+        # There the slider is inverted and the head is not, and the slider's ends, less the buffer, are these two places.
+        m.begin[0] = P.pkt_set_orientation(CAM, False, True, True, tilt_invert=False, look_at_mode=True)
+        m.begin[3] = P.pkt_set_limits(CAM, Axis.SLIDER, round(11.94 * STEPS_MM), round(1283.39 * STEPS_MM))
+        back = tuple(x for mm in (a[0], b[0]) for x in (f"slider {-mm}", "head 0 0", P.pkt_switch_subject(CAM, 2), "run 0.1", "stands", "say"))
+        said = m.do(f"slider {-a[0]}", f"head {a[1]} {a[2]}", START(2), BUSY, BUSY, f"head {b[1]} {b[2]}", SET, BUSY, SKIP, "stands", *back)
+        assert [p.what for p in prompts(said)] == [MOVING, WAIT, MOVING, SOLVED], f"{who}, teaching {i + 1} of that evening: {prompts(said)}"
+        got = subjects(said)[2]
+        assert math.dist((got.x_mm, got.y_mm, got.z_mm), point) < 5, f"{who}, teaching {i + 1}: stored at {got}, its sightlines meet at {point}"
+        # And there the camera goes back to, round the way it was turned.  (The second's aims miss each other by 19 cm.)
+        for n, aim in zip(nows(said), (a, b)):
+            assert abs(n.pan - aim[1]) < (8 if i == 1 else 0.01) and abs(n.tilt - aim[2]) < (8 if i == 1 else 0.01), f"{who}, teaching {i + 1}: set at {aim}, it points to {n.pan:.2f}, {n.tilt:.2f}"
+    m = Mount(exe, "behind")
+    for name, there in {"two subjects, one on each side": (is_at(FRONT, 0), "aim 0 0", is_at(BEHIND, 1), "aim 0 0"), "sightlines that part": ("run 0", "head -19 0", "run 0", "head 19 0"),
+                        "that part behind the rail": ("run 0", "head 199 0", "run 0", "head 161 0"),
+                        "one to the front, and the lines meet behind": ("run 0", "head -40 0", "run 0", "head 190 0"), "and in front": ("run 0", "head 10 0", "run 0", "head -140 0")}.items():
+        said = m.do("slider 5", *there[:2], START(), BUSY, BUSY, *there[2:], SET, "run 0.1", "say")
+        assert prompts(said)[-1].what == ERROR and nows(said)[0].stored == 0, f"{who}, {name}: {prompts(said)}"
+    # Beyond the rail's end and close to its line, the first two aims may put it on the wrong side of that: the camera's side counts.
+    for name, subject, way, off_square in (("in front", (1500.0, 50.0, 40.0), 0, -1.7), ("behind", (1500.0, 50.0, -40.0), 1, 1.7), ("behind, by the left", (1500.0, 50.0, -40.0), -1, 1.7)):
+        m = Mount(exe, "beside" + name[-4:], off_square=off_square)
+        said = m.do(*teach(subject, way=way), SKIP, "stands", "say", *teach(subject, way=way), BUSY, "aim 0 0", SET, "run 0.1", "stands", *FLIGHT)
+        two = next(x for x in said if isinstance(x, list) and x[4].valid)[4]
+        assert round(two.z_mm) == math.copysign(10, subject[2]), f"{who}: beside the rail, {name}: with two aims it is stored at {two}"
+        assert P.decode_subject_solved(prompts(said)[-1].payload).flags == THREE and max(n.worst for n in nows(said)) < 0.5, f"{who}: beside the rail, {name}: {subjects(said)[4]}, {max(n.worst for n in nows(said)):.2f} degrees off"
+    # Turned to it by the right for one aim and by the left for the next: back to it as for the last.
+    m = Mount(exe, "ways")
+    for ways in ((1, -1), (-1, 1), (1, 1, -1), (-1, -1, 1)):
+        first, second, *third = (is_at(BEHIND, w) for w in ways)
+        said = m.do("slider 5", first, "aim 0 0", START(), BUSY, BUSY, second, "aim 0 0", SET, BUSY, *((third[0], "aim 0 0", SET) if third else (SKIP,)), "stands", "slider 640", "head 0 0", P.pkt_switch_subject(CAM, 4), "run 0.1", "stands", "say")
+        assert abs(nows(said)[0].pan - pan_at(BEHIND, 640, ways[-1])) < 2.5, f"{who}: turned to it by {[180 * w for w in ways]} degrees, it goes back to {nows(said)[0].pan:.0f}"
+    m = Mount(exe, "behind")
+    # Set Ref at a subject, the camera on it a whole turn from where it was taught: the reference is as right as it was.
+    said = m.do(*teach(BEHIND, slot=2, way=1), BUSY, "aim 0 0", SET, "stands", is_at(BEHIND, -1), "aim 0 0", P.pkt_set_ref(CAM, 2), "run 0.1")
+    refs = [x.pan_deg for x in said if isinstance(x, P.RefConfirmedPayload)]
+    assert len(refs) == 2 and abs(refs[1] - refs[0]) < 0.1, f"{who}: Set Ref at a subject a whole turn round moves the reference from {refs[0]:.1f} to {refs[-1]:.1f}"
+    return "the four of that evening are stored where their sightlines meet, and gone back to round the way the camera was turned"
+
+
+def check_to_and_fro(exe, who):
+    pans = lambda subject, way: sorted(pan_at(subject, mm, way) for mm in (0, RAIL))
+    choose = lambda slot: P.pkt_switch_subject(CAM, slot)
+    for way in (1, -1):
+        m = Mount(exe, f"to-and-fro{way}")
+        there, back = ("watch", choose(2), "run 0.1", "stands", "say"), ("watch", choose(1), "run 0.1", "stands", "say")
+        both = *teach(FRONT, slot=1), BUSY, "aim 0 0", SET, "stands", *teach(BEHIND, slot=2, way=way), BUSY, "aim 0 0", SET, "stands"
+        parked = tuple(x for mm in (5, 640, 1265) for x in (f"slider {mm}", "head 0 0", *back, *there, *back))
+        slides = ("slider 5", "watch", FLY(1, 1), "run 2", choose(2), "stands", "say", "watch", FLY(0, 2), "run 3", choose(1), "stands", "say",
+                  "slider 5", "head 0 0", is_at(BEHIND, way), "watch", FLY(1, 2), "stands", "say")
+        *stood, out, home, swung = nows(m.do(*both, *parked, *slides))
+        for i, n in enumerate(stood):
+            subject, round_ = (BEHIND, way) if i % 3 == 1 else (FRONT, 0)
+            assert abs(n.pan - pan_at(subject, n.mm, round_)) < 0.05, f"{who}: parked at {n.mm:.0f} mm, taught by {180 * way} degrees: the camera goes to {n.pan:.1f}, not to {pan_at(subject, n.mm, round_):.1f}"
+            if i % 3:
+                a, b = sorted((pan_at(FRONT, n.mm, 0), pan_at(BEHIND, n.mm, way)))
+                assert a - 0.1 < n.least and n.most < b + 0.1, f"{who}: parked at {n.mm:.0f} mm, from {a:.0f} to {b:.0f} degrees it goes by way of {n.least:.0f} and {n.most:.0f}"
+        (f0, f1), (b0, b1) = pans(FRONT, 0), pans(BEHIND, way)
+        # Facing the front, and sent on a slide with the one behind: turned to it first, and then on it all the way.
+        assert min(0, b0) - 0.1 < swung.least and swung.most < max(0, b1) + 0.1 and swung.worst < 0.1, f"{who}: from the front to a slide with the one behind, taught by {180 * way} degrees: by way of {swung.least:.0f} and {swung.most:.0f}, {swung.worst:.2f} off at worst"
+        for n, subject, round_ in ((out, BEHIND, way), (home, FRONT, 0), (swung, BEHIND, way)):
+            assert abs(n.pan - pan_at(subject, n.mm, round_)) < 0.05 and min(n.mm, RAIL - n.mm) < 0.2, f"{who}: in a slide, taught by {180 * way} degrees: at {n.mm:.0f} mm it points to {n.pan:.1f}, not to {pan_at(subject, n.mm, round_):.1f}"
+            assert min(0, f0, b0) - 1 < n.least and n.most < max(0, f1, b1) + 1, f"{who}: in a slide it goes by way of {n.least:.0f} and {n.most:.0f} degrees, and the subjects are from {min(f0, b0):.0f} to {max(f1, b1):.0f}"
+    return "parked and in a slide, round the way the camera was turned, by the right and by the left"
+
+
+# The bench mount's four pan/tilt speeds, degrees/s and degrees/s².
+DIAL = {1: (1, 1), 2: (10, 5), 3: (20, 10), 4: (30, 15)}
+
+
+def chosen_in_a_slide(exe, name, dial, to_the_right, A, B, wait, again=None, left=None, by_hand=False, most=None, within=None):
+    """How the camera turns when subject B is chosen `wait` seconds into a slide at 100 mm/s: over subject A, which is
+    chosen again `again` seconds later, or with the camera left at pan `left` by the stick.  A and B with their way round.
+    How fast that is, and how hard, against what the dial and the slider ask for between them; and the mount at the end."""
+    m = Mount(exe, name)
+    m.begin[1] = P.pkt_save_speeds(CAM, list(DIAL.values()), [(20, 10), (40, 20), (60, 40), (100, 40)], (100, 200))
+    m.begin.append(P.pkt_set_active_preset(CAM, AxisGroup.PAN_TILT, dial))
+    todo = [x for slot, (subject, way) in ((1, A), (2, B)) for x in (*teach(subject, slot=slot, way=way), BUSY, "aim 0 0", SET, "stands")]
+    todo += ["slider 5" if to_the_right else "slider 1265"]
+    push = lambda s: [P.pkt_jog(CAM, 0, 0, 1000 if to_the_right else -1000, 0, dial, 4), "run 0.2"] * round(5 * s)
+    slide = push if by_hand else lambda s: [f"run {s:.2f}"]
+    if left is not None:
+        todo += [P.pkt_jog(CAM, 40, 0, 0, 0), "run 0.1", P.pkt_jog(CAM, 0, 0, 0, 0), "run 1", f"head {left} 5", P.pkt_start_slide(CAM, to_the_right, 4)]
+    else:
+        todo += ["head 0 0", P.pkt_switch_subject(CAM, 1), "run 0.1", "stands", *([] if by_hand else [FLY(to_the_right, 1)])]
+    todo += slide(wait)
+    if again is not None:
+        todo += [P.pkt_switch_subject(CAM, 2), *slide(again)]
+    todo += [is_at(*(B if again is None else A)), "watch", P.pkt_switch_subject(CAM, 2 if again is None else 1), *(push(14) + ["say", P.pkt_jog(CAM, 0, 0, 0, 0, dial, 4), "run 0.2"] if by_hand else []), "stands", "say"]
+    n, *end = nows(m.do(*todo))
+    assert (end or [n])[-1].off < 0.05, f"{name}: in the end it is {(end or [n])[-1].off:.2f} degrees off the subject chosen last"
+    z = min(abs(s[0][2]) for s in ((B,) if left is not None else (A, B)))          # the slider's share is for the nearer of the two
+    speed, rate = DIAL[dial]
+    if again is None and left is None:
+        # The turn is as long as the farthest that the two are apart on what is left of the slide needs, and no longer.
+        gone = int(5 + (20 * wait ** 2 if wait < 2.5 else 100 * wait - 125))        # it gets up to speed at 40 mm/s2
+        rest = range(gone, 1271, 5) if to_the_right else range(0, 1271 - gone, 5)
+        apart = max(max(abs(pan_at(A[0], mm, A[1]) - pan_at(B[0], mm, B[1])), abs(tilt_at(A[0], mm) - tilt_at(B[0], mm))) for mm in rest)
+        assert n.took < 1.1 * max(1.5 * apart / speed, math.sqrt(6 * apart / rate)) + 1, f"{name}: the two are at most {apart:.0f} degrees apart, and the turn takes {n.took:.1f} s at {speed} degrees/s: {A}, {B}, {wait}"
+    if most is not None:
+        assert n.fast < most * speed, f"{name}: the camera turns at {n.fast:.1f} degrees/s with the dial at {speed}"
+    if within is not None:
+        assert n.took < within, f"{name}: the turn takes {n.took:.1f} s, and {within} are enough"
+    return n.fast / (speed + math.degrees(100 / z)), n.hard / (2 * rate + math.degrees(0.65 * (100 / z) ** 2)), n
+
+
+def check_any_time(exe, who):
+    front, right, left = (lambda *p: (p, 0)), (lambda *p: (p, 1)), (lambda *p: (p, -1))
+    near, mid, back = front(458, 330, 426), front(900, -200, 700), right(900, -200, -700)
+    moments = {
+        # The camera left looking along the rail: the turn started from a point right beside it, and as the slider passed that, it swung round at full speed.
+        "along the rail": dict(dial=2, to_the_right=1, A=mid, B=near, wait=1.0, left=88), "along it, turned round": dict(dial=2, to_the_right=1, A=mid, B=right(458, 330, -426), wait=1.0, left=95),
+        # A second choice in the middle of the turn: the head hesitated.
+        "again": dict(dial=2, to_the_right=0, A=front(-38, -343, 2060), B=front(664, -270, 287), wait=3.43, again=4.78), "again, the other way": dict(dial=2, to_the_right=1, A=front(677, 52, 329), B=front(392, -22, 1809), wait=4.73, again=3.79),
+        # From one side to the other, the two aims part as the slider goes: the turn was planned for less than it came to, and outran the dial.
+        "round": dict(dial=4, to_the_right=1, A=near, B=back, wait=2.0), "round and back": dict(dial=4, to_the_right=1, A=near, B=back, wait=2.0, again=3.5),
+        "round 1": dict(dial=2, to_the_right=0, A=front(64, -172, 989), B=left(191, -90, -331), wait=3.46, most=1.08), "round 2": dict(dial=2, to_the_right=1, A=right(1186, 299, -391), B=front(974, -183, 948), wait=1.98, most=1.08),
+        "round 3": dict(dial=3, to_the_right=1, A=front(155, -386, 312), B=front(915, 425, 300), wait=4.12, left=149, most=1.08), "round 4": dict(dial=3, to_the_right=0, A=left(477, 210, -478), B=front(584, -80, 483), wait=1.26, most=1.2),
+        "round 5": dict(dial=3, to_the_right=0, A=left(-107, 286, -386), B=front(246, -332, 3416), wait=4.47, again=4.70, most=1.08),
+        # They are farthest apart when most of the turn is done: planned as if that were all to do at full speed, it took 17 s.
+        "round, and no longer": dict(dial=3, to_the_right=1, A=right(1296, 93, -3540), B=front(827, 333, 440), wait=0.92, within=12),
+        "round, by hand": dict(dial=2, to_the_right=0, A=front(64, -172, 989), B=left(191, -90, -331), wait=3.4, by_hand=True, most=1.08)}
+    r = random.Random(12)
+    def anywhere():
+        z, side = math.exp(r.uniform(math.log(250), math.log(4000))), r.choice((1, 1, -1))
+        return (r.uniform(-300, 1570), r.uniform(-500, 500), side * z), 0 if side > 0 else r.choice((1, -1))
+    for i in range(60):
+        moments[f"{i}"] = dict(dial=r.choice((2, 3, 4)), to_the_right=r.choice((0, 1)), A=anywhere(), B=anywhere(), wait=r.uniform(0.3, 11), **r.choice(({}, dict(again=r.uniform(0.3, 6)), dict(left=r.uniform(-190, 190)))))
+    with ThreadPoolExecutor(3) as pool:
+        flown = list(pool.map(lambda kv: (kv[0], *chosen_in_a_slide(exe, f"any-{kv[0]}".replace(" ", "-").replace(",", ""), **kv[1])), moments.items()))
+    for name, fast, hard, n in flown:
+        assert fast < 1.05, f"{who}, {name}: the camera turns at {n.fast:.1f} degrees/s, {fast:.1f} times what the dial and the slider ask for: {moments[name]}"
+        assert hard < 3, f"{who}, {name}: it changes speed by {n.hard:.0f} degrees/s2, {hard:.1f} times what the dial and the slider ask for: {moments[name]}"
+    return f"at most {max(f[1] for f in flown):.2f} times the speed that the dial and the slider ask for between them, and there in time"
+
+
 CHECKS = [("three aims", check_three), ("as set", check_as_set), ("the ride", check_ride), ("the arrows", check_arrows), ("no third", check_no_third),
-          ("a wrong one", check_wrong), ("held up", check_held_up), ("gone", check_gone), ("the others", check_others)]
+          ("a wrong one", check_wrong), ("held up", check_held_up), ("gone", check_gone), ("the others", check_others),
+          ("behind it", check_behind), ("to and fro", check_to_and_fro), ("at any time", check_any_time)]
 if __name__ == "__main__":
     only = [n for n, _ in CHECKS if not sys.argv[1:] or n in sys.argv[1:]]
     try:

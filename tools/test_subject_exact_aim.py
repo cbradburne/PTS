@@ -139,8 +139,7 @@ applied = two[two.index("miss_flags = SUBJECT_MISS_APPLIED;"):two.index("_subjec
 for side in "AB":
     assert f"fix.add({side}.mm, miss_pan_{side}, miss_tilt_{side});" in applied, \
         f"the correction kept with the subject leaves out {side}'s"
-# The midpoint is computed BEFORE the store, the miss after it: an auto-
-# reference solve shows up as a large miss in tracking's frame and is refused.
+# The midpoint is computed BEFORE the store, the miss after it.
 assert two.index("bool ok = solve_subject_3d(") < two.index("float miss_pan_A"), \
     "the miss is measured before the point it is measured against exists"
 print("   measured against the solved point, in tracking's frame    OK")
@@ -175,16 +174,19 @@ sub = body(CPP, "void MountMotion::_subjectAim(")
 assert "subject_fix_at(_la_fix, cx, &fp, &ft);" in sub, "_subjectAim leaves the miss out"
 setter = body(CPP, "void MountMotion::setLookAtSubject(")
 blend  = body(CPP, "void MountMotion::_blendFrom(")
-assert "subject_fix_at(from_fix, cx, &fp, &ft);" in blend and "_subjectAim(cx, &pan_b, &tilt_b);" in blend, \
+turn   = body(CPP, "void MountMotion::_turnToSubject(")
+assert "subject_fix_at(from_fix, cx, &fp, &ft);" in turn and "_subjectAim(cx, &pan_b, &tilt_b);" in turn and \
+       blend.count("_turnToSubject(") == 2, \
     "a switch's length is measured without the misses it will actually fly"
 assert "_la_fix        = fix;" in setter and "_la_blend_from_fix = from_fix;" in blend
-assert "_laSubjectNow(&from_x, &from_y, &from_z, &from_fix);" in setter and \
-       "_blendFrom(from_x, from_y, from_z, from_fix);" in setter
+assert "const SubjectAimFix from_fix = _la_fix;" in setter and \
+       setter.index("from_fix = _la_fix;") < setter.index("_la_fix        = fix;") and \
+       "_blendFrom(from_x, from_y, from_z, from_fix);" in setter, \
+    "a switch from a settled subject leaves without that subject's miss"
 assert "_subjectAim(cx, &pan_b, &tilt_b);" in body(CPP, "void MountMotion::_takeHead("), \
     "a head the tracker takes over is judged on the subject, or off it, without the miss"
-now = body(CPP, "void MountMotion::_laSubjectNow(")
-assert "if (fix) *fix = _la_fix;" in now and "if (fix) *fix = SubjectAimFix();" in now, \
-    "a switch from a settled subject or from mid-blend picks up the wrong miss"
+assert "*fix = SubjectAimFix();" in body(CPP, "void MountMotion::_pointFromAim("), \
+    "a switch from mid-blend, or from the joystick, picks up a miss that is in the aim already"
 clear = body(CPP, "void MountMotion::clearLaSubject(")
 assert "_la_fix            = SubjectAimFix();" in clear and \
        "_la_blend_from_fix = SubjectAimFix();" in clear, "deselecting keeps a stale miss"

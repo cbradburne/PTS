@@ -769,7 +769,7 @@ private:
 
     // The subject's sighting miss, and the one belonging to the point the
     // running blend started from (none when that was where the camera already
-    // pointed — mid-blend, or after the joystick).
+    // pointed — mid-blend, or after the joystick).  Each with its half turns.
     SubjectAimFix   _la_fix;
     SubjectAimFix   _la_blend_from_fix;
 
@@ -780,14 +780,10 @@ private:
     // its speed AND its acceleration need.  See setLookAtSubject().
     float    _switchMs(float travel_deg) const;
 
-    // The subject position to aim at RIGHT NOW — the blend evaluated at this
-    // instant, or the subject itself when no blend is running — and the miss
-    // that goes with it.
-    void     _laSubjectNow(float *sx, float *sy, float *sz, SubjectAimFix *fix) const;
-
-    // Pan/tilt needed to look at one point from one rail position.
+    // Pan/tilt needed to look at one point from one rail position, with the head round
+    // by so many half turns (subject_pan()).
     void     _aimFrom(float sx, float sy, float sz, float wx, float wy,
-                      float *pan_deg, float *tilt_deg) const;
+                      int32_t half_turns, float *pan_deg, float *tilt_deg) const;
 
     // Where to POINT right now — the blend evaluated in angle rather than in
     // position.  Both endpoints are re-derived at the rail position passed in,
@@ -818,11 +814,18 @@ private:
     void     _blendFrom(float from_x, float from_y, float from_z,
                         const SubjectAimFix &from_fix);
 
-    // A point that would be looked at from (wx,wy) at these angles and this
-    // horizontal range.  One copy, because two callers need it and a third
-    // hand-rolled projection is how the aim geometry drifted apart before.
+    // What a switch has to turn, seen from a place on the rail, and where the slider will
+    // be when it does.
+    void     _turnToSubject(float cx, float from_x, float from_y, float from_z,
+                            const SubjectAimFix &from_fix, float turn[2]) const;
+    float    _sliderMmIn(float s) const;
+
+    // A point that is looked at from (wx,wy) at these angles, so far off the rail,
+    // and which way round the head is.  One copy: a hand-rolled projection is how the
+    // aim geometry drifted apart before.
     void     _pointFromAim(float wx, float wy, float pan_deg, float tilt_deg,
-                           float h, float *sx, float *sy, float *sz) const;
+                           float off_rail, float *sx, float *sy, float *sz,
+                           SubjectAimFix *fix) const;
     // True while a subject-switch blend is still moving the aim.
     bool     _laBlendActive() const;
     void     _laRetireOldBlend(uint32_t now);

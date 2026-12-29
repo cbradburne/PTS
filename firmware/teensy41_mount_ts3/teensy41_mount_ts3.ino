@@ -193,8 +193,9 @@ static uint16_t _slot_occupied = 0;
 
 // Look-at subjects (RAM only — volatile, cleared on power cycle)
 static SubjectRecord _subjects[MAX_SUBJECTS];
-// How far each subject's sightings missed its solved point (SubjectAimFix in
-// shared/subject_aim.h).  Beside _subjects rather than in it: SubjectRecord is the
+// How far each subject's sightings missed its solved point, and which way round the
+// head goes to it (SubjectAimFix in shared/subject_aim.h).  Beside _subjects rather
+// than in it: SubjectRecord is the
 // wire format of CMD_SUBJECT_LIST, byte for byte, and this never leaves the
 // mount.  RAM only, like the subjects themselves.
 static SubjectAimFix _subject_fix[MAX_SUBJECTS];
@@ -1023,11 +1024,12 @@ static bool solve_subject_3d(float xa, float xb,
     return true;
 }
 
-// Compute pan angle (deg) from camera position cx (mm) to subject
-static float look_at_pan_deg(float cx, float sx, float sz) {
+// Compute pan angle (deg) from camera position cx (mm) to subject, for a head that has
+// been turned to it by so many half turns (subject_pan())
+static float look_at_pan_deg(float cx, float sx, float sz, int32_t half_turns) {
     float wx, wy;
     slider_world_pos(cx, &wx, &wy);
-    return atan2f(sx - wx, sz) * (float)RAD_TO_DEG;
+    return subject_pan(sx - wx, sz, half_turns);
 }
 // Compute tilt angle (deg) from camera position cx (mm) to subject.
 // The camera's HEIGHT matters and was previously taken as zero: on a tilted
@@ -1077,10 +1079,11 @@ static float aim_tilt_deg(const CalibAim &a) {
 }
 
 // What this aim missed a point by, observed minus worked out: what has to be put back
-// for the camera to point there as it was set.
+// for the camera to point there as it was set.  (Which way round the head was makes no
+// difference here.)
 static void aim_misses(const CalibAim &a, float sx, float sy, float sz,
                        float *pan, float *tilt) {
-    *pan  = remainderf(aim_pan_deg(a) - look_at_pan_deg(a.mm, sx, sz), 360.0f);
+    *pan  = remainderf(aim_pan_deg(a) - look_at_pan_deg(a.mm, sx, sz, 0), 360.0f);
     *tilt = aim_tilt_deg(a) - look_at_tilt_deg(a.mm, sx, sy, sz);
 }
 
@@ -1176,7 +1179,6 @@ static bool teach_from_two() {
     // Warn if tilt observations are both near zero — this almost always
     // means the Manual Ref was set while the camera was already aimed at
     // the subject (tilted upward), making that direction read as 0°.
-    // Check BEFORE any auto-reference override.
     if (fabsf(tilt_A_deg) < 3.0f && fabsf(tilt_B_deg) < 3.0f) {
         Serial.printf("[Calib] WARNING — tilt_A=%.2f° tilt_B=%.2f° are both near zero.\n",
                       tilt_A_deg, tilt_B_deg);
@@ -1187,26 +1189,25 @@ static bool teach_from_two() {
         Serial.println("[Calib]   camera truly HORIZONTAL and PERPENDICULAR to the rail.");
     }
 
-    // If the stored reference is zero (or otherwise wrong), the motor's
-    // accumulated step count maps to a pan angle outside ±90°, making
-    // one ray point backward and the solve fail.  Detect this and compute
-    // a self-consistent auto-reference from the midpoint between the two
-    // observations: this centres both angles symmetrically around 0° so
-    // both rays point forward regardless of where the motor home is.
-    // A small residual error (≈ subject X offset from slider midpoint /
-    // depth) remains, but the solve is still usable for storing the subject.
-    if (fabsf(pan_A_deg) > 85.0f || fabsf(pan_B_deg) > 85.0f) {
-        float mid_p = ((float)A.pan  + (float)B.pan)  * 0.5f;
-        float mid_t = ((float)A.tilt + (float)B.tilt) * 0.5f;
-        float ref_p_auto = -mid_p * dps_p;
-        float ref_t_auto = -mid_t * dps_t;
-        pan_A_deg  = (float)A.pan  * dps_p + ref_p_auto;
-        tilt_A_deg = (float)A.tilt * dps_t + ref_t_auto;
-        pan_B_deg  = (float)B.pan  * dps_p + ref_p_auto;
-        tilt_B_deg = (float)B.tilt * dps_t + ref_t_auto;
-        Serial.printf("[Calib] auto-ref: ref_p=%.3f ref_t=%.3f"
-                      "  pan_A=%.2f pan_B=%.2f (stored ref was zero/stale)\n",
-                      ref_p_auto, ref_t_auto, pan_A_deg, pan_B_deg);
+    // ── Which side of the rail the camera looked to ──────────────
+    //
+    // In front of it, where it looks at Ref 0/0, or behind it, turned round.
+    // Both aims are at one subject, so both look to the same side, except that
+    // one along the rail can come out a little past its line.
+    //
+    // An aim more than 85° from Ref 0/0 used to be taken for a sign that no
+    // reference had been set, and both aims were turned to look to the front.
+    // Turned like that, the sightlines of a subject behind the rail part, and
+    // meet behind the camera, and none was ever stored: "if the subject is on
+    // the other side of the slider look at doesn't seem to work" (2026-12-29).
+    // Without a reference no aim is taken at all (CMD_ADD_SUBJECT_START).
+    const float in_A = cosf(pan_A_deg * (float)DEG_TO_RAD);
+    const float in_B = cosf(pan_B_deg * (float)DEG_TO_RAD);
+    const float side = in_A + in_B < 0.0f ? -1.0f : 1.0f;
+    if (side * in_A < -0.2f || side * in_B < -0.2f) {
+        Serial.printf("[Calib] SOLVE FAILED — pan %.1f° and %.1f° look to different "
+                      "sides of the rail\n", pan_A_deg, pan_B_deg);
+        return false;
     }
 
     float sx, sy, sz;
@@ -1219,23 +1220,29 @@ static bool teach_from_two() {
         Serial.println("[Calib] SOLVE FAILED — parallel rays (denom~0)");
         return false;
     }
-    if (sz < -200.0f) {
-        Serial.printf("[Calib] SOLVE FAILED — sz=%.1fmm (subject far behind slider)\n", sz);
+    // How far from the rail, on the side the camera looked to.
+    const float away = side * sz;
+    if (away < -200.0f) {
+        Serial.printf("[Calib] SOLVE FAILED — sz=%.1fmm: the sightlines part, and meet "
+                      "far behind the camera\n", sz);
         return false;
     }
 
-    // sz is between -200 mm and 10 mm: subject is very close to the
-    // slider rail (nearly beside it).  The geometry is near-degenerate
-    // but usable — clamp to a small positive depth so the look-at maths
+    // Between 200 mm behind the camera and 10 mm in front of it: the subject
+    // is very close to the slider rail (nearly beside it).  The geometry is
+    // near-degenerate but usable — clamp to a small depth so the look-at maths
     // can compute valid angles.  Skip dps refinement in this case
     // because the clamped sz makes the computed true angles unreliable.
     bool sz_clamped = false;
-    if (sz < 10.0f) {
+    if (away < 10.0f) {
         Serial.printf("[Calib] NOTE — sz=%.1fmm (subject very close to rail) — clamped to 10mm\n", sz);
         Serial.println("[Calib]       Tracking angles will be extreme near this end of slider.");
-        sz = 10.0f;
+        sz = side * 10.0f;
         sz_clamped = true;
     }
+
+    // The head goes back to the subject the way it was turned to it last.
+    const int32_t half_turns = subject_half_turns(pan_B_deg, sz);
 
     Serial.printf("[Calib] SOLVED  subject=(%d) '%s'  x=%.1f  y=%.1f  z=%.1f mm\n",
                   (int)_calib_subject_id, _calib_name, sx, sy, sz);
@@ -1286,8 +1293,8 @@ static bool teach_from_two() {
     // disagreement would mean the drive geometry is genuinely wrong and
     // that is worth knowing.  It is not applied.
     // Skip if sz was clamped — the clamped z would produce unreliable angles.
-    float pan_A_true  = look_at_pan_deg(A.mm, sx, sz);
-    float pan_B_true  = look_at_pan_deg(B.mm, sx, sz);
+    float pan_A_true  = look_at_pan_deg(A.mm, sx, sz, half_turns);
+    float pan_B_true  = look_at_pan_deg(B.mm, sx, sz, half_turns);
     float tilt_A_true = look_at_tilt_deg(A.mm, sx, sy, sz);
     float tilt_B_true = look_at_tilt_deg(B.mm, sx, sy, sz);
 
@@ -1387,10 +1394,8 @@ static bool teach_from_two() {
     // just set (2026-11-18: "they are absolute values that I created").
     //
     // The miss is measured in the frame tracking uses — steps against
-    // the session reference — whatever frame the solve itself ran in,
-    // because it is tracking that has to land on A and B.  An auto-
-    // reference solve (above) therefore shows up here as a large miss
-    // and is refused rather than baked in.
+    // the session reference — because it is tracking that has to land on
+    // A and B.
     float miss_pan_A, miss_tilt_A, miss_pan_B, miss_tilt_B;
     aim_misses(A, sx, sy, sz, &miss_pan_A, &miss_tilt_A);
     aim_misses(B, sx, sy, sz, &miss_pan_B, &miss_tilt_B);
@@ -1399,6 +1404,7 @@ static bool teach_from_two() {
 
     uint8_t miss_flags;
     SubjectAimFix fix;            // none, unless it is put back below
+    fix.half_turns = half_turns;
     if (sz_clamped) {
         // Beside the rail the solved angles swing wildly with position;
         // a miss measured there says nothing about anywhere else.
@@ -1517,6 +1523,7 @@ static void teach_from_three() {
     } else {
         rec.x = f.x;  rec.y = f.y;  rec.z = f.z;
         SubjectAimFix fix;
+        fix.half_turns = subject_half_turns(aim_pan_deg(C), f.z);
         for (int j = 0; j < 3; j++) {
             float pan, tilt;
             aim_misses(_calib_aim[j], f.x, f.y, f.z, &pan, &tilt);
@@ -2237,7 +2244,8 @@ static void dispatch(const ParsedPacket &pkt) {
                 // Compute expected pan/tilt at current slider position for this subject
                 const SubjectRecord &r = _subjects[subj_id];
                 float cx        = mount.getSliderMm();
-                float exp_pan   = look_at_pan_deg(cx, r.x, r.z);
+                float exp_pan   = look_at_pan_deg(cx, r.x, r.z,
+                                                  _subject_fix[subj_id].half_turns);
                 float exp_tilt  = look_at_tilt_deg(cx, r.x, r.y, r.z);
                 // Its sighting miss too, or the reference would be set against
                 // a slightly different aim from the one tracking then flies.
@@ -2256,6 +2264,11 @@ static void dispatch(const ParsedPacket &pkt) {
 
                 pan_ref  = exp_pan  - (float)pan_steps  * mount.getPanDegPerStep();
                 tilt_ref = exp_tilt - (float)tilt_steps * mount.getTiltDegPerStep();
+                // The head may be on it a whole turn round from where it was taught.  That
+                // is not the reference's error, and must not be put into it.
+                if (mount.isRefSet())
+                    pan_ref = mount.getPanRefDeg()
+                            + remainderf(pan_ref - mount.getPanRefDeg(), 360.0f);
 
                 Serial.printf("[SetRef] Subject %d '%s'  cx=%.1fmm  pan=%.2f°  tilt=%.2f°"
                               "  → pan_ref=%.4f°  tilt_ref=%.4f°\n",

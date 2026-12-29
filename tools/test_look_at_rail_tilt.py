@@ -65,8 +65,8 @@ import re as _re
 def _code_only(t):
     return "\n".join(l if l.find("//") < 0 else l[:l.find("//")]
                      for l in t.splitlines())
-n = _code_only(CPP).count("atan2f(dx, dz)")
-assert n == 1, f"the pan formula appears {n} times; it must exist exactly once"
+n, own = _code_only(CPP).count("subject_pan("), _code_only(CPP).count("atan2f(dx, dz)")
+assert n == 1 and own == 0, f"the pan formula appears {n} times, and is written out {own} times; it must exist exactly once"
 print("   the pan formula exists exactly once                OK")
 
 # And every caller must resolve the rail before asking.

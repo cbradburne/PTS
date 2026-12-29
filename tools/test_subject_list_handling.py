@@ -98,6 +98,14 @@ mm._log_solved_subjects(5, solved, moved)
 assert any("5200" in m for m in seen), f"a moved subject was not reported: {seen}"
 print("   a re-solved subject reports its new position        OK")
 
+# One can be on either side of the slider (2026-12-29).
+assert any("5200 mm in front of the rail" in m for m in seen), f"which side it is on: {seen}"
+seen.clear()
+moved[0] = SubjectRecord(0, True, "Lectern", -72.0, 364.0, -711.0)
+mm._log_solved_subjects(5, solved, moved)
+assert any("711 mm behind the rail" in m for m in seen), f"which side it is on: {seen}"
+print("   and which side of the rail it is on                 OK")
+
 seen.clear()
 mm._log_solved_subjects(5, [None] * MAX_SUBJECTS, [None] * MAX_SUBJECTS)
 assert seen == [], f"an all-empty pair should say nothing, said {seen}"

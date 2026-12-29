@@ -11,7 +11,7 @@ The camera tilted out and came back on every one, worst when the net move was
 smallest. The same log showed the pan peaking at 43-46 deg/s against the 39.8
 the blend had sized its own duration for.
 
-One cause. _laSubjectNow() interpolated the subject POINT from the old subject
+One cause. The tracker interpolated the subject POINT from the old subject
 to the new one and the tracker took atan2 of the result, so the aim walked a
 straight chord between two subjects — and a chord passes nearer the camera than
 either end:
@@ -64,26 +64,33 @@ print("   calls _laAimNow, no atan2 of its own                   OK")
 # ---- 2. and _laAimNow interpolates the two angles ---------------------------
 print("\n2. how the blend is applied:")
 aim = code_only(body("void MountMotion::_laAimNow("))
-assert "*pan_deg  = pan_a  + dpan * e;" in aim and \
+assert "*pan_deg  = pan_a  + (pan_b  - pan_a)  * e;" in aim and \
        "*tilt_deg = tilt_a + (tilt_b - tilt_a) * e;" in aim, \
     "the angles are not interpolated"
 # Both ends re-derived here, or the rail stops being tracked during a switch.
 assert aim.count("_aimFrom(") == 2, \
     "only one endpoint is re-derived per tick; the other is frozen and the\n" \
     "    rail would stop being tracked for the length of the blend"
-assert "while (dpan > 180.0f)" in aim and "while (dpan < -180.0f)" in aim, \
-    "the pan difference is not wrapped — a switch across the wrap would spin\n" \
-    "    the head 358 degrees to make a 2 degree correction"
-print("   both endpoints re-derived each tick, pan wrapped       OK")
+# The pan used to be wrapped here to the shortest way round.  Since 2026-12-29 a
+# subject can be behind the rail, and each has its own way round (subject_pan()):
+# neither end can jump by a turn, and the shortest way would leave the head a whole
+# turn from where a stored position takes it.  test_teach_subject.py flies it.
+assert "360" not in aim and "180" not in aim and "remainder" not in aim, \
+    "the pan difference is wrapped again — a switch from a subject in front of the\n" \
+    "    rail to one behind it could go the other way than the operator turned the head"
+assert aim.count("half_turns") == 2, "an end of the switch does not say which way round the head is for it"
+print("   both endpoints re-derived each tick, each its way round OK")
 
 # ---- 3. one definition of 'what angle looks at that point' ------------------
 # Three copies of this geometry have been the source of two separate faults on
 # this rig already.
 print("\n3. where the geometry lives:")
-n = code_only(CPP).count("atan2f(dx, dz)")
-assert n == 1, f"the pan formula appears {n} times; it should exist once"
+n, own = code_only(CPP).count("subject_pan(dx, dz, half_turns)"), code_only(CPP).count("atan2f(dx, dz)")
+assert n == 1 and own == 0, f"the pan formula appears {n} times and is written out {own} times; it should exist once"
 sizer = code_only(body("void MountMotion::_blendFrom("))
-assert "_aimFrom(from_x, from_y, from_z, wx, wy, &pan_a, &tilt_a);" in sizer, \
+turn = code_only(body("void MountMotion::_turnToSubject("))
+assert "_turnToSubject(cx, from_x, from_y, from_z, from_fix, left);" in sizer and "atan2f" not in sizer and \
+       "_aimFrom(from_x, from_y, from_z, wx, wy, from_fix.half_turns, &pan_a, &tilt_a);" in turn and "atan2f" not in turn, \
     "_blendFrom computes the angles by hand again, so the travel it sizes\n" \
     "    the duration from can drift away from the angles actually flown"
 print("   one _aimFrom(), used by the tracker and the sizer      OK")
@@ -149,24 +156,24 @@ assert abs(stats["angle"][2] - 1.0) < 0.01, \
 print("   angle lerp peaks at exactly the designed rate          OK")
 
 # ---- 5. switch-during-switch still starts from where we point ---------------
-# setLookAtSubject needs a POINT for the new blend's origin. It must come from
-# the current AIM, not from somewhere along the abandoned chord.
+# There is no subject to leave from then, and a blend needs a POINT.  It comes from
+# the head itself, the same way as after the joystick — not from somewhere along the
+# abandoned chord, nor, as until 2026-12-29, from a point made up between the two
+# subjects, which the slider turned at another rate: the head hesitated.
 print("\n5. starting a switch during a switch:")
-now = code_only(body("void MountMotion::_laSubjectNow("))
-assert "_laAimNow(cx, wx, wy, &pan_deg, &tilt_deg)" in now, \
-    "the point handed to the next blend is not derived from the current aim"
-# The projection itself now lives in _pointFromAim(), shared with the
-# re-acquisition path. Check the property — that the aim is turned back into a
-# point — not which function body the trigonometry sits in.
-assert "_pointFromAim(wx, wy, pan_deg, tilt_deg, h, sx, sy, sz)" in now, \
+setter = code_only(body("void MountMotion::setLookAtSubject("))
+take = code_only(body("void MountMotion::_takeHead("))
+assert "_laBlendPhase() >= 1.0f;" in setter and "_takeHead();" in setter, \
+    "part-way through a switch, the next one leaves from a subject the head is not on"
+assert "_headAimAngles(&hpan, &htilt);" in take and "_headSpeed(&pan_dps, &tilt_dps);" in take, \
+    "the point handed to the next blend is not where the head is"
+assert take.count("_pointFromAim(wx, wy, hpan, htilt, range, &x, &y, &z, &head);") == 2 and "_blendFrom(x, y, z, head);" in take, \
     "the aim is not projected back out to a point"
-proj = CPP[CPP.index("void MountMotion::_pointFromAim("):]
-proj = proj[:proj.index("\n}")]
+proj = code_only(body("void MountMotion::_pointFromAim("))
 assert "sinf(pan_r)" in proj and "cosf(pan_r)" in proj and "tanf(tilt_r)" in proj, \
-    "_pointFromAim no longer projects angles and a range into a point"
-assert "(1.0f - e)" in now and "* e" in now, \
-    "the range is not blended, so a switch during a switch would jump the\n" \
-    "    subject nearer or further as well as sideways"
-print("   reconstructed from the blended angle and range         OK")
+    "_pointFromAim no longer projects angles into a point"
+assert "fix->half_turns = subject_half_turns(pan_deg);" in proj, \
+    "the point does not say which way round the head is"
+print("   from where the head is, as after the joystick          OK")
 
 print("\nALL CHECKS PASSED")

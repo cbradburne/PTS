@@ -18,6 +18,9 @@
  * 1.9 to 0.3 degrees for a subject 40 cm from the rail, and from 0.8 to 0.3 at
  * 70 cm.  From about twice the rail's length on, two aims are as good as three.
  *
+ * The subject can be on either side of the rail: in front of it, where the camera
+ * looks at Ref 0/0, or behind it, with the camera turned round (subject_pan()).
+ *
  * Whatever is worked out here is this subject's alone.  The reference and every
  * other subject stay as they are: see teach_from_two() in the mount's sketch.
  *
@@ -38,10 +41,13 @@
 // The aim at a place on the rail is the point's, plus this miss faded from one
 // taught place to the next and held beyond the first and the last.  Where it was
 // taught, the camera therefore points exactly as it was set.
+//
+// And which way round the head was, so that it goes back the same way.
 struct SubjectAimFix {
     struct At { float mm = 0.0f, pan = 0.0f, tilt = 0.0f; };     // observed minus worked out, degrees
     At       at[3];              // in the order they lie along the rail
     uint32_t n = 0;              // how many of them are taught: 0 (nothing to put back), 2 or 3
+    int32_t  half_turns = 0;     // the head's, for this subject: see subject_pan()
 
     void add(float mm, float pan, float tilt) {
         if (n >= 3) return;
@@ -62,6 +68,33 @@ static inline void subject_fix_at(const SubjectAimFix &f, float mm, float *pan, 
     const float u = span < 1.0f ? 0.5f : fmaxf(0.0f, fminf(1.0f, (mm - a.mm) / span));
     *pan  = a.pan  + (b.pan  - a.pan)  * u;
     *tilt = a.tilt + (b.tilt - a.tilt) * u;
+}
+
+// The pan at a point, degrees: dx along the rail from the camera and dz into the room,
+// which is negative behind the rail.
+//
+// The arc tangent alone tells which way the point lies, from -180 to 180 degrees.  Behind
+// the rail that is not enough.  As the slider passes the subject it goes over from the one
+// to the other, and the head would have to turn right round in that moment.  And the head
+// can be turned to such a subject either way: it has to go back the way the operator
+// turned it, or its cables wind up.  (Stored positions always have.)
+//
+// So a subject has its half turns: 0 in front of the rail, 1 or -1 behind it, and two more
+// for a head that had been right round before.  The pan is always within 90 degrees of
+// them, and nothing in it ever jumps.
+static inline float subject_pan(float dx, float dz, int32_t half_turns) {
+    const float side = (half_turns & 1) ? -1.0f : 1.0f;
+    return atan2f(side * dx, side * dz) * (180.0f / (float)M_PI) + 180.0f * (float)half_turns;
+}
+
+// The half turns nearest to where the head is, for a subject at this z...
+static inline int32_t subject_half_turns(float pan, float z) {
+    return z < 0.0f ? 2 * (int32_t)lroundf((pan - 180.0f) / 360.0f) + 1
+                    : 2 * (int32_t)lroundf(pan / 360.0f);
+}
+// ...and for a point wherever the head is looking.
+static inline int32_t subject_half_turns(float pan) {
+    return (int32_t)lroundf(pan / 180.0f);
 }
 
 // One aim: where the camera stood, and what it read against the reference.
@@ -208,13 +241,14 @@ static inline double subject_settle(const SubjectSight s[3], double v[5]) {
 
 // Is it to be believed?  (Right at the rail there is nothing to follow it by.)
 static inline bool subject_fits(const SubjectFit &f) {
-    if (!(f.z > SUBJECT_Z_MIN_MM * 1.01)) return false;
-    return f.cost <= fmaxf(SUBJECT_COST_MIN, SUBJECT_COST_MAX * fminf(1.0f, SUBJECT_COST_FAR_MM / f.z));
+    const float away = fabsf(f.z);
+    if (!(away > SUBJECT_Z_MIN_MM * 1.01)) return false;
+    return f.cost <= fmaxf(SUBJECT_COST_MIN, SUBJECT_COST_MAX * fminf(1.0f, SUBJECT_COST_FAR_MM / away));
 }
 
 // Three aims, and where two of them put the subject: where it is, and how far the
-// reference is out.
-static inline SubjectFit fit_subject(const SubjectSight s[3], float x, float y, float z) {
+// reference is out.  For a subject in front of the rail; fit_subject() is for either side.
+static inline SubjectFit fit_subject_in_front(const SubjectSight s[3], float x, float y, float z) {
     // From there, and from right in front of each aim: the answer that fits best.
     double best[5] = {}, cost = -1.0;
     const double span = fmax(fabs(s[0].wx - s[1].wx), 100.0);
@@ -246,4 +280,26 @@ static inline SubjectFit fit_subject(const SubjectSight s[3], float x, float y, 
         f.worst = fmaxf(f.worst, (float)hypot(lp * cos(s[j].tilt * (M_PI / 180.0)), lt));
     }
     return f;
+}
+
+// The same wherever the subject is: on the side of the rail where the aims fit better.
+// That leaves no doubt, where the first two can: 10 cm from the rail, with a reference
+// that is 20 degrees off, they may put it on the wrong side.
+//
+// Behind the rail, the room is turned half round for the sums: along the rail everything
+// changes ends, the camera looks to the front, and what the reference adds to its angles
+// stays as it is.
+static inline SubjectFit fit_subject(const SubjectSight s[3], float x, float y, float z) {
+    SubjectSight t[3];
+    for (int j = 0; j < 3; j++) {
+        t[j] = s[j];
+        t[j].wx  = -s[j].wx;
+        t[j].pan = s[j].pan - 180.0f;
+    }
+    const SubjectFit front = fit_subject_in_front(s, x, y, z);
+    SubjectFit behind = fit_subject_in_front(t, -x, y, -z);
+    if (!(behind.cost < front.cost)) return front;
+    behind.x = -behind.x;
+    behind.z = -behind.z;
+    return behind;
 }

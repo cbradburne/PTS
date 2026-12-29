@@ -77,6 +77,8 @@
 #define FW_VERSION_AMOLED     4
 
 // ── teensy ──────────────────────────────────────────────────────────────────
+//   4  2026-12-29  Look-at takes subjects behind the slider as well as in front of it:
+//                  turn the camera round and teach them the same way.
 //   3  2026-12-25  A pan, tilt or zoom arrow in the PC app no longer stops a slider
 //                  that is on its way, while a subject is taught or on a run to an end.
 //                  An arrow moves its own axis only.
@@ -88,9 +90,11 @@
 //                  now 40 at 25 mm/s for the slider and 70 at 180 degrees a second for
 //                  the zoom. A mount from before takes them over once, at its first
 //                  start.
-#define FW_VERSION_TEENSY     3
+#define FW_VERSION_TEENSY     4
 
 // ── teensyts3 ───────────────────────────────────────────────────────────────
+//   4  2026-12-29  Look-at takes subjects behind the slider as well as in front of it:
+//                  turn the camera round and teach them the same way.
 //   3  2026-12-25  A pan, tilt or zoom arrow in the PC app no longer stops a slider
 //                  that is on its way, while a subject is taught or on a run to an end.
 //                  An arrow moves its own axis only.
@@ -102,7 +106,7 @@
 //                  now 40 at 25 mm/s for the slider and 70 at 180 degrees a second for
 //                  the zoom. A mount from before takes them over once, at its first
 //                  start.
-#define FW_VERSION_TEENSYTS3  3
+#define FW_VERSION_TEENSYTS3  4
 
 // ── p4display ───────────────────────────────────────────────────────────────
 //   3  2026-12-25  Stored positions have a thin white border, and on Home a white ring,

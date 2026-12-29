@@ -20,6 +20,9 @@ between the ends of the rail.
   5. What is put back: exactly what each aim missed, where it was taken; faded from one
      to the next, held beyond the ends, in whatever order they were taken.
   6. Whatever it is given, it comes back with numbers.
+  7. A subject on the other side of the rail, the camera turned round to it: as good an
+     answer as in front (until 2026-12-29 it was refused), and a pan that goes the way
+     round the head was turned and never jumps as the slider passes.
 
 What the mount does with it: tools/test_teach_subject.py.  Skips cleanly with no C++
 compiler.  Run directly, or via tools/run_tests.sh.
@@ -63,15 +66,16 @@ struct Rnd {
 };
 static double at(std::vector<double> &v, double share) { std::sort(v.begin(), v.end()); return v.empty() ? -1 : v[(size_t)(share * (v.size() - 1))]; }
 
-// The mount's answer from two (solve_subject_3d in its sketch), on a level rail.
+// The mount's answer from two (solve_subject_3d in its sketch), on a level rail, for a subject on the side it looks to.
 static bool two(const SubjectSight &a, const SubjectSight &b, double p[3]) {
     double va[3], vb[3]; const SubjectSight *s[] = {&a, &b}; double *v[] = {va, vb};
     for (int i = 0; i < 2; i++) { const double p = s[i]->pan * D2R, t = s[i]->tilt * D2R; v[i][0] = sin(p) * cos(t); v[i][1] = sin(t); v[i][2] = cos(p) * cos(t); }
     const double w = a.wx - b.wx, B = va[0] * vb[0] + va[1] * vb[1] + va[2] * vb[2], d = va[0] * w, e = vb[0] * w, den = 1 - B * B;
     if (fabs(den) < 1e-6) return false;
     const double t = (B * e - d) / den, u = (e - B * d) / den;
-    p[0] = (a.wx + t * va[0] + b.wx + u * vb[0]) / 2; p[1] = (t * va[1] + u * vb[1]) / 2; p[2] = std::max((t * va[2] + u * vb[2]) / 2, 10.0);
-    return (t * va[2] + u * vb[2]) / 2 > -200;
+    const double side = va[2] + vb[2] < 0 ? -1 : 1, away = side * (t * va[2] + u * vb[2]) / 2;
+    p[0] = (a.wx + t * va[0] + b.wx + u * vb[0]) / 2; p[1] = (t * va[1] + u * vb[1]) / 2; p[2] = side * std::max(away, 10.0);
+    return away > -200;
 }
 // The aim along the rail, the misses of these n sights put back, against where the head should be.
 static double worst(const double p[3], const SubjectSight *s, int n, const double X[3], const Wrong &q) {
@@ -101,15 +105,15 @@ int main(int argc, char **v) {
             b.s[2].pan -= 360 * turn;
         }
     }
-    // argv: how far from the rail, how far beyond its ends it may be, how many mounts, how far the third aim is off (degrees; below 0, so many
+    // argv: how far from the rail (below 0: behind it), how far beyond its ends it may be, how many mounts, how far the third aim is off (degrees; below 0, so many
     // mm along the rail from the subject), how unsteady the hand is (degrees; 0: only the reference is wrong at all), and how many times as
     // far off the reference is
     if (what == "mounts") {
         const double z = atof(v[2]), beyond = atof(v[3]), off = fmax(atof(v[5]), 0), along = fmax(-atof(v[5]), 0), hand = argc > 6 ? atof(v[6]) : .15, ref = argc > 7 ? atof(v[7]) : 1; const int N = atoi(v[4]); const bool exact = hand == 0;
-        Rnd r((uint64_t)(z * 7 + off + along)); std::vector<double> e2, e3, sq; int refused = 0, better = 0, tried = 0, n = 0;
+        Rnd r((uint64_t)(fabs(z) * 7 + off + along)); std::vector<double> e2, e3, sq; int refused = 0, better = 0, tried = 0, n = 0;
         for (int i = 0; i < N; i++) {
             Wrong q{r.n(2 * ref), r.n(ref), r.n(8), r.n(20), r.n(20), r.n(.5), r.n(.5)}; if (exact) q.beside = q.before = q.above = q.lean = q.climb = 0;
-            const double L = HIGH - LOW, X[3] = {r.u(LOW - beyond * L, HIGH + beyond * L), r.u(-.8, 1) * std::min(z, 900.0), z * r.u(.8, 1.25)}, c[3] = {LOW, HIGH, MIDDLE};
+            const double L = HIGH - LOW, X[3] = {r.u(LOW - beyond * L, HIGH + beyond * L), r.u(-.8, 1) * std::min(fabs(z), 900.0), z * r.u(.8, 1.25)}, c[3] = {LOW, HIGH, MIDDLE};
             SubjectSight s[3]; const double next[3] = {X[0] + (r.u(0, 1) < .5 ? along : -along), X[1], X[2]};
             for (int j = 0; j < 3; j++) { double p, t; reads(c[j], j == 2 ? next : X, q, &p, &t); const double way = r.u(0, 2 * M_PI), far = j == 2 ? off : 0, up = t;
                 t += r.n(hand) + far * sin(way); p += (r.n(hand) + far * cos(way)) / std::max(.05, cos(up * D2R)); s[j] = {(float)c[j], 0, (float)p, (float)t}; }
@@ -117,7 +121,7 @@ int main(int argc, char **v) {
             const SubjectFit f = fit_subject(s, (float)p[0], (float)p[1], (float)p[2]); const double at_[3] = {f.x, f.y, f.z}; n++;
             if (!subject_fits(f)) refused++;
             e2.push_back(worst(p, s, 2, X, q)); e3.push_back(worst(at_, s, 3, X, q)); sq.push_back(fabs(f.square - q.square));
-            if (i % (ref > 1 ? 4 : 20) == 0) { double best = f.cost; tried++;
+            if (z > 0 && i % (ref > 1 ? 4 : 20) == 0) { double best = f.cost; tried++;
                 for (int k = 0; k < 30; k++) { double g[5] = {r.u(LOW - 500, HIGH + 500) / 100, r.u(-10, 10), exp(r.u(log(.2), log(100.))), r.n(4), r.n(2)}; best = std::min(best, subject_settle(s, g)); }
                 if (f.cost > best * 1.01 + .05) better++; }
         }
@@ -138,11 +142,47 @@ int main(int argc, char **v) {
             SubjectSight s[3];
             for (auto &a : s) a = {(float)(r.u(0, 1) < .2 ? 0 : r.u(-2000, 2000)), (float)(r.u(0, 1) < .5 ? 0 : r.u(-500, 500)), (float)(r.u(0, 1) < .3 ? odd[r.g() % 8] : r.u(-720, 720)), (float)(r.u(0, 1) < .3 ? odd[r.g() % 8] : r.u(-90, 90))};
             if (r.u(0, 1) < .1) s[1] = s[0]; if (r.u(0, 1) < .1) s[2] = s[0];
-            const SubjectFit f = fit_subject(s, (float)r.u(-1e5, 1e5), (float)r.u(-1e5, 1e5), (float)(r.u(0, 1) < .3 ? 10 : r.u(-200, 1e5)));
+            const float guess = (float)(r.u(0, 1) < .3 ? 10 : r.u(-1e5, 1e5)) * (r.u(0, 1) < .5 ? -1 : 1);
+            const SubjectFit f = fit_subject(s, (float)r.u(-1e5, 1e5), (float)r.u(-1e5, 1e5), guess); const float away = fabsf(f.z);
             for (float x : {f.x, f.y, f.z, f.square, f.level, f.worst, f.cost, f.left_pan[2], f.left_tilt[2]}) if (!std::isfinite(x)) { bad++; break; }
-            if (f.z < 9.9f || f.cost < 0 || (subject_fits(f) && f.z < 10.05f)) bad++;       // right at the rail there is nothing to follow it by
+            if (away < 9.9f || f.cost < 0 || (subject_fits(f) && away < 10.05f)) bad++;       // right at the rail there is nothing to follow it by
         }
         printf("%d\n", bad);
+    }
+    // The pan at a point, and the way round the head is: how many are wrong, of how many.
+    if (what == "round") {
+        Rnd r(11); int other = 0, off = 0, jumps = 0, picks = 0, looks = 0, n = 0; const double step = 1; double most = 0;
+        for (int i = 0; i < 20000; i++) {
+            const double z = exp(r.u(log(10.), log(20000.))) * (i % 2 ? -1 : 1), x = r.u(LOW - 3000, HIGH + 3000); const int32_t h = 2 * (int32_t)floor(r.u(-2, 3)) + (z < 0 ? 1 : 0);
+            double before = 0;
+            for (int j = 0; j <= 40; j++, n++) {                                                 // a run along the whole rail, and a millimetre further each time
+                const double c = LOW + (HIGH - LOW) * j / 40; const float pan = subject_pan((float)(x - c), (float)z, h), next = subject_pan((float)(x - c - step), (float)z, h);
+                if (fabs(remainder(pan - atan2(x - c, z) / D2R, 360)) > 1e-2) other++;           // it is the pan at that point...
+                if (fabs(pan - 180. * h) > 90.001) off++;                                         // ...round the way it was turned...
+                if (fabs(next - pan) > step / fabs(z) / D2R + .01) jumps++;                       // ...and turns no faster than the slider makes it
+                if (subject_half_turns(pan, (float)z) != h) picks++;                              // any aim at it says which way that was
+                if (fabs(fabs(pan - 180. * h) - 90) > .1 && subject_half_turns(pan) != h) looks++;
+                if (j) most = std::max(most, fabs(pan - before)); before = pan;
+            }
+        }
+        printf("%d %d %d %d %d %d %.1f\n", n, other, off, jumps, picks, looks, most);
+    }
+    // The same mount and the same aims in front of the rail and behind it, seen in a room turned half round, and the first
+    // two aims' answer on the right side of the rail or on the wrong one.
+    if (what == "turned") {
+        Rnd r(5); int differ = 0, fits = 0; const int N = atoi(v[2]);
+        for (int i = 0; i < N; i++) {
+            const double z = exp(r.u(log(150.), log(8000.))), X[3] = {r.u(LOW, HIGH), r.u(-.8, 1) * std::min(z, 900.0), z}, c[3] = {LOW, HIGH, MIDDLE}; const Wrong q{r.n(2), r.n(1), r.n(8), r.n(20), r.n(20), r.n(.5), r.n(.5)};
+            SubjectSight s[3], t[3]; const int k = (int)floor(r.u(-2, 2));
+            for (int j = 0; j < 3; j++) { double p, u; reads(c[j], X, q, &p, &u); p = round((p + r.n(.15)) * 64) / 64; u += r.n(.15);       // to a 64th, which a half turn leaves as it is
+                s[j] = {(float)c[j], 0, (float)p, (float)u}; t[j] = {(float)-c[j], 0, (float)(p + 180 + 360 * k), (float)u}; }
+            const float gx = (float)r.u(LOW, HIGH), gy = (float)r.u(-500, 500), gz = (float)r.u(10, 5000);
+            const SubjectFit a = fit_subject(s, gx, gy, gz), b = fit_subject(t, -gx, gy, i % 2 ? gz : -gz); fits += subject_fits(a) && a.z > 0;
+            bool same = fabs(a.x + b.x) < .1 && fabs(a.y - b.y) < .1 && fabs(a.z + b.z) < .1 && fabs(a.square - b.square) < .005 && fabs(a.level - b.level) < .005 && fabs(a.worst - b.worst) < .005 && subject_fits(a) == subject_fits(b);
+            for (int j = 0; j < 3; j++) same = same && fabs(a.left_pan[j] - b.left_pan[j]) < .005 && fabs(a.left_tilt[j] - b.left_tilt[j]) < .005;
+            differ += !same;
+        }
+        printf("%d %d %d\n", N, differ, fits);
     }
 }
 '''
@@ -239,6 +279,32 @@ try:
     (bad,), = run("anything", 60000)
     assert bad == 0, f"{bad:.0f} of 60000 come back without a usable number"
     print("   always numbers   OK")
+
+    # ---- 7. behind the rail
+    print("\n7. a subject behind the rail:")
+    BEHIND = {-z: AWAY[z] for z in (200, 700, 3000)}
+    with ThreadPoolExecutor(6) as pool:
+        rows = [pool.submit(run, "mounts", z, beyond, 4000, 0) for z, (beyond, _, _) in BEHIND.items()]
+        off = [pool.submit(run, "mounts", z, beyond, 1500, 20) for z, (beyond, _, _) in BEHIND.items()]
+        turned, way = pool.submit(run, "turned", 4000), pool.submit(run, "round")
+        for (z, (_, half, most)), row, other in zip(BEHIND.items(), rows, off):
+            n, two50, two95, three50, three95, square, refused, *_ = row.result()[0]
+            assert n > 3500, f"{-z / 1000:.1f} m behind the rail: only {n:.0f} mounts of 4000 came to an answer"
+            assert three50 < half and three95 < most, f"{-z / 1000:.1f} m behind the rail, three aims: {three50:.2f}, {three95:.2f}"
+            assert refused < 0.002, f"{-z / 1000:.1f} m behind the rail, {refused:.2%} of the rightful third aims are refused"
+            wrongly = other.result()[0][6]
+            assert wrongly > LEAST[-z if -z in LEAST else 400][1], f"{-z / 1000:.1f} m behind the rail a third aim 20 degrees off is refused {wrongly:.0%} of the time"
+            print(f"   {-z / 1000:3.1f} m   two aims {two50:5.2f} {two95:5.2f}   three {three50:4.2f} {three95:4.2f}   a third 20 degrees off refused {wrongly:4.0%}   OK")
+        n, differ, fits = turned.result()[0]
+        assert fits > 0.95 * n and differ == 0, f"{differ:.0f} of {n:.0f} mounts come to another answer in a room turned half round"
+        print("   the same answer as in front of it, turned half round, whichever way round the head went   OK")
+    n, other, off, jumps, picks, looks, most = way.result()[0]
+    assert most > 90, "the slider never passed near a subject: nothing was tried"
+    assert other == 0, f"{other:.0f} of {n:.0f} pans are not at the subject"
+    assert off == 0, f"{off:.0f} of {n:.0f} pans are round the other way than the operator turned the head"
+    assert jumps == 0, f"the pan jumps in {jumps:.0f} of {n:.0f} places as the slider goes by"
+    assert picks == 0 and looks == 0, f"which way round the head is comes out wrong for {picks:.0f} aims at a subject and {looks:.0f} at a point"
+    print("   its pan goes the way round the head was turned, and never jumps as the slider goes by   OK")
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 

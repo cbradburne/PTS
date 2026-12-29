@@ -11,6 +11,7 @@ Responsibilities:
 """
 from __future__ import annotations
 
+import math
 import time
 import logging
 from dataclasses import dataclass, field as dc_field
@@ -217,11 +218,14 @@ def describe_subject_solved(mount_id: int, s) -> list[str]:
                      f"{missed} — put back, so all three aim exactly as set")
         # The reference adds to every angle what the camera was turned away by when
         # Set Ref was pressed, the other way round.
+        # Turned round to a subject behind the rail, the camera goes towards ◀ where
+        # in front it goes towards ▶.
+        round_ = -1 if math.cos(math.radians(s.seen[2][0])) < 0 else 1
         lines.append(f"SUBJECT REF {who}: the aims look as if Set Ref had been pressed "
                      f"{side(-s.square, 'towards ▶', 'towards ◀')} from square to the rail "
                      f"and {side(-s.level, 'above', 'below')} level — allowed for, in this "
                      f"subject alone. With two aims the camera would have pointed "
-                     f"{side(-s.two[0], 'towards ▶', 'towards ◀')} and "
+                     f"{side(-s.two[0] * round_, 'towards ▶', 'towards ◀')} and "
                      f"{side(-s.two[1], 'high', 'low')} at the third place")
     elif s.third_left_out:
         lines.append(f"SUBJECT THIRD {who}: the third aim is pan {s.two[0]:+.2f}° tilt "
@@ -1069,7 +1073,7 @@ class MountManager(QObject):
                 if s and s.valid and self._subject_key(s) not in was:
                     log.info(f"SUBJECT cam{mid}: '{s.name}' solved at "
                              f"x={s.x_mm:.0f} y={s.y_mm:.0f} z={s.z_mm:.0f} mm "
-                             f"(z is distance in front of the rail)")
+                             f"({abs(s.z_mm):.0f} mm {'behind' if s.z_mm < 0 else 'in front of'} the rail)")
         except Exception as e:
             # Never let a log line cost the caller anything.  Reported as this
             # app's fault, which is what it would be.
