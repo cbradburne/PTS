@@ -328,7 +328,7 @@ for wide, high in SCREENS:
     was = [at(b, w) for b in fixed]
     for text in MESSAGES:
         status.setText(text)
-        w._say_link("No hub at 192.168.4.1:7777, trying again", "#EF5350")
+        link.say("No hub at 192.168.4.1:7777, trying again", "#EF5350")
         wait(5)
         assert [at(b, w) for b in fixed] == was, f"{here}: a message moves the buttons: {text!r}"
         assert said(status).height() <= status.contentsRect().height() and said(status).width() <= status.contentsRect().width(), \

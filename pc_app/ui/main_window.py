@@ -968,8 +968,7 @@ class MainWindow(QMainWindow):
                                or self._first_cam())
         self._refresh_cam_links()
         self._show_on_air()
-        if not self._hub_trouble_said:                # and nothing of a camera left behind
-            self._say_link(f"Hub: {self._hub_name()}", "#4CAF50")
+        self._say_link(f"Hub: {self._hub_name()}", "#4CAF50")     # and nothing of a camera left behind
         for mid in new:
             if self._mm.state(mid).connected:
                 self._mm.send_get_config(mid)         # as when it connects
@@ -1335,8 +1334,7 @@ class MainWindow(QMainWindow):
         self._watch_hub()
         if mount_id in self._cam_btns:
             # resync_presence() calls this at the start too, for all that are not on.
-            if (not self._hub_trouble_said
-                    and self._mm.state(mount_id).presence_since is not None):
+            if self._mm.state(mount_id).presence_since is not None:
                 self._say_link(f"Cam {mount_id} disconnected", "#EF5350")
             self._cam_containers[mount_id].set_connected(False)
         # A run this app drives cannot go on without it; one the MOUNT owns
@@ -1417,7 +1415,7 @@ class MainWindow(QMainWindow):
     def _on_ref_confirmed(self, mount_id: int, _pan_deg: float, _tilt_deg: float) -> None:
         self._say_result(mount_id, f"Cam {mount_id}: reference set")
 
-    RESULT_MS = 30_000            # how long it says how something went
+    RESULT_MS = 30_000            # how long it says how something went, or what is new
 
     def _say_result(self, mount_id: int, text: str) -> None:
         if mount_id in self._cam_btns:       # another location's is no news here
@@ -1846,7 +1844,7 @@ class MainWindow(QMainWindow):
         trouble = self._hub_trouble()
         if trouble and trouble != self._hub_trouble_said:
             self._hub_trouble_said = trouble
-            self._say_link(trouble, "#EF5350")
+            self._conn_label.say(trouble, "#EF5350")           # for as long as it is so
             if self._HUB_IS_BACK in self._not_sent_said:       # not any more
                 self._unsay(self._not_sent_said)
         elif self._hub_trouble_said and not trouble:
@@ -1873,7 +1871,11 @@ class MainWindow(QMainWindow):
             self._unsay(self._not_sent_said)
 
     def _say_link(self, text: str, colour: str = "") -> None:
-        self._conn_label.say(text, colour)
+        """What is new, at the top right.  It goes by itself: "Cam 1 connected" was still
+        there days later.  What is wrong with the hub stays, and no news covers it: a
+        camera can come on in the very moment in which the hub goes."""
+        if not self._hub_trouble_said:
+            self._conn_label.say(text, colour, for_ms=self.RESULT_MS)
 
     def _on_not_sent(self, estop: bool) -> None:
         if estop:

@@ -53,6 +53,8 @@ python3 main.py</code></pre>
       <tr><td><strong>Hub: 192.168.4.1:7777</strong>, then <strong>Cam 1
       connected</strong> and so on</td><td>Connected, and the cameras come
       on</td></tr>
+      <tr><td><strong>Cam 1 disconnected</strong></td><td>That camera no longer
+      answers. Its row stays grey until it does</td></tr>
       <tr><td><strong>No hub at …, trying again</strong></td><td>No connection. The
       cameras go grey and nothing you press is sent; the app says so beside the
       E-STOP</td></tr>
@@ -62,6 +64,9 @@ python3 main.py</code></pre>
       <tr><td><strong>No USB port chosen for the hub, see
       Config</strong></td><td>USB Serial is selected without a port</td></tr>
     </table>
+    <p>The first two go away by themselves after 30 seconds. The other three stay until
+    the problem is solved, so nothing at the top right means that the app is
+    connected.</p>
     <p>When the hub is back, the camera that was selected still is.</p>
     <div class="warn"><b>E-STOP without a hub</b> It cannot be sent, and the app says
     <strong>E-STOP NOT SENT</strong> in large red letters beside the button. It is not

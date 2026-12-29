@@ -15,7 +15,9 @@ The whole main window with its real link, and a stand-in hub on 127.0.0.1:
      sent, not later either, and the window says so.  SET does not stay armed;
   3. the E-STOP then, and once the hub is back;
   4. a hub that says nothing, over a connection that is still there;
-  5. an app that is started before its hub, or without a port chosen for it.
+  5. an app that is started before its hub, or without a port chosen for it;
+  6. for how long it says so.  "Cam 1 connected" was still there days later (2026-12-29).
+     News goes by itself, and what is wrong with the hub stays until it is put right.
 
 The waiting times are cut to about a third.  Skips cleanly without PyQt6.  Run
 directly, or via tools/run_tests.sh.
@@ -431,5 +433,68 @@ go_on(1.0)
 assert link().startswith("No USB port chosen") and not opened, f"it tries {opened}"
 stop_app()
 print("   no USB port chosen: it says where to                             OK")
+
+# ---- 6. for how long -----------------------------------------------------------------------------
+print("\n6. for how long it says so:")
+assert main_window.MainWindow.RESULT_MS == 30_000, "half a minute, as the user asked"
+main_window.MainWindow.RESULT_MS = 250
+said = []
+
+
+def news(text):
+    """It says that, and after a while nothing.  What it said is kept: a busy computer can
+    let the whole of it go by between two looks."""
+    said.clear()
+    wait(lambda: text in said, say=f"it never says {text!r}")
+    wait(lambda: link() == "", say=f"{text!r} is there for good")
+
+
+def stays(text):
+    wait(lambda: link() == text, say=f"it does not say {text!r}")
+    go_on(0.8)
+    assert (link(), colour()) == (text, RED), f"it says {text!r} for a while only: {window()}"
+
+
+def busy(what):
+    """As `wait`, and the window hears of nothing meanwhile."""
+    end = time.monotonic() + 15
+    while not what():
+        assert time.monotonic() < end, "it did not happen"
+        time.sleep(0.004)
+
+
+hub = Hub()
+PORT = hub.port
+start_app(PORT)
+assert link() == "Hub: 127.0.0.1:PORT", window()
+wait(lambda: link() == "", say="'Hub: …' is there for good")
+say = w._conn_label.say
+w._conn_label.say = lambda text, *a, **k: (said.append(text.replace(str(PORT), "PORT")), say(text, *a, **k))
+hub.mounts.append(1)
+news("Cam 1 connected")
+hub.mounts.clear()
+news("Cam 1 disconnected")
+print("   'Hub: …', 'Cam 1 connected', 'Cam 1 disconnected': for a while   OK")
+hub.mute = True
+stays("No answer from the hub at 127.0.0.1:PORT")
+hub.mute = False
+news("Hub: 127.0.0.1:PORT")
+hub.mounts.append(3)
+wait(lambda: "Cam 3 connected" in said)
+hub.off()                                            # and the end of that news is still to come
+stays(AWAY)
+hub = Hub(port=PORT)
+news("Hub: 127.0.0.1:PORT (reconnected)")
+hub.mounts.append(4)                                 # it comes on, and the hub goes:
+busy(lambda: mm.state(4).connected)                  # the window hears of both at once
+hub.off()
+busy(lambda: not br.connected)
+stays(AWAY)
+stop_app()
+start_app(usb="")
+stays("No USB port chosen for the hub, see Config")
+stop_app()
+print("   what is wrong with the hub: until it is put right, and no news")
+print("   covers it, not even of a camera that came on as the hub went     OK")
 
 print("\nALL CHECKS PASSED")
