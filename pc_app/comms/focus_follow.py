@@ -9,25 +9,24 @@ firmware knows of it.
 
 Two things have to be learned first, because nobody says either of them.
 
-WHAT A COMMAND DOES.  A focus command is a share of the lens's travel, 0 near and 1 far.  On
-the bench's 12-40 mm nothing happens in the nearest quarter, and from 75.6 % on it is at
-infinity.  So the lens is MAPPED, for each zoom that is used: in about a minute it is sent to
-some thirty places, and says each time where it is (Mapping, LensMap).
+WHAT A COMMAND DOES.  A focus command is a share of the lens's travel, 0 near and 1 far, and
+which share does what goes by the zoom: the bench's 12-40 mm moves between 32 and 76 % when it is
+zoomed out, and between 11 and 94 % when zoomed in.  So the lens is MAPPED, for each zoom that is
+used: in about a minute it is sent to some thirty places, and says each time where it is
+(Mapping, LensMap).
 
 WHAT THE CAMERA MEANS BY IT.  Not the distance: of something 643 mm from the head it says
-"171mm".  It looks like hundredths of a foot, counted from the front of the lens (the bench's
-own focus presses, up to 2026-12-30).  So an Auto Focus with the camera on a subject, whose
-distance is known, says what the lens has to say at that distance (Press), and all of them
-together say it for every other distance (Scale).
+"138mm".  It is hundredths of a foot, counted from some 20 cm in front of the head.  That is the
+rule, and it puts the lens about right.  Zoomed in, about is not enough, and an Auto Focus with
+the camera on the subject knows better: for that subject, seen from there (Press, Scale).
 
 How much a press is worth goes by the zoom.  At 12 mm the focus can be 0.3 dioptres out
 before anybody sees it, and so can Auto Focus; at 40 mm a tenth of that.  A press made zoomed
 out therefore says little about where the lens has to be zoomed in.  Where that is not known
 well enough, the lens is left alone for as long as it is likely the better picture (_better).
 
-It was measured (2026-12-30) that the lens comes to the same place from either side, that the
-camera answers within a second, and that the mount gets a command to it about three times a
-second.  What the trial is to find out is whether that looks smooth.
+Tried on the bench on 2026-12-30: the lens is where it was sent 0.8 s after the command, as it
+says itself, and the camera takes two or three commands a second.
 
 No Qt.  tools/test_focus_follow.py runs it against a simulated mount, camera and lens.
 """
@@ -56,7 +55,7 @@ STEP      = 1 / 2048    # the camera takes no finer focus command
 EDGE      = 0.004       # so closely are both ends of the lens's travel looked for,
 PARTS     = 12          # and what is between them is tried in so many parts:
 ABOUT     = 28          # so many tries, more or less
-QUIET_S   = 1.1         # the camera reports once a second at most, so after this the lens stands
+QUIET_S   = 1.1         # while the lens moves the camera reports every 0.4 to 1.0 s: after this it stands
 NO_WORD_S = 1.8         # and if no report comes at all for so long, it is where it was
 AT_LAST_S = 6.0         # one whose number never comes to rest is taken as it is after so long
 # A lens that has not said a word for so long does not move at all.  One that is sent somewhere
@@ -79,7 +78,7 @@ SILENT   = ("The lens did not move, so nothing was learned. If the picture is sh
 
 
 def _close(said: float) -> float:
-    """1000 / what the lens says, 0 at infinity.  The lens moves evenly with this."""
+    """1000 / what the lens says, 0 at infinity.  The lens moves fairly evenly with this."""
     return 1000.0 / said
 
 
@@ -106,7 +105,7 @@ class LensMap:
             c = [c for c, _ in same]
             self._table.append((sum(c) / len(c), u))
         if len(self._table) > 2 and u <= 0:
-            # From 8 m on it says "Inf" and moves on.  Where it is there really, its line tells.
+            # From some 100 m on it says "Inf" and moves on.  Where that begins, its line tells.
             c1, u1 = self._table[-2]
             c0, u0 = next((x for x in self._table[-3::-1] if x[1] > u1 + 2), self._table[0])
             self._table[-1] = (min(1.0, max(c[0], c1 + u1 * (c1 - c0) / (u0 - u1))), 0.0)
@@ -128,8 +127,8 @@ class LensMap:
 
 
 def _there(says: float, sent: float) -> bool:
-    """Is a lens that says this where it was sent?  Both as 1000 / what it says.  From 6 m on it
-    knows only 2053, 2294, 2520 and then Inf, so there they need not be alike."""
+    """Is a lens that says this where it was sent?  Both as 1000 / what it says.  From 6 m on a
+    single step of the lens changes its number by hundreds, so there they need not be alike."""
     return abs(says - sent) <= 0.1 * max(sent, 1.0) or max(says, sent) < 0.5
 
 
@@ -200,7 +199,10 @@ class Mapping:
 
 # ---- what the camera means by it --------------------------------------------------------
 
-DOT = 0.015             # mm on the sensor: a point of the picture may get this big
+DOT  = 0.015            # mm on the sensor: a point of the picture may get this big
+UNIT = 3.048            # mm: the camera's numbers are hundredths of a foot, whatever it writes behind
+LAST = 40000            # and farther than this it says "Inf": 39009 was heard
+LENS = 90.0             # mm from the head to the lens, about: what blurs a picture counts from there
 
 
 def sharp(zoom: Optional[float], f: Optional[float]) -> float:
@@ -208,30 +210,47 @@ def sharp(zoom: Optional[float], f: Optional[float]) -> float:
     return 1000 * DOT * (f or 2.8) / (zoom or 25.0) ** 2
 
 
+def by_af(zoom: Optional[float], f: Optional[float]) -> float:
+    """How far out Auto Focus may leave it, dioptres.  Six times at one place, zoomed in, the lens
+    said 261 264 274 283 265 264 (2026-12-30): that is as much as what is still sharp."""
+    return 1.1 * sharp(zoom, f) + 0.003
+
+
+@dataclass
+class Spot:
+    """A subject, seen from somewhere on the rail."""
+    distance: float                      # from the head to it, mm
+    subject:  tuple                      # which one: where it is, mm
+    rail:     float                      # where on the rail, mm, counted as the subject's x is
+    zoom:     Optional[float]
+    f:        Optional[float]
+
+
 @dataclass
 class Press:
-    """An Auto Focus that came to rest with the camera on a subject."""
+    """An Auto Focus that came to rest with the camera on a subject.  It has all that a Spot has."""
     lens:     str
     zoom:     Optional[float]
     f:        Optional[float]
     said:     float                      # what the lens said then
-    rail:     float                      # where on the rail, mm, counted as the subject's x is
-    subject:  tuple = ()                 # which one: where it is, mm
-    distance: float = 0.0                # from the head to it, mm
+    rail:     float
+    subject:  tuple = ()
+    distance: float = 0.0
     when:     str = ""
+    sure:     bool = False               # somebody said that it is right, although it looks odd
     # As long as the app runs: the subject's button, and where the camera was aimed, in
     # degrees as the mount counts them, and in which of its counts.
     slot:     Optional[int] = None
     aim:      Optional[tuple] = None
     count:    int = 0
 
-    def good_to(self) -> float:
-        """How far out Auto Focus may have left it, dioptres."""
-        return 0.35 * sharp(self.zoom, self.f) + 0.004
+    def same_place(self, p: "Press") -> bool:
+        return (self.lens == p.lens and tuple(self.subject) == tuple(p.subject)
+                and abs(self.rail - p.rail) < 30 and _alike(self.zoom, p.zoom))
 
 
 def _inverse(m: list) -> list:
-    """Of a matrix that is 1 and something more, so it has one, and the order does not matter."""
+    """Of a matrix that has one, in whatever order it is worked out."""
     n = len(m)
     a = [row[:] + [float(i == j) for j in range(n)] for i, row in enumerate(m)]
     for i in range(n):
@@ -243,94 +262,135 @@ def _inverse(m: list) -> list:
 
 
 class Scale:
-    """From how far away something is to what the lens has to say, by the focus presses:
+    """From how far away something is to what the lens has to say, by the focus presses.
 
-        distance from the head + the subject's own  =  ahead + unit x what the lens says
+    THE RULE    distance from the head  =  ahead + 3.048 mm x what the lens says
 
-    How long the lens's unit is, and how far ahead of the head it counts from, is the same
-    for every subject.  A subject's own is what its distance is out by: it is only as good as
-    its aims were, and Auto Focus may have taken the front of what the aims were at.
+    is the same for every subject.  Only where the lens counts from has to be found.  One press
+    is enough for that, and roughly it is known without any.
 
-    All of them are roughly known without a single press, and each press narrows them down as
-    far as it is good for.  So one press is of use, and so are ten."""
+    THE PRESSES know better, each for its own subject: where somebody has focused on it, the lens
+    goes back to what it said then.  Whoever pressed saw the picture and was content with it, so
+    it was out by no more than what is still sharp.  Zoomed in that is next to nothing, and the
+    press decides; zoomed out it is more than the rule may be out, and the rule does.  And a press
+    holds less and less the farther round the subject the camera goes, since it sees another side
+    of it by then.
 
-    UNIT, AHEAD = 3.048, 120.0                              # mm
-    FARTHEST = 2520                                         # the last number before "Inf"
-    OUT = (0.15 * UNIT, 40.0, 25.0)                         # by so much may they be out, at first
+    THE ODD ONES.  On the bench thirteen presses zoomed in made "ahead" 199 to 268 mm, but for two:
+    from the far end Auto Focus had come to rest 20 and 26 cm in front of two subjects, on
+    something else.  The trial took them for a little wrong, as they all are, and by the last
+    slide every subject was out of focus.  A press that is out by so much counts for nothing, if
+    two others speak against it; unless somebody says that it is right (sure), and then it counts
+    for its own subject only."""
+
+    AHEAD, OUT = 200.0, 100.0       # mm: the bench's lens, and by how much another one may differ
+    DEPTH = 25.0                    # mm: so far may a subject be from where its aims say, or its sharp side
+    RULE  = 0.02                    # dioptres: and so far out the rule itself
+    SEEN  = 0.6                     # of what is still sharp: so far out may a press be that looked right
+    ROUND = 40.0                    # degrees round the subject: by then a press holds only a third
+    ODD   = 3.5                     # times as far out as is likely
 
     def __init__(self, presses: list[Press]) -> None:
-        self._own = {}                                      # subject -> its place in _x
-        for p in presses:
-            self._own.setdefault(tuple(p.subject), len(self._own))
-        n = len(self._own) + 2
-        # Every subject's own, then the unit, then how far ahead, as shares of OUT.  Subjects
-        # have nothing to do with each other, so with these two last most of the sums are of
-        # noughts: this runs where the sticks are read, and old subjects stay in the file.
-        self._x = [0.0] * n
-        self._doubt = [[float(i == j) for j in range(n)] for i in range(n)]
-        self.left: list[float] = []                         # what each press is still out by
-        for _ in range(10 if presses else 0):
-            h = [[float(i == j) for j in range(n)] for i in range(n)]
-            g = self._x[:]
-            self.left = []
+        self.ahead, self._unsure = self.AHEAD, self.OUT     # mm, and by how much it may be out
+        # All of them count at first, and then the less the farther out they still are.
+        for strict in ((0.25, 0.5) + (1.0,) * 12 if presses else ()):
+            h, g = 1 / self.OUT ** 2, (self.ahead - self.AHEAD) / self.OUT ** 2
             for p in presses:
-                row, miss = self._row(p.distance, p.said, tuple(p.subject))
-                self.left.append(miss)
-                off = miss / p.good_to()
-                # One that goes with none of the others was focused on something else.
-                weight = 1 / (1 + (off / 3) ** 2) / p.good_to() ** 2
-                for i, a in row.items():
-                    g[i] += weight * a * miss
-                    for j, b in row.items():
-                        h[i][j] += weight * a * b
-            self._doubt = _inverse(h)
-            self._x = [x - sum(d * y for d, y in zip(line, g))
-                       for x, line in zip(self._x, self._doubt)]
-            self._x[-2] = max(self._x[-2], -4.0)            # never a unit of nought or less
+                off, good = self.off(p), self._likely(p)
+                weight = max(0.0, 1 - (strict * off / good / 6) ** 2) ** 2 / good ** 2
+                slope = -self._dioptres(p.said) ** 2 / 1000
+                h += weight * slope ** 2
+                g += weight * slope * off
+            self.ahead -= max(-60.0, min(60.0, g / h))
+            self._unsure = 1 / math.sqrt(h)
+        # Out by too much, and that is not what somebody said is right near there either.
+        self._near: dict = {}
+        self._used = [p for p in presses if p.sure]
+        out = {id(p) for p in presses if self.ODD * self._likely(p) < min(
+            abs(self.off(p)), abs(self.off(p) - self._by_presses(p)[1]))}
+        # When two contradict each other, nobody knows which of them is wrong.
+        self._odd = out if len(presses) - len(out) >= 2 else set()
+        self._used, self._near = [p for p in presses if id(p) not in self._odd], {}
 
-    @property
-    def unit(self) -> float:
-        return self.UNIT + self.OUT[0] * self._x[-2]
+    def _dioptres(self, said: float) -> float:
+        """Where the lens is focused when it says that."""
+        return 1000 / max(50.0, self.ahead + UNIT * said - LENS)
 
-    @property
-    def ahead(self) -> float:
-        return self.AHEAD + self.OUT[1] * self._x[-1]
+    def off(self, p: Press) -> float:
+        """How far that press is off the rule, dioptres; more than 0: it is nearer."""
+        return self._dioptres(p.said) - 1000 / max(50.0, p.distance - LENS)
 
-    def own(self, subject: tuple) -> float:
-        at = self._own.get(tuple(subject))
-        return 0.0 if at is None else self.OUT[2] * self._x[at]
+    def _likely(self, p: Press) -> float:
+        """And how far it may well be."""
+        return math.hypot(by_af(p.zoom, p.f), self._by_rule(p))
 
-    def _row(self, distance: float, said: float, subject: tuple) -> tuple[dict, float]:
-        """How far the lens is off that distance when it says that, in dioptres, and how that
-        changes with those of _x that it goes by."""
-        n, away = len(self._x), max(1.0, distance + self.own(subject))
-        if math.isinf(said):                                # that far, or anything beyond it
-            said = self.FARTHEST
-            if away > self.ahead + self.unit * said:
-                return {}, 0.0
-        lens  = max(1.0, self.ahead + self.unit * said)
-        slope = 1000 / lens ** 2
-        row   = {n - 2: -slope * said * self.OUT[0], n - 1: -slope * self.OUT[1]}
-        at = self._own.get(tuple(subject))
-        if at is not None:
-            row[at] = 1000 / away ** 2 * self.OUT[2]
-        return row, 1000 / lens - 1000 / away
+    def _by_rule(self, at, ahead: float = 0.0) -> float:
+        """How far out the rule may be there, dioptres, if "ahead" may be out by so many mm."""
+        return math.hypot(math.hypot(self.DEPTH, ahead) * 1000 / max(50.0, at.distance - LENS) ** 2,
+                          self.RULE)
 
-    def says(self, distance: float, subject: tuple) -> float:
-        """What the lens has to say for something that far from the head to be sharp."""
-        return max(1.0, (distance + self.own(subject) - self.ahead) / self.unit)
+    def _doubted(self, p: Press) -> float:
+        """How far out may that press be, against the rule there?  At 0 only the press counts."""
+        return 0.0 if p.sure else (self.SEEN * sharp(p.zoom, p.f) / self._by_rule(p, self._unsure)) ** 2
 
-    def out(self, distance: float, said: float, subject: tuple) -> float:
+    def odd(self, p: Press) -> bool:
+        """Is it out by too much to go by it?"""
+        return id(p) in self._odd
+
+    def _by_presses(self, at) -> tuple[float, float]:
+        """How well the presses know this spot, 0 to 1, and what they make of the rule there."""
+        key = tuple(at.subject), at.zoom
+        if key not in self._near:
+            mine = [(p, _alike_zoom(p.zoom, at.zoom)) for p in self._used if tuple(p.subject) == key[0]]
+            mine = [(p, like) for p, like in mine if like > 0.01]
+            # The millionth: of two sure ones at one place, at zooms alike this one, each counts half.
+            self._near[key] = [(p, self.off(p)) for p, _ in mine], _inverse(
+                [[_round(p, q, self.ROUND) + (1 / like - 1 + self._doubted(p) + 1e-6 if p is q else 0.0)
+                  for q, _ in mine] for p, like in mine])
+        mine, inverse = self._near[key]
+        near = [_round(at, p, self.ROUND) for p, _ in mine]
+        share = [sum(a * b for a, b in zip(line, near)) for line in inverse]
+        return (min(1.0, sum(a * b for a, b in zip(share, near))),
+                sum(a * off for a, (_, off) in zip(share, mine)))
+
+    def _wanted(self, at) -> float:
+        """Where the lens has to be focused, dioptres."""
+        return max(0.0, 1000 / max(50.0, at.distance - LENS) + self._by_presses(at)[1])
+
+    def close(self, at) -> float:
+        """1000 / what the lens has to say for this to be sharp."""
+        d = self._wanted(at)
+        said = (LENS + 1000 / d - self.ahead) / UNIT if d else math.inf
+        return 0.0 if said > LAST else _close(max(1.0, said))
+
+    def says(self, at) -> float:
+        c = self.close(at)
+        return 1000 / c if c else math.inf
+
+    def out(self, at, said: float) -> float:
         """How far a lens that says that is off the subject, dioptres; more than 0: too near."""
-        return self._row(distance, said, subject)[1]
+        return self._dioptres(said) - self._wanted(at)
 
-    def doubt(self, distance: float, subject: tuple) -> float:
-        """How far says() itself may be out there, dioptres."""
-        row, _ = self._row(distance, self.says(distance, subject), subject)
-        var = sum(a * b * self._doubt[i][j] for i, a in row.items() for j, b in row.items())
-        if tuple(subject) not in self._own:
-            var += (1000 / max(1.0, distance) ** 2 * self.OUT[2]) ** 2
-        return math.sqrt(max(0.0, var))
+    def doubt(self, at) -> float:
+        """How far close() itself may be out there, dioptres."""
+        known = self._by_presses(at)[0]
+        return math.sqrt((1 - known) * self._by_rule(at, self._unsure) ** 2
+                         + known * by_af(at.zoom, at.f) ** 2)
+
+
+def _round(a, b, degrees: float) -> float:
+    """How much alike a subject is from two places: 1 from the same one, and less the farther
+    round it the camera has gone.  No bumps: between two presses it is between what they say."""
+    x, y, z = a.subject
+    one, two = (math.degrees(math.atan2(x - at.rail, math.hypot(y, z))) for at in (a, b))
+    return math.exp(-abs(one - two) / degrees)
+
+
+def _alike_zoom(a: Optional[float], b: Optional[float]) -> float:
+    """1 at the same zoom, and nothing from a quarter more or less on."""
+    if not a or not b:
+        return float(a == b)
+    return 1 - _ease((abs(math.log(a / b)) - 0.05) / 0.2)
 
 
 # ---- along a move -----------------------------------------------------------------------
@@ -412,7 +472,8 @@ class Shown:
     mapping:  Optional[float]                       # how far it is, 0 to 1, or None
     can_map:  bool
     subjects: list                                  # (name, what is known of its focus)
-    press:    str                                   # what came of the last Auto Focus
+    press:    str                                   # what came of the last Auto Focus,
+    odd:      bool                                  # and is it one that the trial does not go by?
     can_follow: bool
     now:      str
     trouble:  str
@@ -433,6 +494,7 @@ class FocusOf:
         self.stop_map = ""                          # why it is to stop, if it is
         self.trouble = ""
         self.press_said = ""
+        self._doubtful: Optional[Press] = None      # the last press, if it was odd
         self._map_said = ""
         self._scale: Optional[Scale] = None
         st = mounts.state(mount_id)
@@ -537,6 +599,10 @@ class FocusOf:
     def _rail(self, pos: PositionPayload) -> float:
         """Where the mount is on the rail, as a subject's x counts."""
         return -pos.slider_mm if self._state().last_config_report.slider_invert else pos.slider_mm
+
+    def _spot(self, slot: int, rail: float) -> Spot:
+        s = self._subject(slot)
+        return Spot(self._look(rail, s)[0], self._key(s), rail, self.zoom, self.f)
 
     def _look(self, rail: float, s) -> tuple[float, float, float]:
         """From there to the subject: how far, mm, and the pan and tilt to it."""
@@ -668,11 +734,10 @@ class FocusOf:
                                for c, s in sorted(m.said.items())))
         if by_hand or not m.done or self._no_camera():
             return
-        # And back to where the focus was.
-        if self._before is not None and made is not None:
-            self._send(made.command(_close(self._before)))
-        elif self._before is not None and self._maps():
-            self._send(self.command(_close(self._before)))
+        # And back to where the focus was, if it is known where that is at this zoom.
+        maps = [x for x in self._maps() + [made] if x is not None and _alike(x.zoom, self.zoom)]
+        if self._before is not None and maps:
+            self._send(maps[0].command(_close(self._before)))
         else:
             self._mm.send_cam_autofocus(self.id)
 
@@ -741,24 +806,52 @@ class FocusOf:
         """That press was on this subject."""
         p.slot, p.subject, p.distance = slot, self._key(s), self._look(p.rail, s)[0]
         scale = self.scale()
-        out, doubt = scale.out(p.distance, p.said, p.subject), scale.doubt(p.distance, p.subject)
-        thought = scale.says(p.distance, p.subject)
-        self.presses = [x for x in self.presses if not (
-            x.lens == p.lens and tuple(x.subject) == p.subject and abs(x.rail - p.rail) < 30
-            and _alike(x.zoom, p.zoom))][1 - KEPT:] + [p]
+        thought, out, doubt = scale.says(p), scale.out(p, p.said), scale.doubt(p)
+        self.presses = self.presses[1 - KEPT:] + [p]
         self._scale = None
-        self._keep()
-        scale = self.scale()
-        self.press_said = f"Focus learned for {s.name}, {p.distance / 10:.0f} cm away."
+        self._tidy(p)
         log.info("FOCUS cam%d Auto Focus: the lens says %g (was %s) on '%s', %.0f mm from the "
                  "head, at %.1f mm on the rail, %s.  The trial would have had %.0f: %+.3f dioptres "
                  "off, it was sure to %.3f, and %.3f is still sharp", self.id, p.said, was, s.name,
                  p.distance, p.rail, self._lens_words(p), thought, out, doubt, sharp(p.zoom, p.f))
+        scale = self.scale()
+        self._doubtful = p if scale.odd(p) else None
+        if self._doubtful:
+            by = (LENS + 1000 / max(0.01, scale._wanted(p)) - scale.ahead - UNIT * p.said) / 10
+            self.press_said = "Auto Focus landed %s %s, so the trial does not go by it." % (
+                f"{abs(by):.0f} cm {'in front of' if by > 0 else 'behind'}" if abs(by) < 1000
+                else "far behind", s.name)
+            log.warning("FOCUS cam%d THAT PRESS IS ODD: %s", self.id, self.press_said)
+        else:
+            self.press_said = f"Focus learned for {s.name}, {p.distance / 10:.0f} cm away."
         log.info("FOCUS cam%d scale: distance = %.0f mm + %.3f mm x what the lens says, from %d "
-                 "presses; %s; left over, dioptres: %s", self.id, scale.ahead, scale.unit,
-                 len(scale.left), ", ".join(f"{x.name} {scale.own(self._key(x)):+.0f} mm"
-                                            for x in self._state().subjects if self._key(x)),
-                 " ".join(f"{x:+.3f}" for x in scale.left))
+                 "presses; off that, dioptres: %s", self.id, scale.ahead, UNIT, len(self.presses),
+                 " ".join(f"{scale.off(x):+.3f}{' (odd)' if scale.odd(x) else ''}"
+                          for x in self.presses if x.lens == p.lens))
+
+    def _tidy(self, p: Press) -> None:
+        """Of several presses at one place the newest counts.  But an odd one does not take the
+        place of one that was right."""
+        odd = self.scale().odd
+        gone = [x for x in self.presses if x is not p and x.same_place(p) and (odd(x) or not odd(p))]
+        self.presses = [x for x in self.presses if not any(x is g for g in gone)]
+        fine, self._scale = not odd(p), None
+        if fine and any(x.sure for x in gone) and self.scale().odd(p):
+            p.sure, self._scale = True, None        # it found again what somebody said is right
+        self._keep()
+
+    def use_it(self) -> None:
+        """The last press looked odd, and somebody says that it is right."""
+        p, self._doubtful = self._doubtful, None
+        if p is None or not any(x is p for x in self.presses):
+            return
+        p.sure = True
+        self._scale = None
+        self._tidy(p)
+        s = self._subject(p.slot)
+        self.press_said = f"Focus learned for {s.name if s else 'that subject'}, as Auto Focus found it."
+        log.info("FOCUS cam%d the odd press, %g at %.1f mm on the rail, is right all the same: somebody "
+                 "said so", self.id, p.said, p.rail)
 
     def _settle(self, now: float) -> None:
         """A subject was taught, or taught again with a third aim, or it has only now become
@@ -894,9 +987,7 @@ class FocusOf:
 
     def _turn_to(self, now: float, m: _Move, slot: int, where: tuple) -> None:
         """The head is on its way to this subject from here on, and the focus with it."""
-        s, key = self._subject(slot), self._key(self._subject(slot))
-        away = self._look(where[1], s)[0]
-        doubt = self.scale().doubt(away, key)
+        s, spot = self._subject(slot), self._spot(slot, where[1])
         # From the subject before, which the slider still changes, or from where the lens is.
         m.turn = _Turn(now, None if m.unknown or m.turn else m.slot,
                        m.close if m.close is not None else self.said and _close(self.said),
@@ -908,8 +999,8 @@ class FocusOf:
         if m.unknown:
             m.close = m.command = None              # wherever the lens is taken meanwhile
         log.info("FOCUS cam%d on '%s', %.0f mm from the head: %s, sure to %.3f dioptres, %.3f is "
-                 "still sharp%s", self.id, s.name, away,
-                 f"the lens has to say {self.scale().says(away, key):.0f}", doubt,
+                 "still sharp%s", self.id, s.name, spot.distance,
+                 f"the lens has to say {self.scale().says(spot):.0f}", self.scale().doubt(spot),
                  sharp(self.zoom, self.f),
                  ": NOT KNOWN WELL ENOUGH, the lens is left alone" if m.unknown else "")
         m.slot = slot
@@ -919,26 +1010,25 @@ class FocusOf:
         the lens as it is?  Yes if the trial is sure enough; or if it was the trial that left it
         there, for then what it does not know is in the picture already; or if the lens is out
         by more than the trial may be."""
-        s = self._subject(slot)
-        key, away = self._key(s), self._look(rail, s)[0]
-        doubt = self.scale().doubt(away, key)
-        if doubt <= sharp(self.zoom, self.f) or self.said is None:
+        spot, scale = self._spot(slot, rail), self.scale()
+        if self._known(spot) or self.said is None:
             return True
         if self._left is not None and _there(_close(self.said), self._left):
             return True
-        return abs(self.scale().out(away, self.said, key)) > 2 * doubt
+        return abs(scale.out(spot, self.said)) > 2 * scale.doubt(spot)
+
+    def _known(self, spot: Spot) -> bool:
+        """Is it known there about as well as Auto Focus would find it?"""
+        return self.scale().doubt(spot) <= 1.3 * by_af(spot.zoom, spot.f)
 
     def _aim_for(self, now: float, m: _Move, pos: PositionPayload, rail: float) -> float:
         """Where the lens has to be, as 1000 / what it says."""
         def of(slot) -> float:
-            s = self._subject(slot)
-            return _close(self.scale().says(self._look(rail, s)[0], self._key(s)))
+            return self.scale().close(self._spot(slot, rail))
         close, t = of(m.slot), m.turn
         if t is None:
             return close
         before = of(t.slot) if self._subject(t.slot) else t.close
-        if before == 0.0:                           # it says "Inf": from 8 m on, wherever that is
-            before = min(close, _close(Scale.FARTHEST))
         t.done = max(t.done, min(_ease((now - t.t + 0.1) / EASE_S),
                                  self._turned(now, m.slot, t, pos, rail)))
         if t.done > 0.995 or before is None:
@@ -1017,6 +1107,7 @@ class FocusOf:
                 by_hand = words
                 # A slider puts the focus anywhere; Auto Focus puts it on what it sees.
                 self._pressed = _Pressed(t, self.said) if what == "autofocus" else None
+                self._doubtful = None
                 if self._pressed:
                     self.press_said, self._asked = "Auto Focus…", now
                     self._mm.ask_position(self.id)
@@ -1054,17 +1145,18 @@ class FocusOf:
         m = self._move
         subjects = []
         pos = st.position if st.last_config_report is not None else None
-        for s in st.subjects:
+        for slot, s in enumerate(st.subjects):
             key = self._key(s)
             if key is None:
                 continue
-            n = sum(p.lens == self.lens and tuple(p.subject) == key for p in self.presses)
+            n = sum(p.lens == self.lens and tuple(p.subject) == key and not self.scale().odd(p)
+                    for p in self.presses)
             words = f"Auto Focus at {n} place{'s' * (n > 1)}" if n else "no Auto Focus yet"
             if pos is not None:
-                away = self._look(self._rail(pos), s)[0]
-                if self.scale().doubt(away, key) > sharp(self.zoom, self.f):
+                spot = self._spot(slot, self._rail(pos))
+                if not self._known(spot):
                     words += ", needs one here too" if n else ", needs one at this zoom"
-                words = f"{away / 10:.0f} cm away  ·  {words}"
+                words = f"{spot.distance / 10:.0f} cm away  ·  {words}"
             subjects.append((s.name, words))
         s = self._subject(m.slot) if m else None
         if missing:
@@ -1085,6 +1177,7 @@ class FocusOf:
         return Shown(missing, missing or self._lens_words(), told,
                      min(0.99, self.mapping.done / ABOUT) if self.mapping else None,
                      not missing and self.mapping is None and m is None, subjects, self.press_said,
+                     self._doubtful is not None,
                      bool(maps) and self.mapping is None, now, self.trouble)
 
 

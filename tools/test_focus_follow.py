@@ -6,11 +6,12 @@ the camera."  It can: pc_app/comms/focus_follow.py, opened in Camera Control > F
 
 Everything here runs through the app's own mount manager, against a simulated bench: a slider
 with a head on it, the camera's Bluetooth queue, and a lens that behaves as the bench's 12-40 mm
-did when the operator moved the Focus slider that day (dead in the nearest quarter, at infinity
-from 75.6 %, the same place from either side, and it says where it is about once a second, only
-when that has changed).  The simulated lens counts its distances otherwise than the app
-expects, Auto Focus is a little out every time, and the subjects are not quite where their aims
-say: the app has to find its way through that as it does on the real one.
+did when the operator tried the trial that evening.  Zoomed in it moves over quite another part
+of its travel than zoomed out; it is where it was sent 0.8 s after the command, as it says
+itself; Auto Focus comes to rest somewhere else each time, by as much as is still sharp; and
+seen from another side a subject's sharp side is a little nearer or farther.  The simulated lens
+counts its distances otherwise than the app expects, and the subjects are not quite where their
+aims say: the app has to find its way through that as it does on the real one.
 
 WHAT THIS TEST IS PROTECTING.
 
@@ -19,8 +20,12 @@ WHAT THIS TEST IS PROTECTING.
                          One that does not move is found out in seconds, one that says nothing
                          too; a report that got lost does no harm; and it ends at once when
                          somebody focuses or zooms, at an E-STOP, and when the camera goes
-  what the camera means  learned from Auto Focus on subjects, better with every press; one that
-                         was focused on something else does not spoil it
+  what the camera means  learned from Auto Focus on subjects: the lens goes back to exactly what it
+                         said there, and presses on other subjects do not touch that.  In the
+                         operator's first try they did: two that had come to rest 20 cm in front of
+                         their subjects bent the focus of all of them
+  an odd press           is recognised by that, the window says so, and nothing goes by it; unless
+                         somebody says that it was right, and then only for its subject from there
   a press                belongs to the subject the camera is on, and to none when it is not; one
                          made while a subject is being taught belongs to that subject; one with
                          the mount moving counts for nothing
@@ -66,7 +71,7 @@ app = QApplication([])
 import comms.focus_follow as ff                                 # noqa: E402
 import comms.mount_manager as mount_manager                     # noqa: E402
 from comms.protocol import (Cmd, MountFlag, MountState,         # noqa: E402
-                            bmd_command, build_packet, decode_cam_status, parse_packet)
+                            build_packet, decode_cam_status, parse_packet)
 
 HOME = pathlib.Path(tempfile.mkdtemp(prefix="focus-"))
 ff.FILE = HOME / "nobody.json"                                  # never this PC's own
@@ -99,33 +104,72 @@ def said(start, since=0):
 
 # ---- the lens and the camera --------------------------------------------------------------
 class Lens:
-    """The Olympus 12-40 mm on the Pocket 4K, as it was seen to behave."""
+    """The Olympus 12-40 mm on the Pocket 4K, as it was seen to behave on 2026-12-30."""
 
-    NEAR, FROM, TO = 1000 / 40, 0.385, 0.7565       # 1000 / its nearest; where it begins and ends to move
+    NEAR, STEPS = 1000 / 40, 1400                   # 1000 / its nearest; and its motor has steps, about so many
+    # Where on its travel it is at infinity, and how 1000 / its number goes from there: the
+    # bench's own two maps, at 12 and at 40 mm.
+    WIDE, TELE = (0.754, 94.0, -110.0, 60.0), (0.938, 48.0, -31.0, 11.5)
+    _tables: dict = {}
 
-    def __init__(self, unit=3.2, ahead=105.0, alive=True, talks=True):
-        self.unit, self.ahead = unit, ahead         # what its numbers really are, in mm from the head
-        self.at = self.goal = 0.66
+    def __init__(self, unit=3.1, ahead=215.0, by_zoom=15.0, alive=True, talks=True):
+        self.unit, self.at_middle, self.by_zoom = unit, ahead, by_zoom  # what its numbers really are, in mm from
+        self.at = self.goal = 0.66                                      # the head: that changes with the zoom
         self.alive, self.talks = alive, talks       # does it move, and does it say where it is?
         self.zoom, self.f = 12, 2.8
 
+    def tele(self):
+        return max(0.0, min(1.0, math.log(self.zoom / 12) / math.log(40 / 12)))
+
+    @property
+    def ahead(self):
+        return self.at_middle + self.by_zoom * (2 * self.tele() - 1)
+
+    def table(self):
+        """1000 / its number at each step of its motor, at this zoom."""
+        if self.zoom not in self._tables:
+            def place(u, end, a, b, c):             # how far from infinity it is u
+                x = [0.0, 0.9]
+                for _ in range(30):
+                    m = sum(x) / 2
+                    x[m * (a + b * m + c * m * m) > u] = m
+                return end - x[0]
+            t, n = self.tele(), 1000
+            us = [self.NEAR * i / n for i in range(n + 1)]
+            # Zoomed to somewhere between the two it is not quite between them either.
+            at = [(1 - t) * place(u, *self.WIDE) + t * place(u, *self.TELE) + 0.02 * t * (1 - t) * u / self.NEAR
+                  for u in us]
+            i, out = n, []
+            for step in range(self.STEPS + 1):
+                c = step / self.STEPS
+                while i > 0 and at[i - 1] <= c:
+                    i -= 1
+                out.append(self.NEAR if i == n and c < at[n] else 0.0 if i == 0 else
+                           us[i] + (us[i - 1] - us[i]) * (c - at[i]) / (at[i - 1] - at[i]) if i < n else us[n])
+            self._tables[self.zoom] = out
+        return self._tables[self.zoom]
+
     def close(self):
-        """1000 / the number it is at.  Its motor has steps, about 1400 of them."""
-        at = round(self.at * 1400) / 1400
-        return self.NEAR * min(1.0, max(0.0, (self.TO - at) / (self.TO - self.FROM)))
+        """1000 / the number it is at."""
+        return self.table()[round(max(0.0, min(1.0, self.at)) * self.STEPS)]
 
     def words(self):
         c = self.close()
-        return "Inf" if c < 1000 / 2600 else f"{1000 / c:.0f}mm"
+        return "Inf" if c < 1000 / 40000 else f"{1000 / c:.0f}mm"
 
     def dioptres(self):
-        """How far away it is really focused, counted from the head: also where it says "Inf"."""
+        """Where it is really focused, counted from the lens: also where it says "Inf"."""
         c = self.close()
-        return 1000 / (self.ahead + self.unit * 1000 / c) if c else 0.0
+        return 1000 / (self.ahead + self.unit * 1000 / c - ff.LENS) if c else 0.0
+
+    def says_for(self, mm):
+        """What it has to say for something so far from the head to be sharp."""
+        return (mm - self.ahead) / self.unit
 
     def place_for(self, mm):
-        """Where its motor has to be for something so far from the head."""
-        return self.TO - (self.TO - self.FROM) * min(1.0, 1000 * self.unit / (mm - self.ahead) / self.NEAR)
+        """And where its motor has to be."""
+        u, t = 1000 / max(1.0, self.says_for(mm)), self.table()
+        return next((i for i, x in enumerate(t) if x <= u), self.STEPS) / self.STEPS
 
     def run(self, dt):
         if self.alive:
@@ -146,13 +190,15 @@ class World:
     all: list = []
 
     def __init__(self, seed=1, zoom=12, f=2.8, invert=True, ref=(-62.61, -9.2), tilt=0.0, file=None,
-                 mid=1, slider=640.0, af=0.3, ref_heard=True, turned=False, last=None, **lens):
+                 mid=1, slider=640.0, af=1.0, depth=15.0, ref_heard=True, turned=False,
+                 last=None, **lens):
         World.all.append(self)
         self.rnd = random.Random(seed)
         self.mid = mid
         self.lens = Lens(**lens)
         self.lens.zoom, self.lens.f = zoom, f
-        self.af = af                                            # Auto Focus is out by this much of what is sharp
+        self.af = af                                            # Auto Focus is out by this much of what is sharp,
+        self.depth = depth                                      # and a subject so much nearer from some sides, mm
         self._n = itertools.count()
         self.due = []                                           # (when, n, what)
         self.air = {"up": 0.0, "down": 0.0}
@@ -176,7 +222,7 @@ class World:
         # ---- the camera's Bluetooth: one command at a time, the newest of each kind waits
         self.waiting, self.busy_until = {}, 0.0
         self.hunt = []
-        self.told, self.told_t, self.look_t = None, -9.0, clock.t
+        self.told, self.look_t = None, clock.t
         self.asleep = 0.0                                       # until then the lens does not move
         self.cached = {}
         # The app has just started, and hears this last: it comes once in 12.3 s, and got lost once.
@@ -294,10 +340,16 @@ class World:
         return slot != 0xFF and self.subjects[slot] is not None
 
     def away(self, slot):
-        """How far the subject really is from the head, mm."""
+        """How far the subject really is from the head, mm: that side of it that it shows there."""
         _, x, y, z, out, _ = self.subjects[slot]
         up = math.radians(self.up)
-        return math.dist((x, y, z), (self.x() * math.cos(up), self.x() * math.sin(up), 0)) + out
+        side = self.depth * math.sin(2 * math.atan2(x - self.x(), math.hypot(y, z)) + slot)
+        return math.dist((x, y, z), (self.x() * math.cos(up), self.x() * math.sin(up), 0)) + out + side
+
+    def out(self, slot, said):
+        """How far out the subject is when the lens says that, dioptres."""
+        return (1000 / (self.lens.ahead + self.lens.unit * said - ff.LENS)
+                - 1000 / (self.away(slot) - ff.LENS))
 
     def aim(self, slot, near=None):
         _, x, y, z, _, fix = self.subjects[slot]
@@ -425,22 +477,22 @@ class World:
         if self.waiting and t >= self.busy_until and self.cam:
             what = next(iter(self.waiting))
             value = self.waiting.pop(what)
-            self.busy_until = t + self.rnd.uniform(0.2, 0.47)
+            self.busy_until = t + self.rnd.uniform(0.33, 0.47)          # 25 in ten seconds
             self.later(self.rnd.uniform(0.03, 0.15), lambda: self.lens_told(what, value))
         while self.hunt and self.hunt[0][0] <= t:
             self.lens.goal = self.hunt.pop(0)[1]
         if t >= self.asleep:
             self.lens.run(self.DT)
-        # It looks at its lens twice a second, and says so once a second at most.
+        # It looks at its lens every 0.4 s, and says so then or the next time.
         if t >= self.look_t and self.lens.talks:
-            self.look_t = t + 0.5
+            self.look_t = t + self.rnd.choice((0.4, 0.8, 0.8))
             words = self.lens.words()
-            if words != self.told and t - self.told_t >= 0.95 and self.cam:
-                self.told, self.told_t = words, t
+            if words != self.told and self.cam:
+                self.told = words
                 if self.lose:
                     self.lose -= 1
                 else:
-                    self.later(self.rnd.uniform(0.1, 0.25), lambda: self.camera(12, 12, words.encode()))
+                    self.later(self.rnd.uniform(0.15, 0.3), lambda: self.camera(12, 12, words.encode()))
             elif self.rnd.random() < 0.3 and self.cached:       # the mount repeats what it was told last
                 self.camera(*(k := self.rnd.choice(list(self.cached))), self.cached[k])
 
@@ -451,8 +503,8 @@ class World:
         slot = self.subject
         far = self.sees if self.sees else self.away(slot) if self.there(slot) else 3000.0
         blur = self.af * ff.sharp(self.lens.zoom, self.lens.f)
-        d = 1000 / far + max(-2.0, min(2.0, self.rnd.gauss(0, 1))) * blur
-        goal = self.lens.place_for(1000 / max(0.05, d))
+        d = 1000 / (far - ff.LENS) + max(-2.0, min(2.0, self.rnd.gauss(0, 1))) * blur
+        goal = self.lens.place_for(ff.LENS + 1000 / max(0.01, d))
         self.hunt = [(clock.t + 0.1, goal + 0.03), (clock.t + 0.8, goal - 0.02), (clock.t + 1.2, goal)]
 
     sees = None                                                 # what Auto Focus has in front of it, mm
@@ -475,8 +527,8 @@ class World:
                 self.trigger = clock.t + 0.1
                 self.trial.tick()
             if self.there(self.subject):
-                b = 1000 / self.away(self.subject)
-                a = 1000 / self.away(self.was) if self.there(self.was) else b
+                b = 1000 / (self.away(self.subject) - ff.LENS)
+                a = 1000 / (self.away(self.was) - ff.LENS) if self.there(self.was) else b
                 self.log.append((clock.t, self.rail, self.lens.dioptres(), a + (b - a) * self.done))
             if until and until():
                 return
@@ -567,16 +619,20 @@ def words():
     print("   distance, lens and focal length read, nonsense left out   OK")
 
 
-def out_by(m, when):
-    """Does the map send the lens where it should?  By how many of its steps it is out at worst."""
-    probe, step, worst = Lens(), Lens.NEAR / 1400 / (Lens.TO - Lens.FROM), 0.0
+def out_by(m, when, zoom=12):
+    """Does the map send the lens where it should?  How far out it is at worst, as a share of
+    what is still sharp at this zoom."""
+    probe, worst = Lens(), 0.0
+    probe.zoom = zoom
     for number in [41, 45, 50, 60, 75, 100, 130, 171, 207, 290, 400, 700, 1200, 2000, 4000, 9000]:
         probe.at = m.command(1000 / number)
         out = abs(probe.close() - 1000 / number)
-        # The camera says whole millimetres, and the motor has steps.
-        assert out <= 1.5 * step + 1000 * 0.6 / number ** 2, \
+        # The camera says whole numbers, and the motor has steps.
+        assert out <= 0.045 + 1000 * 0.6 / number ** 2 + (0.35 if zoom < 40 else 0.05), \
             f"{when}: for {number} it sends the lens to {probe.words()}"
-        worst = max(worst, out / step)
+        right = 1000 / (probe.ahead + probe.unit * number - ff.LENS)
+        worst = max(worst, abs(probe.dioptres() - right) / ff.sharp(zoom, 2.8))
+    assert worst < 0.5, f"{when}: out by {worst:.2f} of what is sharp"
     for number, end in ((20, 40), (math.inf, math.inf)):
         probe.at = m.command(1000 / number)
         assert probe.words() == ("Inf" if end == math.inf else "40mm"), f"{when}: {number}: {probe.words()}"
@@ -585,17 +641,19 @@ def out_by(m, when):
 
 def maps():
     print("2. a map")
-    for seed in range(4):
-        w = World(seed=seed)
-        before, n = w.lens.words(), len(w.focus_sent())
-        took = w.map()
-        assert w.of.maps, w.of.shown().map
-        m, tries = w.of.maps[0], len(w.focus_sent()) - n - 1
-        assert took < 75 and tries <= 34, f"{took:.0f} s and {tries} tries"
-        worst = out_by(m, f"seed {seed}")
-        assert abs(float(w.lens.words()[:-2]) - float(before[:-2])) <= 2, \
-            f"it was focused at {before}, and is left at {w.lens.words()}"
-    print(f"   {took:.0f} s, {tries} tries; everywhere right to {worst:.1f} steps of the lens; left where it was   OK")
+    for zoom in (12, 25, 40):
+        for seed in range(3):
+            w = World(seed=seed, zoom=zoom)
+            before, n = w.lens.words(), len(w.focus_sent())
+            took = w.map()
+            assert w.of.maps, w.of.shown().map
+            m, tries = w.of.maps[0], len(w.focus_sent()) - n - 1
+            assert took < 75 and tries <= 34, f"{took:.0f} s and {tries} tries"
+            worst = out_by(m, f"{zoom} mm, seed {seed}", zoom)
+            assert abs(float(w.lens.words()[:-2]) - float(before[:-2])) <= 0.02 * float(before[:-2]) + 1, \
+                f"it was focused at {before}, and is left at {w.lens.words()}"
+        print(f"   {zoom} mm: {took:.0f} s, {tries} tries; right to {100 * worst:.0f} % of what is still sharp; left "
+              "where it was   OK")
 
     for what, words_ in (("alive", ff.DEAD), ("talks", ff.NOT_SAID)):
         w = World(**{what: False})
@@ -616,7 +674,8 @@ def maps():
         w.map()
         assert w.of.maps, f"the camera was switched on just before: {w.of.shown().map}"
         out_by(w.of.maps[0], "the camera was switched on just before")
-        assert len(w.focus_sent()) - n - 1 <= 34, f"{len(w.focus_sent()) - n - 1} tries"
+        tries = len(w.focus_sent()) - n - 1
+        assert tries <= 30, f"{tries} tries: the lens's first word was taken for its last, and asked again"
     print("   the camera was switched on just before, and the lens takes 6 s to say something: right   OK")
 
     for at in (3, 9, 16, 27, 38, 45, 50):
@@ -630,30 +689,35 @@ def maps():
         for number in (60, 100, 171, 290, 700):
             probe.at = w.of.maps[0].command(1000 / number)
             out = abs(probe.close() - 1000 / number)
-            assert out < 0.45, f"a report lost after {at} s: for {number} it sends the lens to {probe.words()}"
+            assert out < 0.7, f"a report lost after {at} s: for {number} it sends the lens to {probe.words()}"
     print("   a report lost on the way, at seven moments: right all the same   OK")
 
-    def stopped(name, what, words_, back=True, soon=0.35):
-        w = World(seed=7)
+    def stopped(name, what, words_, back=True, soon=0.35, zoom=12):
+        w = World(seed=7, zoom=zoom)
+        w.run(1.0)
+        before = w.lens.dioptres()
         w.of.map_lens(clock.t)
         w.run(20)
         assert w.of.mapping
-        t, n = clock.t, len(w.sent)
+        n = len(w.sent)
         what(w)
         w.run(soon)
         assert w.of.mapping is None, f"{name}: it goes on"
         assert words_ in w.of.shown().map, f"{name}: it says {w.of.shown().map!r}"
         w.run(5)
-        mine = [p for t_, p in w.sent[n:] if p.cmd == Cmd.CAM_CONTROL]
+        mine = [p for _, p in w.sent[n:] if p.cmd == Cmd.CAM_CONTROL]
         assert not w.of.maps
         if back:
-            assert len(mine) == 1 and abs(float(w.lens.words()[:-2]) - 154) <= 3, (name, len(mine), w.lens.words())
+            off = (w.lens.dioptres() - before) / ff.sharp(zoom, 2.8)
+            assert len(mine) == 1 and abs(off) < 2.0, (name, len(mine), off)
         return w, mine
 
     stopped("the Stop button", lambda w: setattr(w.of, "stop_map", "Stopped."), "Stopped.")
+    stopped("the Stop button", lambda w: setattr(w.of, "stop_map", "Stopped."), "Stopped.", zoom=40)
     stopped("the E-STOP", lambda w: w.mm.send_e_stop(), "E-STOP")
     stopped("this mount's E-STOP", lambda w: w.mm.send_e_stop(1), "E-STOP")
-    stopped("the zoom", lambda w: w.zoom_to(25), "zoom")
+    w, mine = stopped("the zoom", lambda w: w.zoom_to(25), "zoom", back=False)
+    assert len(mine) == 1 and mine[0].payload[5] == 1, "it goes by what it found at another zoom"
     w, mine = stopped("Auto Focus", lambda w: w.mm.send_cam_autofocus(1), "Auto Focus was pressed", back=False)
     assert len(mine) == 1 and mine[0].payload[5] == 1, "somebody pressed Auto Focus, and it sent the lens elsewhere"
     w, mine = stopped("the Focus slider", lambda w: w.mm.send_cam_focus(1, 0.7), "slider", back=False)
@@ -666,8 +730,8 @@ def maps():
     w.mm.send_e_stop(2)
     w.run(1)
     assert w.of.mapping, "another mount's E-STOP ended it"
-    print("   Stop, an E-STOP, the zoom: ended at once, and the focus is back; Auto Focus and the Focus\n"
-          "   slider: ended, and the lens is theirs; nothing is sent to a camera that has gone   OK")
+    print("   Stop, an E-STOP: ended at once, and the focus is back; the zoom: ended, and focused anew; Auto\n"
+          "   Focus, the Focus slider: ended, and the lens is theirs; nothing goes to a camera that has gone   OK")
 
     w = World()
     w.map()
@@ -680,9 +744,8 @@ def maps():
     assert [m.zoom for m in w.of.maps] == [12, 40]
     print("   mapped again: the new one replaces the old; at another zoom: both are kept   OK")
 
-    at_40 = w.of.maps[1]
-    at_40._table = [(c + 0.04, u) for c, u in at_40._table]     # as if the zoom made a difference
     wide, tele = (m.command(5.0) for m in w.of.maps)
+    assert tele - wide > 0.1, "the zoom makes a difference on the real lens, and here it makes none"
     for zoom, want in ((12, wide), (40, tele), (22, (wide + tele) / 2), (10, wide), (50, tele)):
         w.zoom_to(zoom)
         w.run(0.2)
@@ -697,42 +760,174 @@ def maps():
     assert w.of.maps and w.of.maps[0].said[1.0] == math.inf, w.of.shown().map
     print("   where the lens is was never said, because it was there already: asked twice   OK")
 
+    # Two that are at infinity at 60 %: one says "Inf" from there on, the other from 56 % on already.
+    m = ff.LensMap("L", 40.0, [(0.0, 40.0), (0.2, 40.0), (0.3, 1000 / 15), (0.4, 1000 / 10), (0.5, 1000 / 5),
+                               (0.58, 1000 / 1), (0.6, math.inf), (0.62, math.inf), (1.0, math.inf)])
+    assert abs(m.command(0.0) - 0.6) < 0.0005 and abs(m.command(1.0) - 0.58) < 1e-9, (m.command(0.0), m.command(1.0))
+    m = ff.LensMap("L", 40.0, [(0.0, 40.0), (0.2, 40.0), (0.3, 1000 / 15), (0.4, 1000 / 10), (0.5, 1000 / 5),
+                               (0.55, 1000 / 2.5), (0.56, math.inf), (0.62, math.inf), (1.0, math.inf)])
+    assert abs(m.command(0.0) - 0.6) < 0.0005, f"by its line it is at infinity at 60 %, and not at {100 * m.command(0.0):.1f}"
+    print("   a lens that says Inf long before it is there: sent on to where its line ends   OK")
+
+
+# The operator's first try, on the bench, 2026-12-30, 19:22 to 19:30, zoomed in, at f/2.9: on which
+# subject, where on the rail, and what the lens said when Auto Focus had come to rest.
+SOLVED = {0: ("Subj 1", -894.0, 284.0, 425.0), 2: ("Subj 3", -223.0, -318.0, -440.0),
+          3: ("Subj 4", -38.0, -359.0, -283.0)}
+FIRST_TRY = ((0, -1283.4, 123), (0, -11.9, 261), (0, -11.9, 264), (0, -757.6, 105), (0, -1283.4, 125),
+             (0, -1283.4, 138), (0, -11.9, 264), (2, -1283.4, 253), (2, -11.9, 114), (2, -473.0, 118),
+             (3, -1283.4, 279), (3, -11.9, 85), (3, -311.9, 100))
+
 
 def meaning():
     print("3. what the camera means")
-    for k, (unit, ahead) in enumerate(((3.2, 105.0), (3.0, 140.0), (2.8, 90.0), (3.4, 150.0))):
+    w = World(zoom=40, f=2.9)
+    for slot, x in SOLVED.items():
+        w.teach(slot, *x)
+    w.run(0.5)
+    of, there = w.of, {}
+    for slot, rail, number in FIRST_TRY:
+        p = ff.Press(of.lens, 40, 2.9, float(number), rail)
+        of._note(p, slot, of._subject(slot))
+        if number not in (253, 279):
+            there[slot, rail] = number
+        assert of.shown().odd == (number in (253, 279)), (number, of.press_said)
+        for (sub, at), said_ in there.items():
+            spot = of._spot(sub, at)
+            assert abs(of.scale().out(spot, said_)) < ff.sharp(40, 2.9), \
+                (f"Auto Focus said {said_} on {SOLVED[sub][0]} at {at}, and after {number} on {SOLVED[slot][0]} it would be "
+                 f"sent to {of.scale().says(spot):.0f}")
+    assert len(of.presses) == 9 and 210 < of.scale().ahead < 240, (len(of.presses), of.scale().ahead)
+    assert "Auto Focus landed" in said("THAT PRESS IS ODD")[-1] and "in front of Subj 4" in said("THAT PRESS IS ODD")[-1]
+    # Something 1191 and 1327 mm away cannot be sharp where something 1019 mm away is.
+    far = [of.scale().says(of._spot(slot, -1283.4)) for slot in (2, 3)]
+    assert 290 < far[0] < 335 and 335 < far[1] < 385, far
+    print("   the operator's first try: the two that landed 20 and 26 cm in front are recognised, and after\n"
+          "   every one of the thirteen the lens still goes where Auto Focus had it on the others   OK")
+
+    for k, (unit, ahead) in enumerate(((3.1, 215.0), (3.0, 250.0), (2.9, 170.0), (3.25, 200.0), (3.05, 330.0),
+                                       (3.05, 0.0), (3.05, 100.0))):
+        lines = len(Keep.lines)
         w = ready(40, seed=k, unit=unit, ahead=ahead)
-        s = w.of.scale()
+        assert not said("THAT PRESS IS ODD", lines), f"unit {unit}, ahead {ahead}: {w.of.scale().ahead}"
         for slot in SLOTS:
             for at in (A, 330.0, M, 960.0, B):
                 w.rail = at
-                sub, right = w.of._subject(slot), (w.away(slot) - ahead) / unit
-                thinks = s.says(w.of._look(w.x(), sub)[0], w.of._key(sub))
-                out = abs(1000 / (ahead + unit * thinks) - 1000 / (ahead + unit * right))
-                assert out < 1.6 * ff.sharp(40, 2.8), \
-                    f"unit {unit}, ahead {ahead}, subject {slot} at {at}: {thinks:.0f} for {right:.0f}, {out:.3f} dioptres"
-    print("   four lenses that count differently: right after three presses on each subject   OK")
+                out = w.out(slot, w.of.scale().says(w.of._spot(slot, w.x())))
+                near = 1000 / (w.away(slot) - ff.LENS) ** 2
+                # Auto Focus is out by twice what is sharp at most, and says whole numbers.
+                most = 2 * ff.sharp(40, 2.8) + 2.5 * near + (0.005 if at in AIMS else 0.03 + 15 * near)
+                assert abs(out) < most, \
+                    f"unit {unit}, ahead {ahead}, subject {slot} at {at}: {out:+.3f} dioptres out, at most {most:.3f}"
+    print("   seven lenses that count differently: no press is doubted, and right after three on each subject   OK")
 
-    w = ready(40, places=(B, M), slots=(0,))
-    w.sees = 3000.0                                             # it took the wall behind for the subject
-    w.on(0, A)
+    # Something stands in the way at the far end, or the wall behind has more to focus on.
+    for sees, where in ((-220.0, "in front of"), (900.0, "behind"), (1e6, "behind")):
+        w = ready(40, seed=5)
+        w.on(3, B)
+        before = {(slot, at): w.of.scale().says(w.of._spot(slot, -at)) for slot in SLOTS for at in (A, 330.0, M, 960.0, B)}
+        n, lines = len(w.of.presses), len(Keep.lines)
+        w.sees = w.away(3) + sees
+        w.press()
+        w.sees = None
+        s = w.of.shown()
+        assert s.odd and f"{where} Subject 4" in s.press and "does not go by it" in s.press, s.press
+        assert len(w.of.presses) == n + 1 and said("THAT PRESS IS ODD", lines), "the one that was right there is gone"
+        assert "at 3 places" in dict(s.subjects)["Subject 4"], s.subjects
+        for (slot, at), number in before.items():
+            now = w.of.scale().says(w.of._spot(slot, -at))
+            assert abs(now - number) < 0.04 * number, f"{sees} mm off on subject 3, and on {slot} at {at} {number:.0f} became {now:.0f}"
+        # It was right: that is what somebody wants to be sharp.
+        odd = w.of.presses[-1]
+        w.of.use_it()
+        assert odd.sure and len(w.of.presses) == n and not w.of.shown().odd, (odd, len(w.of.presses))
+        now = w.of.scale().says(w.of._spot(3, -B))
+        assert now == odd.said or abs(now / odd.said - 1) < 0.005, f"somebody said that {odd.said:g} is right, and it goes to {now:.0f}"
+        for (slot, at), number in before.items():
+            now = w.of.scale().says(w.of._spot(slot, -at))
+            if slot != 3 or at == A:
+                assert abs(now - number) < 0.04 * number, f"subject 3 was overruled, and on {slot} at {at} {number:.0f} became {now:.0f}"
+        w.of.use_it()                                           # pressed twice: nothing more
+        for at in (B, B - 60):                                  # there again, and right beside it
+            w.rail = at
+            w.sees = w.away(3) + sees
+            w.press()
+            w.sees = None
+            p = w.of.presses[-1]
+            assert not w.of.shown().odd and "learned" in w.of.press_said, f"it was right, and now at {at}: {w.of.press_said}"
+            # There exactly, and beside it no farther out than Auto Focus is from one time to the next.
+            out = abs(w.of.scale().out(w.of._spot(3, -at), p.said))
+            assert p.sure == (at == B) and out < (0.001 if p.sure else 0.1), (at, p.sure, p.said, out)
+        assert len(w.of.presses) == n + 1 and w.of.presses[-2].sure and not p.sure
+        w.of.presses.pop()
+        w.rail = B
+        w.press()                                               # and now it finds the subject after all
+        p = w.of.presses[-1]
+        assert len(w.of.presses) == n and not (p.sure or w.of.shown().odd) and "learned" in w.of.press_said, (p, w.of.press_said)
+        assert abs(w.of.scale().says(w.of._spot(3, -B)) - before[3, B]) < 0.12 * before[3, B]
+    print("   one that landed in front of the subject or behind it: the window says so, nothing goes by it,\n"
+          "   and the right one from before stays; unless somebody says it is right: then there, only   OK")
+
+    # The first one ever is odd.  No other is doubted for that, and by the third place it is known
+    # which one was wrong.
+    for seed in range(4):
+        for first in (AIMS, AIMS[::-1], AIMS[1:]):              # there again at once, or later, or never
+            w = ready(40, places=(), slots=(), seed=seed)
+            w.on(0, B)
+            w.sees = w.away(0) - 150.0
+            w.press()
+            w.sees, bad = None, w.of.presses[0]
+            for slot in SLOTS:
+                for at in first:
+                    w.on(slot, at)
+                    w.press()
+                    assert not w.of.shown().odd, (seed, slot, at, w.of.press_said)
+            left = [p for p in w.of.presses if w.of.scale().odd(p)]
+            assert left == ([] if B in first else [bad]), (seed, left)
+            assert abs(w.of.scale().ahead - 235) < 30, w.of.scale().ahead
+            assert f"at {len(first)} places" in dict(w.of.shown().subjects)["Subject 1"], w.of.shown().subjects
+    w = ready(40, slots=(0,))
+    w.on(2, B)
+    w.sees = w.away(2) - 300.0
     w.press()
-    w.sees = None
-    assert len(w.of.presses) == 3 and said("Auto Focus: the lens says")[-1].count("dioptres off")
-    sub = w.of._subject(0)
-    for at in (B, M, 330.0):
-        w.rail = at
-        right = (w.away(0) - w.lens.ahead) / w.lens.unit
-        thinks = w.of.scale().says(w.of._look(w.x(), sub)[0], w.of._key(sub))
-        assert abs(1000 / (105 + 3.2 * thinks) - 1000 / (105 + 3.2 * right)) < 2.5 * ff.sharp(40, 2.8), (at, thinks, right)
-    print("   one press that was focused on the wall behind does not spoil the others   OK")
+    w.run(1.0)
+    w.mm.send_cam_focus(1, 0.8)                                 # by hand, then: that press is over with
+    w.run(1.0)
+    assert not w.of.shown().odd
+    n = len(w.of.presses)
+    w.of.use_it()
+    assert not w.of.presses[-1].sure and len(w.of.presses) == n, "said to be right, long after"
+    print("   the very first one was odd: the others put that right; focused by hand since: it is too late\n"
+          "   to say that it was right   OK")
 
-    near = [ff.Press("L", 40.0, 2.8, (d - 105) / 3.2, r, (1, 2, 3), float(d)) for r, d in ((0.0, 600), (500.0, 1000))]
-    far = ff.Press("L", 40.0, 2.8, math.inf, 0.0, (4, 5, 6), 9700.0)
-    a, b = ff.Scale(near), ff.Scale(near + [far])
-    assert abs(a.unit - b.unit) < 1e-9 and b.out(9700, math.inf, (4, 5, 6)) == 0.0, (a.unit, b.unit)
-    assert b.out(1000, math.inf, (1, 2, 3)) < -0.7, "it says Inf, and that is taken for sharp at one metre"
-    print("   \"Inf\" is 8 m or anything beyond it: of something 9.7 m away it says nothing new   OK")
+    # Two at almost the same place are out in opposite ways.  From there on it is one or the other,
+    # and never more than either of them.
+    twice = [ff.Press("L", 40.0, 2.8, n_, r, (500, 0, 8000), 8000.0) for r, n_ in ((-600.0, 2300.0), (-640.0, 2900.0))]
+    s = ff.Scale(twice)
+    most = max(abs(s.off(p)) for p in twice)
+    for rail in range(-1300, 0, 20):
+        at = ff.Spot(8000.0, (500, 0, 8000), float(rail), 40.0, 2.8)
+        assert abs(s.out(at, math.inf) - s._dioptres(math.inf) + 1000 / (8000 - ff.LENS)) <= most + 1e-9, rail
+    print("   two presses side by side that contradict each other: never out by more than they are   OK")
+
+    # At one place, at two zooms that are not alike; and now the zoom is alike both of them.
+    for sure in (False, True):
+        two = [ff.Press("L", z, 2.8, n_, 0.0, (100, 0, 600), 640.0, sure=sure) for z, n_ in ((40.0, 120.0), (37.0, 126.0))]
+        for zoom in (40.0, 39.0, 38.5, 38.0, 37.0):
+            try:
+                now = ff.Scale(two).says(ff.Spot(640.0, (100, 0, 600), 0.0, zoom, 2.8))
+            except ZeroDivisionError:
+                now = None
+            assert now and 119.5 < now < 126.5, (sure, zoom, now)
+    print("   pressed at one place at two zooms, and zoomed in between   OK")
+
+    # Zooming on the way: what was found at the zoom before is let go of little by little.
+    p = ff.Press("L", 40.0, 2.8, 120.0, 0.0, (100, 0, 600), 640.0)
+    s = ff.Scale([p])
+    row = [s.close(ff.Spot(640.0, (100, 0, 600), 0.0, z / 10, 2.8)) for z in range(400, 260, -1)]
+    assert abs(row[0] - 1000 / 120) < 0.02 and abs(row[-1] - s.close(ff.Spot(640.0, (1, 2, 3), 0.0, 25.0, 2.8))) < 1e-6
+    assert max(abs(a - b) for a, b in zip(row, row[1:])) < 0.1 * abs(row[0] - row[-1]), "it jumps at some zoom"
+    print("   the zoom changes on the way: from what Auto Focus found over to the rule, without a jump   OK")
 
 
 def presses():
@@ -785,9 +980,9 @@ def presses():
     w.just_on()
     w.press()
     assert len(w.of.presses) == n + 1, w.of.press_said
-    p, right = w.of.presses[-1], (w.away(3) - w.lens.ahead) / w.lens.unit
-    assert abs(p.said - right) < 0.05 * right, f"not where the lens came to rest: {p.said:g} for {right:.0f}"
-    assert p.f is None and p.good_to() > 0.01 and "0.00" not in w.of.shown().lens, (p, w.of.shown().lens)
+    p = w.of.presses[-1]
+    assert abs(w.out(3, p.said)) < 2.1 * ff.sharp(12, 2.8), f"not where the lens came to rest: {p.said:g}"
+    assert p.f is None and ff.by_af(p.zoom, p.f) > 0.01 and "0.00" not in w.of.shown().lens, (p, w.of.shown().lens)
     print("   the camera was switched on just before, and says f/0.004: waited for   OK")
 
     for last in WORDS:
@@ -914,15 +1109,19 @@ def presses():
 
 def slides():
     print("5. along a slide")
-    for zoom, speed, good in ((12, 100, 1.0), (25, 60, 0.985), (40, 30, 0.95)):
-        limit, shares, alone, worst = ff.sharp(zoom, 2.8), [], [], 0.0
+    # The last one: how far out it may be on average, in times what is still sharp.  Zoomed out the
+    # presses are out by more than the rule, and going by them alone made it 0.6 to 1.0.
+    for zoom, speed, good, mean in ((12, 100, 0.99, 0.57), (25, 60, 0.92, 0.9), (40, 30, 0.88, 1.2), (40, 100, 0.85, 1.4)):
+        # No farther out than Auto Focus itself is now and then: zoomed in that is 0.06 dioptres.
+        limit, shares, alone, means = 2 * ff.by_af(zoom, 2.8), [], [], []
         for k, slot in enumerate(SLOTS):
             w = ready(zoom, seed=k, on=False)
-            alone.append(share(there_and_back(w, slot, speed)[0], limit))
+            left = there_and_back(w, slot, speed)[0]
+            alone.append(share(left, limit))
             w.of.switch(True)
             errors, took, t0 = there_and_back(w, slot, speed)
             shares.append(share(errors, limit))
-            worst = max(worst, errors[-1])
+            means.append((sum(errors) / len(errors), sum(left) / len(left)))
             assert not w.of.trouble, w.of.trouble
             n = len(w.focus_sent(t0))
             asks = sum(p.cmd == Cmd.GET_POSITION and t >= t0 for t, p in w.sent)
@@ -931,17 +1130,38 @@ def slides():
             n = len(w.sent)
             w.run(5)
             assert len(w.sent) == n, f"the mount stands, and it goes on sending: {w.sent[n][1]}"
-        assert min(shares) >= good, f"{zoom} mm: sharp for only {100 * min(shares):.1f} % of the way"
-        assert max(alone) < 0.6, "left alone it is sharp as well, so this shows nothing"
-        print(f"   {zoom} mm, {speed} mm/s: sharp for {100 * min(shares):.1f} % of the way (left alone: "
-              f"{', '.join(f'{100 * a:.0f}' for a in alone)} %), never more than {worst:.3f} dioptres out   OK")
+        assert min(shares) >= good, f"{zoom} mm: as good as Auto Focus for only {100 * min(shares):.1f} % of the way"
+        with_it, without = (sum(m[i] for m in means) / len(means) for i in (0, 1))
+        assert with_it < mean * ff.sharp(zoom, 2.8), f"{zoom} mm: {with_it:.3f} dioptres out on average"
+        assert with_it < without / (3 if zoom == 12 else 10), f"{zoom} mm: {with_it:.3f} out, and {without:.3f} left alone"
+        print(f"   {zoom} mm, {speed} mm/s: as good as Auto Focus for {100 * min(shares):.0f} % of the way (left alone: "
+              f"{', '.join(f'{100 * a:.0f}' for a in alone)} %); out by {with_it:.3f} dioptres on average, not {without:.2f}   OK")
+
+    # The operator's first try again: from the far end Auto Focus landed in front of two of them, and
+    # the slide on the third one was spoiled by that.  Not so far in front, it may pass for right.
+    row = []
+    for sees in (None, -150.0, -300.0):
+        w = ready(40, places=(M, A), seed=2, on=False)
+        for slot in (2, 3):
+            w.on(slot, B)
+            w.sees = sees and w.away(slot) + sees
+            w.press()
+            w.sees = None
+            assert sees == -150.0 or w.of.shown().odd == (sees is not None), (sees, slot, w.of.press_said)
+        w.on(0, B)
+        w.press()
+        w.of.switch(True)
+        errors, _, _ = there_and_back(w, 0, 100)
+        row.append(sum(errors) / len(errors))
+    assert max(row) < row[0] + 0.004, f"{row[0]:.3f} dioptres out on average, and {row[1:]} after bad presses on others"
+    print(f"   bad presses on other subjects: out by {row[2]:.3f} and {row[1]:.3f} on average, and {row[0]:.3f} without them   OK")
 
     for k, slot in enumerate(SLOTS):
         w = ready(40, places=(), seed=k)
         errors, _, _ = there_and_back(w, slot, 30, pause=3.0)
         assert len(said("goes along", w.began)) == 2
         assert not said("NOT KNOWN WELL ENOUGH", w.began), "on the way back it will not touch the lens it left there itself"
-        assert errors[-1] < 0.15, f"one press at the start, and it was {errors[-1]:.2f} dioptres out"
+        assert errors[-1] < 0.25, f"one press at the start, and it was {errors[-1]:.2f} dioptres out"
     print("   one press at one end: there and back, never far out   OK")
 
     w = ready(40, places=())
@@ -951,24 +1171,37 @@ def slides():
         w.press()
     assert len(w.of.presses) == 3, f"three presses, and {len(w.of.presses)} of them count: {w.of.press_said}"
     errors, _, _ = there_and_back(w, 0, 30)
-    assert share(errors, ff.sharp(40, 2.8)) > 0.9 and errors[-1] < 0.12, (share(errors, ff.sharp(40, 2.8)), errors[-1])
+    assert share(errors, 2 * ff.by_af(40, 2.8)) > 0.85 and errors[-1] < 0.16, (share(errors, 2 * ff.by_af(40, 2.8)), errors[-1])
     print("   a third of the mount's answers get lost: asked again, and hardly any worse   OK")
 
     w = ready(25, invert=False, tilt=6.0, turned=True, slots=(0, 2))
     assert len(w.of.presses) == 6, w.of.press_said
     errors, _, _ = there_and_back(w, 0, 60)
-    assert share(errors, ff.sharp(25, 2.8)) > 0.985, f"{100 * share(errors, ff.sharp(25, 2.8)):.0f} %, {errors[-1]:.3f}"
+    assert share(errors, 2 * ff.by_af(25, 2.8)) > 0.95, f"{100 * share(errors, 2 * ff.by_af(25, 2.8)):.0f} %, {errors[-1]:.3f}"
     t0 = clock.t
     w.run(w.turn(2) + 2)
-    assert max(abs(a - b) for t, _, a, b in w.log if t > t0) < 0.12, "the focus does not go along with the head"
+    off = max(abs(a - b) for t, _, a, b in w.log if t > t0)
+    assert off < 0.25, f"the focus does not go along with the head: {off:.2f} dioptres off it"
     print("   a rail that rises, and everything counted the other way round   OK")
 
-    # As in a hall: from 6 m on the lens knows only a few numbers, and then "Inf".
+    # As in a hall.  And there with a lens that knows only a few numbers so far away.
+    class Coarse(Lens):
+        def words(self):
+            w = super().words()
+            n = math.inf if w == "Inf" else float(w[:-2])
+            return w if n < 1000 else next((f"{x}mm" for x in (1120, 1290, 1500, 1750, 2053, 2520) if n < x * 1.08), "Inf")
+
     hall = {0: ("Lectern", -2000.0, -300.0, 6000.0), 1: ("Piano", 3000.0, -400.0, 9000.0),
             2: ("Choir", 500.0, 200.0, 15000.0)}
     n = len(Keep.lines)
-    for zoom, most in ((12, 0.25), (40, 0.035)):
-        w = World(zoom=zoom)
+    for zoom, seed, lens in ((12, 1, Lens), (40, 1, Lens), (12, 0, Coarse), (40, 0, Coarse), (40, 2, Coarse)):
+        # Auto Focus may leave it so far out; and from 8 m to infinity it is 0.13.
+        most = 2 * ff.sharp(zoom, 2.8) + 0.01 if lens is Lens or zoom < 40 else 0.13
+        w = World(zoom=zoom, seed=seed)
+        if lens is not Lens:
+            w.lens = lens()
+            w.lens.zoom, w.lens.at, w.lens.goal = zoom, 0.5, 0.5
+            w.run(3)
         for slot, s in hall.items():
             w.teach(slot, *s)
         w.map()
@@ -993,15 +1226,15 @@ def slides():
     t0 = clock.t
     w.run(w.slide(B, 60, state=MountState.JOGGING) + 1)
     errors = sorted(abs(a - b) for t, _, a, b in w.log if t >= t0)
-    assert errors[-1] < ff.sharp(12, 2.8), errors[-1]
+    assert errors[-1] < 2 * ff.by_af(12, 2.8), errors[-1]
     print("   the slider run by hand, on a subject: the same   OK")
 
 
 def turns():
     print("6. between subjects")
-    for zoom, most, end in ((12, 0.25, 0.20), (40, 0.12, 0.045)):
-        w = ready(zoom, seed=3)
-        worst = 0.0
+    for zoom, seed, most, end in ((12, 3, 0.25, 0.20), (40, 3, 0.15, 0.045), (40, 2, 0.15, 0.045)):
+        w = ready(zoom, seed=seed, af=0.3, depth=4.0)
+        worst, means = 0.0, []
         for a, b, v, acc, long, slide in ((0, 2, 20, 10, False, 0), (2, 3, 20, 10, False, 0), (3, 0, 30, 15, False, 0),
                                           (0, 3, 30, 15, True, 0), (3, 0, 30, 15, True, 0), (3, 0, 5, 5, False, 0),
                                           (0, 2, 20, 10, False, 40), (2, 0, 20, 10, False, 100), (0, 2, 5, 5, False, 30)):
@@ -1016,15 +1249,18 @@ def turns():
             rows = [r for r in w.log if r[0] > t0]
             off, last = max(abs(r[2] - r[3]) for r in rows), abs(rows[-1][2] - rows[-1][3])
             worst = max(worst, off)
+            means.append(sum(abs(r[2] - r[3]) for r in rows) / len(rows))
             what = (f"{zoom} mm, from {a} to {b} in {over:.1f} s" + (f" on a slide at {slide} mm/s" if slide else "")
                     + (", the long way" if long else ""))
             assert off < most, f"{what}: the lens was {off:.2f} dioptres off what the camera was aimed at"
             assert last < end, f"{what}: at the end it is {last:.3f} dioptres out"
             w.run(40, until=lambda: w.state == MountState.IDLE)
+        # The same without looking ahead: 0.019 to 0.022.
+        assert zoom == 12 or sum(means) / len(means) < 0.0172, f"behind the head: {sum(means) / len(means):.4f} off on average"
         print(f"   {zoom} mm: parked and on the way, quick, slow, the long way round: with the head all the\n"
               f"   way, never more than {worst:.2f} dioptres off it   OK")
 
-    w = ready(12)
+    w = ready(12, af=0.3, depth=4.0)
     w.on(0, M)
     w.of._zero, w.of._count = None, 9                           # nobody knows where the head is aimed
     w.of._la_t = -math.inf
@@ -1047,7 +1283,10 @@ def alone():
     slide = lambda w: w.slide(B, 100)                           # noqa: E731
     w = ready(12, on=False)
     w.on(0, A)
+    asked = lambda: sum(p.cmd == Cmd.GET_POSITION for _, p in w.sent)     # noqa: E731
+    n, lines = asked(), len(Keep.lines)
     quiet(w, "switched off", slide)
+    assert asked() == n and len(Keep.lines) == lines, f"it is off, and asked {asked() - n} times: {Keep.lines[lines:][:2]}"
     w = ready(12, mapped=False)
     w.on(0, A)
     quiet(w, "the lens is not mapped", slide)
@@ -1183,14 +1422,27 @@ def alone():
     for t in (1.0, 3.0, 3.1 + ff.LOST_S):
         w.of._check_lens(t, m)
     assert m.lost, "that it once was where it had been sent counts for good"
-    # Nearer than the lens can focus: it is sent to its near end, which is no fault of its.
+    # It comes nearer than the lens can focus: that is sent to its near end, which is no fault of its.
     w = World()
     w.map()
-    w.teach(0, "Close", 0.0, 0.0, 170.0)
-    w.on(0, A)
+    w.teach(0, "Close", -130.0, 0.0, 240.0)
+    w.on(0, 420.0)
+    w.press()
     w.of.switch(True)
-    w.slide(140.0, 10)
-    w.run(20)
+    w.slide(130.0, 15)
+    w.run(24)
+    assert w.lens.words() in ("40mm", "41mm") and w.of.scale().says(w.of._spot(0, -130.0)) < 33, (w.lens.words(), w.of.shown())
+    assert not w.of.trouble, w.of.trouble
+    w.teach(1, "Beside", 300.0, 0.0, 700.0)                     # and turned to on the way
+    w.on(1, 60.0)
+    w.press()
+    for v, a in ((30, 30), (60, 90), (90, 120)):
+        w.on(1, 60.0)
+        w.slide(260.0, 12)
+        w.run(4)
+        w.run(w.turn(0, v, a) + 9)
+        assert w.lens.words() in ("40mm", "41mm") and w.of._move and w.of._move.lost_t is None, (w.lens.words(), w.of._move)
+        w.run(10)
     assert not w.of.trouble, w.of.trouble
     print("   a subject nearer than the lens can focus: its near end, and no false alarm   OK")
     w = ready(12)
@@ -1249,7 +1501,7 @@ def kept():
     assert again.used and not of.on, "following is on at the start"
     assert [(m.lens, m.zoom, m._table) for m in of.maps] == [(m.lens, m.zoom, m._table) for m in w.of.maps]
     assert [(p.said, p.subject, p.distance) for p in of.presses] == [(p.said, p.subject, p.distance) for p in w.of.presses]
-    assert abs(of.scale().unit - w.of.scale().unit) < 1e-6 and all(p.slot is None for p in of.presses)
+    assert abs(of.scale().ahead - w.of.scale().ahead) < 1e-6 and all(p.slot is None for p in of.presses)
     assert math.inf in of.maps[0].said.values(), "infinity did not survive the file"
     nothing = ff.FocusFollow(w.mm, file=HOME / "none" / "there.json")
     assert not nothing.used, "nothing was ever mapped, and it runs"
@@ -1272,15 +1524,33 @@ def kept():
     assert not there.of.on and there.of.maps
     print("   maps and presses are there again, following is off, a damaged file does no harm   OK")
 
+    # What it kept on the day of the first try knew of no odd presses.
+    old = json.loads(w.file.read_text())
+    for p in old["mounts"]["1"]["presses"]:
+        assert p.pop("sure") is False
+    (HOME / "old.json").write_text(json.dumps(old))
+    of = ff.FocusFollow(w.mm, file=HOME / "old.json").of(1)
+    assert len(of.presses) == len(w.of.presses) and of.scale().ahead == w.of.scale().ahead
+    print("   and what was kept before there were odd presses is read as well   OK")
+
     # Subjects are taught anew each time the mount is switched on, and the old ones stay in here.
-    old = [ff.Press("L", 12.0, 2.8, (d - 110) / 3.1, 10.0 * i, (i, 0, d), float(d))
+    old = [ff.Press("L", 12.0, 2.8, (d - 230) / ff.UNIT, 10.0 * i, (i, 0, d), float(d))
            for i, d in enumerate(range(400, 400 + 20 * ff.KEPT, 20))]
-    t = time.process_time()
-    s = ff.Scale(old)
-    took = time.process_time() - t
-    assert took < 0.12, f"{1000 * took:.0f} ms for {ff.KEPT} subjects, where the sticks are read"
-    assert abs(s.unit - 3.1) < 0.05 and abs(s.ahead - 110) < 8, (s.unit, s.ahead)
-    print(f"   {ff.KEPT} presses on as many old subjects: worked out in {1000 * took:.0f} ms   OK")
+    one = [ff.Press("L", 40.0, 2.8, (d - 230) / ff.UNIT, -31.0 * i, (0, 0, 500), float(d))
+           for i, d in enumerate(range(500, 500 + 5 * ff.KEPT, 5))]
+    for many, what in ((old, "as many old subjects"), (one, "one subject")):
+        t = time.process_time()
+        s = ff.Scale(many)
+        s.doubt(many[7])
+        took = time.process_time() - t
+        assert took < 0.12, f"{1000 * took:.0f} ms for {ff.KEPT} presses on {what}, where the sticks are read"
+        assert abs(s.ahead - 230) < 6 and abs(s.says(many[7]) - many[7].said) < 0.3, (s.ahead, s.says(many[7]), many[7].said)
+        t = time.process_time()
+        for _ in range(100):
+            s.close(many[9])
+        each = (time.process_time() - t) / 100
+        assert each < 0.004, f"{1000 * each:.1f} ms to look one up, ten times a second"
+        print(f"   {ff.KEPT} presses on {what}: worked out in {1000 * took:.0f} ms, looked up in {1000 * each:.2f}   OK")
 
     n = len(Keep.lines)
     w.on(0, M + 100)
@@ -1367,6 +1637,29 @@ def window():
     dlg._show()
     assert "Focus learned for Subject 1" in dlg._press.text() and "at 1 place" in dlg._rows[0][1].text(), dlg._press.text()
     assert "cm away" in dlg._rows[1][1].text()
+    assert not dlg._use_btn.isVisible(), "a button to overrule a press that is right"
+    w.zoom_to(40)
+    w.run(1)
+    w.map()
+    for at in (A, M):
+        w.on(3, at)
+        w.press()
+    w.on(3, B)
+    w.sees = w.away(3) - 400.0
+    dlg._af_btn.click()
+    w.run(8)
+    w.sees = None
+    dlg._show()
+    app.processEvents()
+    assert "in front of Subject 4" in dlg._press.text() and dlg._use_btn.isVisible() and dlg._use_btn.text() == "Use it anyway"
+    label = dlg._press
+    assert label.height() >= label.heightForWidth(label.width()), "beside the button its words are cut off"
+    odd = w.of.presses[-1]
+    dlg._use_btn.click()
+    assert odd.sure and not dlg._use_btn.isVisible() and "as Auto Focus found it" in dlg._press.text(), dlg._press.text()
+    w.zoom_to(12)
+    w.run(1)
+    w.on(0, A)
     dlg._on_btn.click()
     assert w.of.on and dlg._on_btn.text() == "Following: ON"
     dlg._cams[2].click()
@@ -1382,8 +1675,8 @@ def window():
     assert w.of.on and w.focus_sent(clock.t - 1), "the window was closed, and that ended it"
     w.run(1)
     assert w.focus_sent(clock.t - 0.9)
-    print("   opens from Camera Control, once, stays when that is closed; maps, stops, focuses, switches;\n"
-          "   and what it started goes on without it   OK")
+    print("   opens from Camera Control, once, stays when that is closed; maps, stops, focuses, overrules,\n"
+          "   switches; and what it started goes on without it   OK")
 
 
 if __name__ == "__main__":

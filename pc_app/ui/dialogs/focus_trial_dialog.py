@@ -109,7 +109,8 @@ class FocusTrialDialog(QDialog):
         self._grid.setColumnStretch(1, 1)
         vl.addLayout(self._grid)
         self._rows: list[tuple[QLabel, QLabel]] = []
-        self._af_btn, self._press = self._line(vl, "Auto Focus", self._on_autofocus)
+        self._use_btn = self._button("Use it anyway", self._on_use)
+        self._af_btn, self._press = self._line(vl, "Auto Focus", self._on_autofocus, self._use_btn)
         self._note(vl, "Choose a subject, let the mount stand, and press Auto Focus. Zoomed out, "
                        "once is enough. Zoomed in, do it at both ends of the slider and in the "
                        "middle, or at each of its three aims while it is being taught.")
@@ -167,16 +168,23 @@ class FocusTrialDialog(QDialog):
     def _note(self, vl, text: str) -> None:
         self._text(vl, _NOTE).setText(text)
 
-    def _line(self, vl, caption: str, pressed) -> tuple[QPushButton, QLabel]:
-        """A button, and beside it what came of it."""
-        row = QHBoxLayout()
-        row.setSpacing(px(14))
+    @staticmethod
+    def _button(caption: str, pressed) -> QPushButton:
         button = QPushButton(caption)
         button.setFixedSize(px(170), px(44))
         button.clicked.connect(pressed)
+        return button
+
+    def _line(self, vl, caption: str, pressed, behind=None) -> tuple[QPushButton, QLabel]:
+        """A button, beside it what came of it, and what can be done about that."""
+        row = QHBoxLayout()
+        row.setSpacing(px(14))
+        button = self._button(caption, pressed)
         row.addWidget(button)
         text = QVBoxLayout()
         row.addLayout(text, 1)
+        if behind is not None:
+            row.addWidget(behind)
         vl.addLayout(row)
         label = self._text(text)
         label.setMinimumHeight(2 * label.fontMetrics().lineSpacing())
@@ -215,6 +223,10 @@ class FocusTrialDialog(QDialog):
         self._flash.start()
         self._show()
 
+    def _on_use(self) -> None:
+        self._of.use_it()
+        self._show()
+
     def _on_follow(self) -> None:
         self._of.switch(not self._of.on)
         self._show()
@@ -251,6 +263,8 @@ class FocusTrialDialog(QDialog):
         self._af_btn.setEnabled(not s.missing)
         self._af_btn.setStyleSheet(_button_style("#43A047" if self._flash.isActive() else "#1565C0"))
         self._press.setText(s.press)
+        self._use_btn.setVisible(s.odd)
+        self._use_btn.setStyleSheet(_button_style("#37424F"))
 
         self._on_btn.setText("Following: ON" if of.on else "Following: OFF")
         self._on_btn.setEnabled(of.on or s.can_follow)
