@@ -1,8 +1,9 @@
 """FocusTrialDialog — the lens goes along with a look-at move (comms/focus_follow.py).
 
-Three things to do, from top to bottom: map the lens, press Auto Focus on the subjects, and
-switch it on.  What has been done, what is still missing and what is happening is said in
-words beside each, and those words are the trial's own: this window only shows them.
+Three things to do, from top to bottom: map the lens, focus on the subjects, and switch it on.
+Focusing is Auto Focus, or, where that misses, the Focus slider and then Set.  What has been
+done, what is still missing and what is happening is said in words beside each, and those words
+are the trial's own: this window only shows them.
 
 Not modal, like Camera Control: the picture and the move buttons are what it is about.  And
 what it has started goes on when it is closed.
@@ -10,12 +11,15 @@ what it has started goes on when it is closed.
 from __future__ import annotations
 
 import time
+from typing import Optional
 
 from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtWidgets import (
-    QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QProgressBar, QPushButton, QVBoxLayout,
+    QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QProgressBar, QPushButton, QSlider,
+    QVBoxLayout,
 )
 
+from comms.focus_follow import STEP
 from comms.mount_manager import MountManager
 from ui.ui_scale import px, qss
 from ui.widgets.position_grid import CAM_COLORS
@@ -23,6 +27,7 @@ from ui.widgets.position_grid import CAM_COLORS
 _REFRESH_MS = 250
 _WIDTH = 680
 _FLASH_MS = 400                 # how long Auto Focus shows that it was sent
+_PACE_MS = 200                  # the lens goes along while the slider is dragged, and gets no more than this
 
 _HEAD = "color:#E6E8EC; font-size:17px; font-weight:bold;"
 _TEXT = "color:#CFD3D8; font-size:15px;"
@@ -39,6 +44,24 @@ def _button_style(ground: str) -> str:
         QPushButton:disabled {{ background: #23272C; color: #6B7683; }}
         QPushButton:pressed  {{ background: #0D47A1; }}
     """)
+
+
+class _FocusSlider(QSlider):
+    """The lens from near to far.  One a finger can hit, and that the mouse wheel does not move."""
+
+    def __init__(self) -> None:
+        super().__init__(Qt.Orientation.Horizontal)
+        self.setMinimumHeight(px(44))
+        self.setStyleSheet(qss("""
+            QSlider::groove:horizontal   { height:8px; background:#3A3F45; border-radius:4px; }
+            QSlider::handle:horizontal   { width:22px; height:22px; margin:-8px 0; border-radius:12px;
+                                           background:#E6E8EC; border:1px solid #10131a; }
+            QSlider::handle:horizontal:pressed  { background:#BBDEFB; }
+            QSlider::handle:horizontal:disabled { background:#4A525C; }
+        """))
+
+    def wheelEvent(self, event) -> None:
+        event.ignore()
 
 
 class FocusTrialDialog(QDialog):
@@ -100,7 +123,7 @@ class FocusTrialDialog(QDialog):
         self._bar.setSizePolicy(keep)
         vl.addWidget(self._bar)
         self._note(vl, "About a minute, and the picture goes in and out of focus meanwhile. "
-                       "Once for each zoom you want to use.")
+                       "Once for each zoom you use.")
 
         self._head(vl, "Subjects")
         self._grid = QGridLayout()
@@ -109,11 +132,13 @@ class FocusTrialDialog(QDialog):
         self._grid.setColumnStretch(1, 1)
         vl.addLayout(self._grid)
         self._rows: list[tuple[QLabel, QLabel]] = []
-        self._use_btn = self._button("Use it anyway", self._on_use)
-        self._af_btn, self._press = self._line(vl, "Auto Focus", self._on_autofocus, self._use_btn)
-        self._note(vl, "Choose a subject, let the mount stand, and press Auto Focus. Zoomed out, "
-                       "once is enough. Zoomed in, do it at both ends of the slider and in the "
-                       "middle, or at each of its three aims while it is being taught.")
+        self._af_btn, self._press = self._line(vl, "Auto Focus", self._on_autofocus)
+        self._slide(vl)
+        self._set_btn, self._set = self._line(vl, "Set", self._on_set)
+        self._note(vl, "Choose a subject, let the mount stand, and press Auto Focus. If that misses, move "
+                       "the Focus slider until the subject is sharp, the last bit with Nearer and Farther, "
+                       "and press Set. Best with the mount at both ends and in the middle, or at each of "
+                       "the three aims while a subject is being taught.")
 
         self._head(vl, "Follow")
         self._on_btn, self._now = self._line(vl, "", self._on_follow)
@@ -140,6 +165,11 @@ class FocusTrialDialog(QDialog):
         self._flash.setSingleShot(True)
         self._flash.setInterval(_FLASH_MS)
         self._flash.timeout.connect(self._show)
+        self._wanted: Optional[float] = None    # where the lens is to go, and has not been sent yet
+        self._pace = QTimer(self)
+        self._pace.setSingleShot(True)
+        self._pace.setInterval(_PACE_MS)
+        self._pace.timeout.connect(self._send_focus)
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._show)
         self._timer.start(_REFRESH_MS)
@@ -175,16 +205,37 @@ class FocusTrialDialog(QDialog):
         button.clicked.connect(pressed)
         return button
 
-    def _line(self, vl, caption: str, pressed, behind=None) -> tuple[QPushButton, QLabel]:
-        """A button, beside it what came of it, and what can be done about that."""
+    def _slide(self, vl) -> None:
+        """The Focus slider between its two buttons, and beside it where it is."""
+        row = QHBoxLayout()
+        row.setSpacing(px(14))
+        self._steps = {}
+        for caption, nearer in (("Nearer", True), ("Farther", False)):
+            b = self._button(caption, lambda _=False, nearer=nearer: self._on_step(nearer))
+            b.setFixedWidth(px(96))
+            b.setAutoRepeat(True)
+            b.setAutoRepeatInterval(_PACE_MS)
+            self._steps[nearer] = b
+        self._slider = _FocusSlider()
+        self._slider.valueChanged.connect(self._on_slide)
+        self._place = QLabel("")
+        self._place.setStyleSheet(qss(_TEXT))
+        self._place.setFixedWidth(px(108))
+        self._place.setAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight)
+        row.addWidget(self._steps[True])
+        row.addWidget(self._slider, 1)
+        row.addWidget(self._steps[False])
+        row.addWidget(self._place)
+        vl.addLayout(row)
+
+    def _line(self, vl, caption: str, pressed) -> tuple[QPushButton, QLabel]:
+        """A button, and beside it what came of it."""
         row = QHBoxLayout()
         row.setSpacing(px(14))
         button = self._button(caption, pressed)
         row.addWidget(button)
         text = QVBoxLayout()
         row.addLayout(text, 1)
-        if behind is not None:
-            row.addWidget(behind)
         vl.addLayout(row)
         label = self._text(text)
         label.setMinimumHeight(2 * label.fontMetrics().lineSpacing())
@@ -198,7 +249,7 @@ class FocusTrialDialog(QDialog):
         return self._trial.of(self._mount)
 
     def _choose(self, mount_id: int) -> None:
-        self._mount = mount_id
+        self._mount, self._wanted = mount_id, None
         for i, b in self._cams.items():
             col = CAM_COLORS.get(i, {"btn_bg": "#2A3038", "btn_text": "#E6E8EC"})
             border = col["accent"].name() if i == mount_id and "accent" in col else "#333333"
@@ -219,12 +270,33 @@ class FocusTrialDialog(QDialog):
         self._show()
 
     def _on_autofocus(self) -> None:
+        self._wanted = None                     # the last of the slider would take the lens off again
         self._mm.send_cam_autofocus(self._mount)
         self._flash.start()
         self._show()
 
-    def _on_use(self) -> None:
-        self._of.use_it()
+    def _on_slide(self, value: int) -> None:
+        self._wanted = value * STEP
+        self._place.setText(f"Focus {100 * self._wanted:.1f} %")
+        if not self._pace.isActive():
+            self._send_focus()
+
+    def _on_step(self, nearer: bool) -> None:
+        self._send_focus()                      # the last of the slider first
+        place = self._of.step(nearer)
+        if place is not None:
+            self._mm.send_cam_focus(self._mount, place)
+        self._show()
+
+    def _send_focus(self) -> None:
+        if self._wanted is not None:
+            self._mm.send_cam_focus(self._mount, self._wanted)
+            self._wanted = None
+            self._pace.start()
+
+    def _on_set(self) -> None:
+        self._send_focus()
+        self._trial.set_it(self._mount)
         self._show()
 
     def _on_follow(self) -> None:
@@ -263,8 +335,19 @@ class FocusTrialDialog(QDialog):
         self._af_btn.setEnabled(not s.missing)
         self._af_btn.setStyleSheet(_button_style("#43A047" if self._flash.isActive() else "#1565C0"))
         self._press.setText(s.press)
-        self._use_btn.setVisible(s.odd)
-        self._use_btn.setStyleSheet(_button_style("#37424F"))
+        # Where the lens is; or where somebody is taking it just now.
+        place = s.focus if self._wanted is None else self._wanted
+        if not self._slider.isSliderDown():
+            self._slider.blockSignals(True)
+            self._slider.setRange(*(round(x / STEP) for x in s.ends))
+            self._slider.setValue(round((place or 0.0) / STEP))
+            self._slider.blockSignals(False)
+        self._place.setText("" if place is None else f"Focus {100 * place:.1f} %")
+        for b in (*self._steps.values(), self._set_btn):
+            b.setEnabled(s.can_focus)
+            b.setStyleSheet(_button_style("#1565C0" if b is self._set_btn else "#37424F"))
+        self._slider.setEnabled(s.can_focus)
+        self._set.setText(s.set)
 
         self._on_btn.setText("Following: ON" if of.on else "Following: OFF")
         self._on_btn.setEnabled(of.on or s.can_follow)
