@@ -83,6 +83,7 @@ from .protocol import (
 from . import locations, on_air
 from .bridge import Bridge, _kb, _PKT_OFF_MOUNT, _PKT_OFF_CMD
 from .cam_power import CamPower
+from .focus_follow import FocusFollow
 from .limit_find import axis_word, find_speed_unit, describe_limit_find, describe_find_run
 from .homing import Homed, Homing
 from .position_log import MoveLog, ASK_S
@@ -672,6 +673,9 @@ class MountState_:
     # came, time.monotonic().  None until the first one.
     position:    Optional[object] = None   # PositionPayload
     position_at: float = 0.0
+    # (pan, tilt) that its angles are counted up by since Set Ref, degrees, or None if
+    # this app was not running when that was pressed.
+    ref_deg:     Optional[tuple] = None
 
 
 class MountManager(QObject):
@@ -768,6 +772,16 @@ class MountManager(QObject):
         self._moves_timer.setInterval(int(ASK_S * 1000))
         self._moves_timer.timeout.connect(self._moves.tick)
 
+        # Camera Control > Focus trial: the lens goes along with a look-at move.  It has no
+        # part in anything until a lens has been mapped there.
+        self._focus = FocusFollow(self)
+        self._focus_timer = QTimer(self)
+        self._focus_timer.setInterval(100)
+        self._focus_timer.timeout.connect(self._focus.tick)
+        self.e_stopped.connect(self._focus.stop_maps)
+        if self._focus.used:
+            self._focus_timer.start()
+
     # ------------------------------------------------------------------
     # Public — read state
     # ------------------------------------------------------------------
@@ -781,6 +795,11 @@ class MountManager(QObject):
 
     def all_states(self) -> list[MountState_]:
         return list(self._states.values())
+
+    def focus_trial(self) -> FocusFollow:
+        """See comms/focus_follow.py.  It runs from here on."""
+        self._focus_timer.start()
+        return self._focus
 
     def set_log_moves(self, on: bool) -> None:
         """Settings > "Log every move": see comms/position_log.py."""
@@ -1286,6 +1305,7 @@ class MountManager(QObject):
         none.  Whether the camera link is up at all is in CMD_HEALTH, logged as
         "BLE PAIRED", so a camera that is off does not look like a dead mount.
         """
+        self._note_cam(mount_id, "autofocus", True)
         self._send(pkt_cam_autofocus(mount_id))
 
     def _log_cam_param(self, mount_id: int, raw: bytes, upd: dict) -> None:
@@ -2105,6 +2125,7 @@ class MountManager(QObject):
                 # comment names them correctly; only these two reads were wrong.
                 log.info("REF CONFIRMED cam%d: pan=%.2fdeg tilt=%.2fdeg",
                          mid, rc.pan_deg, rc.tilt_deg)
+                st.ref_deg = (rc.pan_deg, rc.tilt_deg)
                 self.ref_confirmed.emit(mid, rc.pan_deg, rc.tilt_deg)
             except Exception as e:
                 log.warning(f"Bad REF_CONFIRMED from mount {mid}: {e}")

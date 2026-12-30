@@ -1,0 +1,264 @@
+"""FocusTrialDialog — the lens goes along with a look-at move (comms/focus_follow.py).
+
+Three things to do, from top to bottom: map the lens, press Auto Focus on the subjects, and
+switch it on.  What has been done, what is still missing and what is happening is said in
+words beside each, and those words are the trial's own: this window only shows them.
+
+Not modal, like Camera Control: the picture and the move buttons are what it is about.  And
+what it has started goes on when it is closed.
+"""
+from __future__ import annotations
+
+import time
+
+from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtWidgets import (
+    QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QProgressBar, QPushButton, QVBoxLayout,
+)
+
+from comms.mount_manager import MountManager
+from ui.ui_scale import px, qss
+from ui.widgets.position_grid import CAM_COLORS
+
+_REFRESH_MS = 250
+_WIDTH = 680
+_FLASH_MS = 400                 # how long Auto Focus shows that it was sent
+
+_HEAD = "color:#E6E8EC; font-size:17px; font-weight:bold;"
+_TEXT = "color:#CFD3D8; font-size:15px;"
+_NOTE = "color:#8A97A8; font-size:13px;"
+_WARN = "color:#FFB74D; font-size:15px;"
+
+
+def _button_style(ground: str) -> str:
+    return qss(f"""
+        QPushButton {{
+            background: {ground}; color: white; font-size: 15px; font-weight: 600;
+            border: none; border-radius: 6px; padding: 0 14px;
+        }}
+        QPushButton:disabled {{ background: #23272C; color: #6B7683; }}
+        QPushButton:pressed  {{ background: #0D47A1; }}
+    """)
+
+
+class FocusTrialDialog(QDialog):
+
+    @classmethod
+    def open(cls, mm: MountManager, mount_ids, parent) -> "FocusTrialDialog":
+        """There is one of it: pressed again, it comes to the front."""
+        there = parent.findChild(cls) if parent is not None else None
+        dlg = there or cls(mm, mount_ids, parent)
+        dlg.show()
+        dlg.raise_()
+        return dlg
+
+    def __init__(self, mm: MountManager, mount_ids, parent=None) -> None:
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self._mm = mm
+        self._trial = mm.focus_trial()
+        ids = list(mount_ids)
+        # The first one with a camera to talk to.
+        self._mount = next((i for i in ids if mm.cam_ble_state(i) is True), ids[0])
+        self._asked = 0.0
+        self.setWindowTitle("Focus trial")
+        self.setMinimumWidth(px(_WIDTH))
+        self.setStyleSheet("QDialog{background:#1b1d20;}")
+
+        vl = QVBoxLayout(self)
+        vl.setContentsMargins(px(18), px(14), px(18), px(16))
+        vl.setSpacing(px(8))
+
+        self._cams: dict[int, QPushButton] = {}
+        if len(ids) > 1:
+            row = QHBoxLayout()
+            row.setSpacing(px(6))
+            for i in ids:
+                b = QPushButton(f"Cam {i}")
+                b.setFixedHeight(px(48))
+                b.clicked.connect(lambda _=False, i=i: self._choose(i))
+                self._cams[i] = b
+                row.addWidget(b)
+            vl.addLayout(row)
+
+        self._note(vl, "Keeps a look-at subject in focus while the mount moves. "
+                       "It never moves the mount, only the lens.")
+
+        self._head(vl, "Lens")
+        self._lens = self._text(vl)
+        self._map_btn, self._map = self._line(vl, "Map the lens", self._on_map)
+        self._bar = QProgressBar()
+        self._bar.setRange(0, 100)
+        self._bar.setTextVisible(False)
+        self._bar.setFixedHeight(px(8))
+        self._bar.setStyleSheet(qss(
+            "QProgressBar{background:#2A3038; border:none; border-radius:4px;}"
+            "QProgressBar::chunk{background:#1565C0; border-radius:4px;}"))
+        # Its place stays when it is not there, so that nothing jumps.
+        keep = self._bar.sizePolicy()
+        keep.setRetainSizeWhenHidden(True)
+        self._bar.setSizePolicy(keep)
+        vl.addWidget(self._bar)
+        self._note(vl, "About a minute, and the picture goes in and out of focus meanwhile. "
+                       "Once for each zoom you want to use.")
+
+        self._head(vl, "Subjects")
+        self._grid = QGridLayout()
+        self._grid.setHorizontalSpacing(px(18))
+        self._grid.setVerticalSpacing(px(4))
+        self._grid.setColumnStretch(1, 1)
+        vl.addLayout(self._grid)
+        self._rows: list[tuple[QLabel, QLabel]] = []
+        self._af_btn, self._press = self._line(vl, "Auto Focus", self._on_autofocus)
+        self._note(vl, "Choose a subject, let the mount stand, and press Auto Focus. Zoomed out, "
+                       "once is enough. Zoomed in, do it at both ends of the slider and in the "
+                       "middle, or at each of its three aims while it is being taught.")
+
+        self._head(vl, "Follow")
+        self._on_btn, self._now = self._line(vl, "", self._on_follow)
+        self._trouble = self._text(vl, _WARN)
+        self._trouble.setMinimumHeight(2 * self._trouble.fontMetrics().lineSpacing())
+        self._trouble.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+
+        vl.addStretch(1)
+        row = QHBoxLayout()
+        note = QLabel("It goes on with this window closed, and is off again when the app starts.")
+        note.setStyleSheet(qss(_NOTE))
+        row.addWidget(note, 1)
+        close = QPushButton("Close")
+        close.setFixedHeight(px(44))
+        close.setMinimumWidth(px(110))
+        close.setStyleSheet(_button_style("#37424F"))
+        close.clicked.connect(self.close)
+        row.addWidget(close)
+        vl.addLayout(row)
+
+        for b in self.findChildren(QPushButton):
+            b.setAutoDefault(False)         # Return in here must not press one of them
+        self._flash = QTimer(self)
+        self._flash.setSingleShot(True)
+        self._flash.setInterval(_FLASH_MS)
+        self._flash.timeout.connect(self._show)
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._show)
+        self._timer.start(_REFRESH_MS)
+        self._choose(self._mount)
+
+    # ---- built of ---------------------------------------------------------------------------
+
+    def _head(self, vl, text: str) -> None:
+        line = QFrame()
+        line.setFrameShape(QFrame.Shape.HLine)
+        line.setStyleSheet("color: #37474F;")
+        vl.addWidget(line)
+        label = QLabel(text)
+        label.setStyleSheet(qss(_HEAD))
+        vl.addWidget(label)
+
+    def _text(self, vl, style: str = _TEXT) -> QLabel:
+        label = QLabel("")
+        label.setTextFormat(Qt.TextFormat.PlainText)
+        label.setWordWrap(True)
+        label.setStyleSheet(qss(style))
+        label.ensurePolished()
+        vl.addWidget(label)
+        return label
+
+    def _note(self, vl, text: str) -> None:
+        self._text(vl, _NOTE).setText(text)
+
+    def _line(self, vl, caption: str, pressed) -> tuple[QPushButton, QLabel]:
+        """A button, and beside it what came of it."""
+        row = QHBoxLayout()
+        row.setSpacing(px(14))
+        button = QPushButton(caption)
+        button.setFixedSize(px(170), px(44))
+        button.clicked.connect(pressed)
+        row.addWidget(button)
+        text = QVBoxLayout()
+        row.addLayout(text, 1)
+        vl.addLayout(row)
+        label = self._text(text)
+        label.setMinimumHeight(2 * label.fontMetrics().lineSpacing())
+        label.setAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
+        return button, label
+
+    # ---- pressed ------------------------------------------------------------------------------
+
+    @property
+    def _of(self):
+        return self._trial.of(self._mount)
+
+    def _choose(self, mount_id: int) -> None:
+        self._mount = mount_id
+        for i, b in self._cams.items():
+            col = CAM_COLORS.get(i, {"btn_bg": "#2A3038", "btn_text": "#E6E8EC"})
+            border = col["accent"].name() if i == mount_id and "accent" in col else "#333333"
+            b.setStyleSheet(qss(f"""
+                QPushButton {{
+                    background: {col['btn_bg']}; color: {col['btn_text']};
+                    border: 4px solid {border}; border-radius: 12px;
+                    font-size: 19px; font-weight: bold; padding: 2px 10px;
+                }}
+            """))
+        self._show()
+
+    def _on_map(self) -> None:
+        if self._of.mapping:
+            self._of.stop_map = "Stopped."
+        else:
+            self._trial.map_lens(self._mount)
+        self._show()
+
+    def _on_autofocus(self) -> None:
+        self._mm.send_cam_autofocus(self._mount)
+        self._flash.start()
+        self._show()
+
+    def _on_follow(self) -> None:
+        self._of.switch(not self._of.on)
+        self._show()
+
+    # ---- shown --------------------------------------------------------------------------------
+
+    def _show(self) -> None:
+        st, now = self._mm.state(self._mount), time.monotonic()
+        if st.connected and now - max(st.position_at, self._asked) > 1.0:
+            self._asked = now                   # how far away things are, on a mount that stands
+            self._mm.ask_position(self._mount)
+
+        of, s = self._of, self._of.shown()
+        self._lens.setText(s.lens)
+        self._map.setText(s.map)
+        self._map_btn.setText("Stop" if s.mapping is not None else "Map the lens")
+        self._map_btn.setEnabled(s.can_map or s.mapping is not None)
+        self._map_btn.setStyleSheet(_button_style("#1565C0"))
+        self._bar.setVisible(s.mapping is not None)
+        self._bar.setValue(round(100 * (s.mapping or 0)))
+
+        subjects = s.subjects or [("No subjects yet.", "Teach one as usual, and it is listed here.")]
+        while len(self._rows) < len(subjects):
+            pair = QLabel(), QLabel()
+            for column, label in enumerate(pair):
+                label.setTextFormat(Qt.TextFormat.PlainText)
+                label.setStyleSheet(qss(_TEXT))
+                self._grid.addWidget(label, len(self._rows), column)
+            self._rows.append(pair)
+        for i, pair in enumerate(self._rows):
+            for label, text in zip(pair, subjects[i] if i < len(subjects) else ("", "")):
+                label.setText(text)
+                label.setVisible(i < len(subjects))
+        self._af_btn.setEnabled(not s.missing)
+        self._af_btn.setStyleSheet(_button_style("#43A047" if self._flash.isActive() else "#1565C0"))
+        self._press.setText(s.press)
+
+        self._on_btn.setText("Following: ON" if of.on else "Following: OFF")
+        self._on_btn.setEnabled(of.on or s.can_follow)
+        self._on_btn.setStyleSheet(_button_style("#1565C0" if of.on else "#37424F"))
+        self._now.setText(s.now)
+        self._trouble.setText(s.trouble)
+
+        # As tall as the text needs: Qt squeezes labels that have grown in an open window.
+        self.layout().invalidate()
+        need = self.layout().totalHeightForWidth(self.minimumWidth())
+        self.setMinimumHeight(max(self.minimumHeight(), need))

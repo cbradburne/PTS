@@ -306,7 +306,8 @@ print(f"   {i} camera commands built byte for byte as protocol.py builds them")
 
 # 3b. every report decoded to the same values — or, for a parameter the
 # phone does not show, to nothing
-NOT_SHOWN = {"rec_format", "dynamic_range", "gain_db", "shutter_angle", "nd", "offset"}
+NOT_SHOWN = {"rec_format", "dynamic_range", "gain_db", "shutter_angle", "nd", "offset",
+             "lens", "focal_mm", "lens_distance"}               # the PC app's Focus trial
 shown = ignored = 0
 for frame, got in zip(FRAMES, J["frames"]):
     want = P.decode_cam_status(bytes(frame))

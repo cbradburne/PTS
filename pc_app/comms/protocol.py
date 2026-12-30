@@ -15,6 +15,7 @@ from __future__ import annotations
 import itertools
 import logging
 import math
+import re
 import struct
 from dataclasses import dataclass, field
 from enum import IntEnum
@@ -1818,11 +1819,29 @@ def describe_cam_param(payload: bytes) -> str:
 BMD_FORMAT_WINDOWED = 0x10
 
 
+def lens_text_mm(text: str) -> Optional[float]:
+    """"171mm", "1.2m", "Inf", as a number of mm, or None.  Whose millimetres they are
+    is another matter: see comms/focus_follow.py."""
+    text = text.strip().lower()
+    if text.startswith("inf"):
+        return math.inf
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(mm|cm|m)", text)
+    return (float(m[1]) * {"mm": 1, "cm": 10, "m": 1000}[m[2]] or None) if m else None
+
+
 def decode_cam_status(payload: bytes) -> dict:
     if len(payload) < 8:
         return {}
     category, parameter = payload[4], payload[5]
     data = payload[8:]
+
+    # ---- the lens, in the camera's own words (strings, for the clip's metadata) ----
+    if category == 12 and parameter in (9, 11, 12):
+        text = data.split(b"\x00")[0].decode("utf-8", "replace").strip()
+        if parameter == 9:
+            return {"lens": text} if text else {}
+        mm = lens_text_mm(text)
+        return {} if mm is None else {"focal_mm" if parameter == 11 else "lens_distance": mm}
 
     # ---- the ones worth acting on, beyond what the advanced panel drives ----
     if category == BMD_CAT_MEDIA and parameter == 1 and len(data) >= 1:

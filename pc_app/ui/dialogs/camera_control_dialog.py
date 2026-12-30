@@ -287,9 +287,15 @@ class CameraControlDialog(QDialog):
         adv.setFixedHeight(40)
         adv.setMinimumWidth(130)
         adv.clicked.connect(self._open_advanced)
+        trial = QPushButton("Focus trial...")
+        trial.setFixedHeight(40)
+        trial.setMinimumWidth(130)
+        trial.clicked.connect(self._open_focus_trial)
+        btns.addWidget(trial)
         btns.addWidget(adv)
         btns.addWidget(close)
         vl.addLayout(btns)
+        self.setTabOrder(close, trial)                  # so the keyboard starts where it did
 
         # Camera reports redraw immediately; the timer only covers link state,
         # which comes from 10-second health.  Without this a value would take up
@@ -310,6 +316,13 @@ class CameraControlDialog(QDialog):
         start = self._rows[0]._mount_id if self._rows else 1
         dlg = CameraAdvancedDialog(self._mm, self, mount_id=start)
         dlg.exec()
+
+    def _open_focus_trial(self) -> None:
+        """Not modal, and the main window's: it stays when this one is closed."""
+        from ui.dialogs.focus_trial_dialog import FocusTrialDialog
+        if self._rows:
+            FocusTrialDialog.open(self._mm, [r._mount_id for r in self._rows],
+                                  self.parentWidget() or self)
 
     def _on_cam_status(self, mount_id: int) -> None:
         for r in self._rows:

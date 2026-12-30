@@ -80,6 +80,7 @@ from ui import main_window, virtual_keyboard
 from ui.ask import message_box, yes_or_no
 from ui.dialogs.camera_advanced_dialog import CameraAdvancedDialog
 from ui.dialogs.config_dialog import ConfigDialog
+from ui.dialogs.focus_trial_dialog import FocusTrialDialog
 from ui.widgets.estop_button import EStopButton
 
 asked = []
@@ -285,6 +286,18 @@ during(lambda: w._on_pair_conflict(type("C", (), {"cam": 2, "new_mac": bytes(6),
 during(lambda: CameraAdvancedDialog(mm, w, mount_id=1).exec(), lambda: press("the camera's Advanced window", True))
 plain = QDialog(w)
 during(plain.exec, lambda: press("any other window", True))
+
+# Camera Control and its Focus trial stay open during a show.
+w._open_camera_control()
+press("Camera Control", False)
+w._cc_dialog._open_focus_trial()
+trial = next(x for x in QApplication.topLevelWidgets() if isinstance(x, FocusTrialDialog))
+assert trial.isVisible()
+press("the Focus trial", False)
+w._cc_dialog.reject()
+press("the Focus trial, and Camera Control has gone", False)
+assert trial.isVisible(), "the Focus trial went with Camera Control"
+trial.close()
 
 press("everything closed", False)
 wait(120)
