@@ -43,14 +43,19 @@ from config.mount_config import load_config
 from config.position_store import PositionStore
 from motion.joystick import JoystickHandler
 from ui.main_window import MainWindow
+import background_writer
 
 # ── Logging: console + rotating file ────────────────────────────────────────
+# Each is written by a thread of its own: see background_writer.py.
 # The file persists comms diagnostics (HEALTH lines + the WEDGE host/hub verdict)
 # so a wedge that happens unattended/overnight survives terminal scrollback.
 # Temporary diagnostic scaffolding — once the USB wedge is root-caused this can
 # revert to a plain console-only basicConfig.
 _LOG_FMT = "%(asctime)s  %(levelname)-8s  %(name)s — %(message)s"
-_log_handlers: list[logging.Handler] = [logging.StreamHandler()]
+_log_handlers: list[logging.Handler] = []
+_terminal = background_writer.into_terminal()
+if _terminal:
+    _log_handlers.append(background_writer.InBackground("the terminal", _terminal, most=2_000))
 try:
     _log_dir = Path(__file__).resolve().parent / "logs"
     _log_dir.mkdir(exist_ok=True)
@@ -67,9 +72,12 @@ try:
     #
     # 60 files is 600 MB. Sized for the fault, not the quiet case: a stalling
     # run logs roughly twice as fast, and it still covers five days at that rate.
-    _log_handlers.append(logging.handlers.RotatingFileHandler(
+    _log_file = logging.handlers.RotatingFileHandler(
         _log_dir / "comms.log", maxBytes=10 * 1024 * 1024, backupCount=60,
-        encoding="utf-8"))
+        encoding="utf-8")
+    _log_handlers.append(background_writer.InBackground(
+        "the disk", background_writer.into_file(_log_file), most=20_000,
+        wait=0.02, end=10.0))
 except OSError as e:
     # A logging-setup failure must never stop the app launching.
     print(f"WARNING: could not open log file: {e}", file=sys.stderr)

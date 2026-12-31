@@ -23,6 +23,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 REPO = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "pc_app"))
 
+import background_writer
 from comms import bridge as B
 from comms import fw_update as fu
 from comms.protocol import Cmd, Packet, SAT_ADDR_BASE
@@ -78,6 +79,7 @@ def play(until, answers, says=lambda t: None, board=HUB, how="serial", target=fu
     update then, or None.  -> what the check had the hub do, and when."""
     global tick
     clock[0] = 1000.0
+    background_writer.finish(60)        # what the last one still had to save
     b = Link()
     b.did, b._running = [], True
     b._transport = Port(b.did)

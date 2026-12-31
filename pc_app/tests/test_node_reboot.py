@@ -12,6 +12,7 @@ import sys, os, time, json, tempfile, pathlib
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, ".")
 import logging
+import background_writer
 from comms.bridge import Bridge
 
 fails = []
@@ -54,6 +55,7 @@ chk("in-session drop is caught", len(reboots()) > n0, True)
 
 print("\n2. Across an app restart — the case that was missed")
 # Persist "up 1.06h just now", exactly as the app did before it was reopened.
+background_writer.finish(60)                   # part 1 may still be writing its own
 (tmp / "node_state.json").write_text(json.dumps(
     {"cam4/bridge": {"uptime_s": 3816, "reset": 1, "at": time.time() - 3420}}))
 b2 = Bridge()                                  # fresh app, reloads the file
@@ -87,6 +89,7 @@ print("\n6. Persisted file is valid JSON and atomic-replaced")
 b5 = Bridge()
 b5._node_state_written = 0.0
 b5._node_state_save("cam1/bridge", 1234, 3)
+background_writer.finish(60)
 chk("file written", (tmp / "node_state.json").exists(), True)
 chk("round-trips", json.loads((tmp / "node_state.json").read_text())
                        ["cam1/bridge"]["uptime_s"], 1234)

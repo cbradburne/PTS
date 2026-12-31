@@ -65,7 +65,7 @@ print("   emits only when heard-AND-acting actually flips    OK")
 
 # ---- 3. a timeout must not leave unresponsive set ---------------------------
 print("\n2. the way in to the stuck state is closed:")
-seg = MM[MM.index("(now_ms - st.last_pong_ms) > HEARTBEAT_TIMEOUT_MS"):][:900]
+seg = MM[MM.index("now_ms - max(st.last_pong_ms, listening_ms) > HEARTBEAT_TIMEOUT_MS"):][:900]
 assert "connected=False, unresponsive=False" in seg, \
     "the heartbeat timeout still leaves unresponsive set on a silent mount"
 print("   heartbeat timeout clears both flags                OK")

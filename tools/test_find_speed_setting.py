@@ -256,4 +256,10 @@ console.log(JSON.stringify(out));
 else:
     print("   no node: its page not run here")
 
+# Windows that are still there when Python ends can take it down with them.
+for window in (d, d2):
+    window.close(); window.deleteLater()
+del window, d, d2
+app.processEvents()
+
 print("\nALL CHECKS PASSED")

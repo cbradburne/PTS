@@ -20,6 +20,8 @@ WHAT THIS TEST IS PROTECTING.
   Ctrl-C is untouched    KeyboardInterrupt goes to Python's own hook
   it never raises        a failure inside the hook falls back to a traceback
   it is installed early  main.py installs it before the window is built
+  Qt's own words         what Qt writes to the terminal by itself, and Python's
+                         warnings, are in the log, once a minute each
 
 Run directly, or via tools/run_tests.sh with the rest.
 """
@@ -73,7 +75,16 @@ assert r.returncode == 0 and "STILL RUNNING" in out, \
 assert "UNHANDLED ERROR in the app — logged, and the app carries on" in out, out[-800:]
 assert "KeyError: 'a bug in a slot'" in out and "in boom" in out, \
     f"the log does not carry the traceback:\n{out[-800:]}"
-control = run_qt(LOOP)
+# This one is meant to abort.  A Mac puts a window on the screen for that, "Python quit
+# unexpectedly", so there it ends by itself just before.
+QUIETLY = """
+if sys.platform == "darwin":
+    import ctypes, signal
+    c = ctypes.CDLL(None)
+    c.signal.argtypes, c.signal.restype = [ctypes.c_int, ctypes.c_void_p], ctypes.c_void_p
+    c.signal(signal.SIGABRT, ctypes.cast(c._exit, ctypes.c_void_p))
+"""
+control = run_qt(QUIETLY + LOOP)
 assert control.returncode != 0 and "STILL RUNNING" not in control.stdout, \
     "without the hook the app SURVIVED — PyQt no longer aborts on a slot error, " \
     "so this test's premise has changed; re-read error_hook.py's docstring"
@@ -187,6 +198,7 @@ finally:
 print("   Ctrl-C goes to Python; a hook that cannot log still prints   OK")
 
 # ---- 6. main.py installs it before the window exists -------------------------
+sys.excepthook = sys.__excepthook__                          # a failure from here on is this test's own
 print("\n6. the app installs it:")
 src = (APP / "main.py").read_text(encoding="utf-8")
 assert "error_hook.install()" in src, "main.py never installs the hook"
@@ -195,5 +207,38 @@ assert src.index("logging.basicConfig(") < i_hook < src.index("def main()"), \
     "the hook is installed after the window is built, or before logging exists " \
     "— an error in between is either fatal or goes nowhere"
 print("   after logging is set up, before main() builds the window   OK")
+
+# ---- 7. what Qt has to say --------------------------------------------------
+print("\n7. what Qt writes to the terminal by itself:")
+SAYS = """
+import atexit, threading, warnings
+from types import SimpleNamespace
+from PyQt6.QtCore import QtMsgType, qWarning, qDebug, qCritical
+atexit.register(lambda: qWarning("when all is over"))      # after install()'s own
+{install}
+app = QApplication([])
+for n in range(1, 501):
+    qWarning(f"cannot set the geometry to {{n}}x{{n + 7}} of Window({{n * 7919:#x}})")
+qDebug("only so that you know")
+qCritical("that is bad")
+threading.Thread(target=lambda: qWarning("from a thread")).start()
+warnings.warn("old way of doing it")
+QTimer.singleShot(200, app.quit)
+app.exec()
+"""
+r = run_qt(SAYS.format(install="""error_hook.install()
+error_hook._on_qt_message(QtMsgType.QtWarningMsg, SimpleNamespace(category="qt.fonts.test"), "no such font")
+error_hook._on_qt_message(None, None, None)                # it never raises"""))
+said = [l for l in r.stdout.splitlines() if " QT" in l]
+assert r.returncode == 0, (r.returncode, r.stderr[-300:])
+assert sorted(l for l in said if "qt.qpa" not in l) == [
+    "ERROR QT: that is bad", "INFO QT: only so that you know", "WARNING QT qt.fonts.test: no such font",
+    "WARNING QT: cannot set the geometry to 1x8 of Window(0x1eef)", "WARNING QT: from a thread"], said
+assert "UserWarning: old way of doing it" in r.stdout
+assert r.stderr.strip() == "when all is over", f"still straight to the terminal: {r.stderr[:300]!r}"
+r = run_qt(SAYS.format(install=""))
+assert "cannot set the geometry to 499x506" in r.stderr and " QT" not in r.stdout, "without the hook Qt is silent anyway"
+print("   in the log, 500 of the same as one, from any thread         OK")
+print("   and it still ends as it should                              OK")
 
 print("\nALL CHECKS PASSED")

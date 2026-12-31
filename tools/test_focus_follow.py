@@ -69,6 +69,7 @@ import random
 import struct
 import sys
 import tempfile
+import threading
 import time
 import types
 
@@ -80,6 +81,7 @@ from PyQt6.QtWidgets import QApplication                        # noqa: E402
 
 app = QApplication([])
 
+import background_writer                                        # noqa: E402
 import comms.focus_follow as ff                                 # noqa: E402
 import comms.mount_manager as mount_manager                     # noqa: E402
 from comms.protocol import (Cmd, MountFlag, MountState,         # noqa: E402
@@ -1219,6 +1221,42 @@ def presses():
     print("   the camera's Auto Focus is dead, or the camera is off: where the lens happens to be is not\n"
           "   learned, and it says what to do   OK")
 
+    # Twice within a second, as on 2026-12-31 at 12:19:15.  The lens had said where it is before the
+    # second press, had nothing new to say after it, and was called dead.
+    real, luck = w.lens_told, w.af
+    def at_once(what, value):                                   # no hunting: the same place, no second word
+        real(what, value)
+        if what == 1: w.lens.goal, w.hunt = w.hunt[-1][1], []
+    w.lens_told, w.af = at_once, 0.0
+    for times in (2, 3):
+        w.slider(0.2)
+        n, lines, before = len(w.of.presses), len(Keep.lines), w.of.said
+        for _ in range(times - 1):
+            t = clock.t
+            w.mm.send_cam_autofocus(1)
+            w.run(3, until=lambda: w.of._said_t > t or w.of.said != before and clock.t > t + 1)
+        w.press()
+        assert len(w.of.presses) == n and "Focus learned for Subject 4" in w.of.press_said, (times, w.of.press_said)
+        assert not said("THE LENS SAID NOTHING", lines), said("THE LENS SAID NOTHING", lines)
+        assert said(f"cam1 Auto Focus: the lens says {w.of.said:g} (was {before})", lines), Keep.lines[lines:]
+    # The second one lands elsewhere, and is pressed just as the first has nearly come to rest.
+    w.slider(0.2)
+    t = clock.t
+    w.mm.send_cam_autofocus(1)
+    w.run(9, until=lambda: w.of._said_t > t and clock.t - w.of._said_t > ff.REST_S - 0.25)
+    assert w.of._pressed and w.of._pressed.spoke, "the first one was not waited for any more"
+    w.sees, first = 1.05 * w.away(3), w.of.said
+    w.press()
+    assert w.of.said != first and w.of.presses[-1].said == w.of.said, (first, w.of.said, w.of.presses[-1].said)
+    w.sees, w.lens_told, w.af = None, real, luck
+    w.lens.alive, lines = False, len(Keep.lines)
+    w.mm.send_cam_autofocus(1)
+    w.run(1.1)
+    w.press()
+    assert "at its own switch" in w.of.press_said and said("THE LENS SAID NOTHING", lines), w.of.press_said
+    w.lens.alive = True
+    print("   pressed twice in a second: that is one press, and not a dead lens   OK")
+
     w.on(3, B)
     n = len(w.of.presses)
     w.just_on()
@@ -1628,6 +1666,7 @@ def set_and_slider():
         w.set()
         assert w.of.shown().set == f"Focus set for Subject 1, {w.of.presses[-1].distance / 10:.0f} cm away.", w.of.shown().set
     n = len(w.of.presses)
+    assert background_writer.finish(60)
     again = ff.FocusFollow(w.mm, clock=lambda: clock.t, file=w.file).of(1)
     assert sum(p.sure for p in again.presses) == 3 and len(again.presses) == n
     print("   Set right after the slider: that very place is kept, also in the file, and it goes back there   OK")
@@ -2436,8 +2475,10 @@ def kept():
     begin("13. the file, and the log")
     w = World()
     w.map()
+    assert background_writer.finish(60)                         # another thread writes it
     assert w.file.exists() and json.loads(w.file.read_text())["mounts"]["1"]["maps"], "mapped, and not kept"
     w = ready(40, slots=(0, 2))
+    assert background_writer.finish(60)
     again = ff.FocusFollow(w.mm, clock=lambda: clock.t, file=w.file)
     of = again.of(1)
     assert again.used and not of.on, "following is on at the start"
@@ -2458,7 +2499,16 @@ def kept():
         assert len(Keep.lines) > n and Keep.lines[-1][0] == "WARNING", f"{text!r}: not a word in the log"
         n = len(Keep.lines)
     nothing.of(1).maps = w.of.maps
-    nothing._save()
+    replace, free = background_writer.os.replace, threading.Event()
+    background_writer.os.replace = lambda a, b: free.wait(10) and replace(a, b)
+    try:
+        t = time.monotonic()
+        nothing._save()
+        assert time.monotonic() - t < 1, "the window waits for the disk"
+        free.set()
+        assert background_writer.finish(60)
+    finally:
+        background_writer.os.replace = replace
     assert json.loads((HOME / "none" / "there.json").read_text())["mounts"]["1"]["maps"][0]["zoom"] == 40
     assert World().runs is False, "nobody has ever opened it on this PC, and it runs"
     there = World(file=w.file)

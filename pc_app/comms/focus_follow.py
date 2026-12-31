@@ -45,12 +45,12 @@ import itertools
 import json
 import logging
 import math
-import os
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Optional
 
+import background_writer
 from .protocol import MountFlag, MountState, PositionPayload
 
 log = logging.getLogger(__name__)
@@ -1032,7 +1032,8 @@ class FocusOf:
             p.spoke = self._said_t
         # Auto Focus hunts, so the lens speaks even if all was sharp before: 8 of 8 on the bench.
         # In a camera that has been on for days it may be dead, and then where the lens is has
-        # nothing to do with what is in front of it.
+        # nothing to do with what is in front of it.  Not so if it is pressed again while the
+        # lens still speaks of the first time: on 2026-12-31 that second press got no word.
         why = self._no_camera()
         if why or not p.set and p.spoke is None and now - p.t >= UNMOVED_S:
             self._pressed = None
@@ -1053,7 +1054,8 @@ class FocusOf:
                 rests = p.place is not None and self._fits(p.place) or (
                     now - max([self._said_t, *filter(None, self._sent_at.values())]) >= REST_S)
             else:
-                rests = p.spoke is not None and (now - self._said_t >= REST_S or now - p.spoke >= AT_LAST_S)
+                rests = p.spoke is not None and (now - max(self._said_t, p.t) >= REST_S or
+                                                 now - p.spoke >= AT_LAST_S)
             if rests and (p.stood is not None or now - p.t >= 2.0):
                 p.rest, self._asked = now, now
                 self._mm.ask_position(self.id)
@@ -1492,12 +1494,16 @@ class FocusOf:
                 self._hand = self._scale = None
             # A slider puts the focus where somebody sees that it is right; Auto Focus puts it on
             # what it sees itself.
-            if self._pressed and not self._pressed.set:
+            before = self._pressed if self._pressed and not self._pressed.set else None
+            if before:
                 self.press_said = ""                # nobody waits for that any more
             self._put = self._pressed = None
             self.set_said = ""
             if what == "autofocus":
-                self._pressed = _Pressed(t, self.said)
+                self._pressed = p = _Pressed(t, self.said)
+                if before:                          # pressed twice: one press, for what the lens
+                    p.was = before.was              # has said since the first counts as well
+                    p.spoke = t if before.spoke or self._said_t > before.t else None
                 self.press_said, self._asked = "Auto Focus…", now
                 self._mm.ask_position(self.id)
             else:
@@ -1677,10 +1683,6 @@ class FocusFollow:
                                     "said": list(m.said.items())} for m in of.maps],
                           "presses": [plain(p) for p in of.presses]}
                  for i, of in sorted(self._of.items()) if of.maps or of.presses}
-        try:
-            self._file.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self._file.with_suffix(".tmp")
-            tmp.write_text(json.dumps({"mounts": known}, indent=1))
-            os.replace(tmp, self._file)
-        except OSError as e:
-            log.warning("FOCUS: the trial's file cannot be written: %s", e)
+        background_writer.save(
+            self._file, json.dumps({"mounts": known}, indent=1),
+            lambda e: log.warning("FOCUS: the trial's file cannot be written: %s", e))

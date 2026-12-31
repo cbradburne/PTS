@@ -12,6 +12,10 @@ same for background threads, which otherwise die with a traceback on stderr that
 nobody at the rig sees.  The bridge's own threads guard themselves; this covers
 everything else.
 
+What Qt has to say, and Python's warnings, are logged as well.  By themselves they go
+straight to the terminal, from the thread they come up in, mostly the window's: and that
+one stood still if the terminal was stuck (see background_writer.py).
+
 Each distinct error is logged in full once a minute at most, with a count of the
 repeats in between.  A fault in a fast timer would otherwise write a traceback
 on every tick, and ten-megabyte logs rotate the whole history out within minutes
@@ -19,7 +23,9 @@ on every tick, and ten-megabyte logs rotate the whole history out within minutes
 """
 from __future__ import annotations
 
+import atexit
 import logging
+import re
 import sys
 import threading
 import time
@@ -61,9 +67,11 @@ def _report(where: str, outcome: str, exc_type, exc, tb) -> None:
     if not full:
         return
     text = "".join(traceback.format_exception(exc_type, exc, tb)).rstrip()
-    again = (f" — it also happened {repeats} more time(s) since the last report"
-             if repeats else "")
-    log.error("UNHANDLED ERROR in %s — %s%s\n%s", where, outcome, again, text)
+    log.error("UNHANDLED ERROR in %s — %s%s\n%s", where, outcome, _again(repeats), text)
+
+
+def _again(repeats: int) -> str:
+    return f" — it also happened {repeats} more time(s) since the last report" if repeats else ""
 
 
 def _event_loop_running() -> bool:
@@ -103,7 +111,29 @@ def _on_thread_error(args) -> None:
         threading.__excepthook__(args)
 
 
+_QT_LEVELS = {"QtDebugMsg": logging.INFO, "QtInfoMsg": logging.INFO,
+              "QtCriticalMsg": logging.ERROR, "QtFatalMsg": logging.ERROR}
+
+
+def _on_qt_message(kind, where, text) -> None:
+    try:
+        same = re.sub(r"0x[0-9a-f]+|\d+", "#", text)           # other numbers, the same message
+        full, repeats = _due(("Qt", same))
+        if full:
+            part = f" {where.category}" if where.category not in (None, "default") else ""
+            log.log(_QT_LEVELS.get(kind.name, logging.WARNING), "QT%s: %s%s", part, text, _again(repeats))
+    except Exception:
+        pass                                    # nothing in Qt may fail because of a message
+
+
 def install() -> None:
     """Route unhandled errors to the log.  Call once, after logging is set up."""
     sys.excepthook = _on_main_error
     threading.excepthook = _on_thread_error
+    logging.captureWarnings(True)
+    try:
+        from PyQt6.QtCore import qInstallMessageHandler
+    except ImportError:
+        return
+    qInstallMessageHandler(_on_qt_message)
+    atexit.register(qInstallMessageHandler, None)       # Qt may speak when Python is gone

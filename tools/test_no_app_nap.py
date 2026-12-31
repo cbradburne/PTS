@@ -8,7 +8,9 @@ late.  On 2026-12-23 the app stood still for 25 s and greyed a mount that was fi
 
 What macOS then does with it takes a minute on a real screen to see, so it is not
 measured here: only that the app asks, asks for the right thing, asks in time, and
-starts whatever the answer is.
+starts whatever the answer is.  How to see it is in no_app_nap.py, and it was seen on
+2026-12-31: without LATENCY_CRITICAL the disk and the processor were held back after 31 s
+out of sight, and with it nothing was.
 """
 import logging, os, pathlib, re, subprocess, sys
 
@@ -17,7 +19,8 @@ sys.path.insert(0, str(REPO / "pc_app"))
 import no_app_nap
 
 print("1. what it asks for:")
-IDLE_SLEEP_OFF = 1 << 20                          # NSProcessInfo.h
+IDLE_SLEEP_OFF   = 1 << 20                        # NSProcessInfo.h
+LATENCY_CRITICAL = 0xFF00000000
 assert no_app_nap._USER_INITIATED == 0x00FFFFFF & ~IDLE_SLEEP_OFF, \
     f"{no_app_nap._USER_INITIATED:#x} is not 'the user asked for this, and the computer may still sleep'"
 print("   no App Nap, and the computer's own sleep left alone        OK")
@@ -31,6 +34,16 @@ if sys.platform == "darwin":
 import ctypes, ctypes.util, os, subprocess
 import no_app_nap
 no_app_nap._USER_INITIATED |= 1 << 20
+real, asked = ctypes.CFUNCTYPE, []
+def noting(*types):
+    def bind(function):
+        call = real(*types)(function)
+        def sent(*args):
+            asked.append(args[2:])
+            return call(*args)
+        return sent
+    return bind
+ctypes.CFUNCTYPE = noting
 objc = ctypes.cdll.LoadLibrary(ctypes.util.find_library("objc"))
 objc.objc_autoreleasePoolPush.restype = ctypes.c_void_p
 objc.objc_autoreleasePoolPop.argtypes = [ctypes.c_void_p]
@@ -38,11 +51,15 @@ pool = objc.objc_autoreleasePoolPush()
 took = no_app_nap.stay_awake()
 objc.objc_autoreleasePoolPop(pool)
 held = subprocess.run(["pmset", "-g", "assertions"], capture_output=True, text=True).stdout
-print(took, any(f"pid {os.getpid()}(" in line for line in held.splitlines()))
+print(took, any(f"pid {os.getpid()}(" in line for line in held.splitlines()),
+      *(args[0] for args in asked if len(args) == 2))
 """
     got = subprocess.run([sys.executable, "-c", HELD], cwd=REPO / "pc_app", capture_output=True, text=True, timeout=60)
-    assert got.returncode == 0 and got.stdout.split() == ["True", "True"], \
+    said = got.stdout.split()
+    assert got.returncode == 0 and said[:2] == ["True", "True"], \
         f"took it, still holds it: {got.stdout!r}, exit {got.returncode} {got.stderr[-400:]!r}"
+    assert said[2:] == [str(0x00FFFFFF | LATENCY_CRITICAL)], \
+        f"asked for {[hex(int(n)) for n in said[2:]]}: the disk and the processor can still be held back"
     print("   macOS takes it, and it lasts                               OK")
 else:
     print("   macOS takes it                                             SKIPPED, this is not a Mac")

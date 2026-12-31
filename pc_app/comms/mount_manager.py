@@ -88,6 +88,7 @@ from .limit_find import axis_word, find_speed_unit, describe_limit_find, describ
 from .homing import Homed, Homing
 from .position_log import MoveLog, ASK_S
 from .reboot_check import NodeReport, rebooted, held_up
+from .rounds import Rounds
 
 log = logging.getLogger(__name__)
 
@@ -763,7 +764,9 @@ class MountManager(QObject):
         # Heartbeat timer
         self._hb_timer = QTimer(self)
         self._hb_timer.setInterval(HEARTBEAT_INTERVAL_MS)
-        self._hb_timer.timeout.connect(self._heartbeat)
+        self._hb_timer.timeout.connect(self._beat)
+        # A shorter stop greys nobody: that takes three seconds without an answer.
+        self._beats = Rounds(HEARTBEAT_TIMEOUT_MS / 1000 - 0.5)
         self._hb_timer.start()
 
         # Settings > "Log every move": where each axis goes, in comms.log.
@@ -1283,6 +1286,9 @@ class MountManager(QObject):
         st = self._states.get(mount_id)
         if not st or not st.connected:
             return
+        now = time.monotonic()
+        if self._listening_since(now) >= now:
+            return                     # its answers may be there, and nobody reads them
         st.unacked += 1
         if st.unacked >= self.UNACKED_LIMIT and not st.unresponsive:
             self._set_mount_online(
@@ -1932,7 +1938,6 @@ class MountManager(QObject):
                         self._send(pkt_get_subjects(mid))
                 self.mount_status_updated.emit(mid)
             except Exception as e:
-                print(f"!!! CRITICAL ERROR: Failed to decode STATUS from {mid}: {e}")
                 log.warning(f"Bad STATUS from mount {mid}: {e}")
 
         elif pkt.cmd == Cmd.CAM_STATUS:
@@ -2208,6 +2213,20 @@ class MountManager(QObject):
     # Heartbeat
     # ------------------------------------------------------------------
 
+    def _listening_since(self, now: float) -> float:
+        """Since when the app has asked and read without standing still itself (rounds.py).
+        `now` if it is held up at this moment."""
+        reads = getattr(self._bridge, "reading_since", None)
+        return max(self._beats.since(now), reads(now) if reads else 0.0)
+
+    def _beat(self) -> None:
+        """The heartbeat's timer.  It comes late only if the window itself stood still."""
+        stood = self._beats.come_round(time.monotonic())
+        if stood:
+            log.warning("PC APP: the window stood still for %.1f s.  That was this computer, "
+                        "not the hub or a mount.", stood)
+        self._heartbeat()
+
     def _heartbeat(self) -> None:
         if self._bridge.connected:
             self._dropped.clear()
@@ -2224,8 +2243,11 @@ class MountManager(QObject):
         # With or without a hub.  Until 2026-12-24 this was left out without one,
         # so every mount went on showing active for as long as the hub was away.
         now_ms = time.monotonic() * 1000
+        # What stood still before that was the app: each mount has its three seconds afresh.
+        listening_ms = 1000 * self._listening_since(now_ms / 1000)
         silent = [mid for mid, st in self._states.items()
-                  if st.connected and (now_ms - st.last_pong_ms) > HEARTBEAT_TIMEOUT_MS]
+                  if st.connected
+                  and now_ms - max(st.last_pong_ms, listening_ms) > HEARTBEAT_TIMEOUT_MS]
         # Every reason first, against the states as they stood: when the hub
         # goes, all five time out in this one pass, and judged one by one the
         # last would find no mount left "on" to compare with.

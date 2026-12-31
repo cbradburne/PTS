@@ -32,6 +32,7 @@ from typing import Callable, Optional
 import serial
 import serial.tools.list_ports
 
+import background_writer
 from .protocol import (PacketReader, Packet, Cmd, decode_health, bridge_reinits, ParseError,
                        build_packet, sets_moving, MOUNT_BROADCAST,
                        HEALTH_FLAG_BLE_BUILD, HEALTH_FLAG_BLE_LINK,
@@ -52,6 +53,7 @@ from .protocol import (PacketReader, Packet, Cmd, decode_health, bridge_reinits,
                        HUB_NET_P_UDP4, HUB_NET_P_TCP4, HUB_NET_P_IP4,
                        HUB_NET_P_UDP6, HUB_NET_P_IP6, HUB_NET_P_OTHER)
 from .reboot_check import NodeReport, rebooted, wrapped
+from .rounds import Rounds
 from .startup_quiet import StartupQuiet, start_up_reason, START_UP_S
 from .fw_update import is_taking
 from .fw_versions import FirmwareWatch, decode_fw_record
@@ -462,6 +464,9 @@ class Bridge:
         self._tx_queued_count = 0       # packets handed to send()
         self._tx_written_count = 0      # packets actually written to the wire
         self._last_rx_t: Optional[float] = None   # monotonic ts of last RX bytes
+        # A read takes 0.1 s at most.  A mount is greyed after 3 s, and was last asked up to
+        # a second before the reading stopped.
+        self._reads = Rounds(1.0)
         self._last_tx_t: Optional[float] = None   # monotonic ts of last TX write
 
         # ── ACK round-trip tracking (the key stall discriminator) ──────────
@@ -814,6 +819,7 @@ class Bridge:
                     if not up:
                         self._connected = False
                 if not up:
+                    self._reads.pause()
                     self._empty_reads = 0      # the next link starts from nothing
                     if transport:
                         # Release the dead handle so the OS frees the port before
@@ -835,6 +841,10 @@ class Bridge:
                 if away:
                     away.over()
                     away = None
+                stood = self._reads.come_round(time.monotonic())
+                if stood:
+                    log.warning("PC APP: nothing was read from the hub for %.1f s.  That was this "
+                                "computer, not the hub or a mount.", stood)
                 try:
                     data = transport.read(256)
                     if not self._mine(link):
@@ -857,6 +867,7 @@ class Bridge:
         except Exception:
             log.exception("RX thread died with an unhandled exception")
         finally:
+            self._reads.pause()
             if self._mine(link):         # it died: its link is still there
                 log.warning("RX thread EXITING — no more packets will be received "
                             "until reconnect")
@@ -993,15 +1004,20 @@ class Bridge:
                     "  Phones on its WiFi may still work.  If it stays silent, unplug "
                     "the hub and plug it in again." if usb else "")
 
+    def reading_since(self, now: float) -> float:
+        """Since when the app has read from the hub without standing still itself."""
+        return self._reads.since(now)
+
     def silent_for(self) -> float:
         """Seconds since anything at all came from the hub (0 before it has)."""
         return time.monotonic() - self._last_rx_t if self._last_rx_t is not None else 0.0
 
     def no_answer_for(self) -> float:
         """The same for this connection alone: from when it was made, if nothing has
-        come through it yet.  0 if there has been none."""
+        come through it yet, and only while the app has listened.  0 if there has been none."""
+        now = time.monotonic()
         since = max(self._last_rx_t or 0.0, self._last_connect_t)
-        return time.monotonic() - since if since else 0.0
+        return max(0.0, now - max(since, self.reading_since(now))) if since else 0.0
 
     # Last summary logged per mount, so the 60 s resend does not repeat an
     # unchanged line into the log forever.  A mount that is DOWN is exempt: its
@@ -1517,16 +1533,13 @@ class Bridge:
         if now - self._node_state_written < self.NODE_STATE_WRITE_EVERY_S:
             return
         self._node_state_written = now
+        def failed(e):
+            log.debug("node_state save skipped: %s", e)
         try:
             import json
-            path = self._node_state_path()
-            path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_suffix(".tmp")
-            with open(tmp, "w") as fh:
-                json.dump(self._node_state_cur, fh)
-            tmp.replace(path)      # atomic — never leave a half-written file
+            background_writer.save(self._node_state_path(), json.dumps(self._node_state_cur), failed)
         except Exception as e:
-            log.debug("node_state save skipped: %s", e)
+            failed(e)
 
     # Satellite loop sections, matching the SSEC_* enum in esp32_satellite.ino.
     # A satellite reporting a slow pass says which of these it was inside; the
@@ -2345,9 +2358,10 @@ class Bridge:
         while failing the second — mount 4 spent an hour looking perfectly
         connected while dropping 79% of its commands.
         """
+        listening = self.reading_since(now)     # what nobody has read yet is not lost
         with self._diag_lock:
             for seq in [q for q, (t, _m) in self._cmd_ledger.items()
-                        if now - t > self.CMD_DEADLINE_S]:
+                        if now - max(t, listening) > self.CMD_DEADLINE_S]:
                 t, mnt = self._cmd_ledger.pop(seq)
                 if self.startup.quiet(mnt, t):
                     self.startup.fold(mnt, "lost")   # sent while it started up
@@ -2487,14 +2501,15 @@ class Bridge:
         Answers can be late or lost then without the link being stuck, and restarting
         the hub would throw the update away: on 2026-12-25 it was 11 s short of that.
         The board says so several times a second, so this ends with the update, or
-        with the link to that board; from then on everything counts afresh.
+        with the link to that board; from then on everything counts afresh.  The same
+        after the app itself stood still: the answers were there, nobody read them.
 
         Also prunes entries older than 60 s so the dict can't grow without bound
         (e.g. a permanently-absent mount queried every few seconds).
         """
         oldest = 0.0
         oldest_mount = 0
-        taken = self._fw_taken_t
+        taken = max(self._fw_taken_t, self.reading_since(now))
         with self._diag_lock:
             for s in [s for s, (t, _n, _m) in self._pending_acks.items()
                       if now - t > 60.0]:

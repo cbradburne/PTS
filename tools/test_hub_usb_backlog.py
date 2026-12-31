@@ -33,6 +33,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 REPO = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "pc_app"))
 
+import background_writer
 import serial
 from comms import bridge as B
 from comms.protocol import Cmd, build_packet
@@ -188,6 +189,7 @@ def start(*ports, state=None, attach=lambda b: None):
     """The app starts: connect(), then the receive loop until the last port has
     nothing more to say.  A port that is not there is the reason, as text.
     -> the sequence numbers it was handed."""
+    background_writer.finish(60)                         # what the last one still had to save
     STATE.unlink(missing_ok=True)
     if state:
         STATE.write_text(json.dumps(state))

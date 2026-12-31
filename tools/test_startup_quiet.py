@@ -82,6 +82,7 @@ except ImportError:
     print("   PyQt6 not installed: the mount manager needs it, skipping.")
     print("\nALL CHECKS PASSED")
     sys.exit(0)
+import background_writer
 from comms import bridge as B
 from comms import mount_manager as MM
 from comms import protocol as P
@@ -132,6 +133,7 @@ def health(uptime_s, txfail=0, reset=POWERON, node=BRIDGE, anomaly=False):
 
 
 def rig():
+    background_writer.finish(60)         # what the last one still had to save
     b = RigBridge()
     mm = MM.MountManager(b)
     log.take()
