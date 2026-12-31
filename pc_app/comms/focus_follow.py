@@ -64,9 +64,10 @@ FILE = Path.home() / "Documents" / "PTS" / "focus_trial.json"
 STEP      = 1 / 2048    # the camera takes no finer focus command
 EDGE      = 0.004       # so closely are both ends of the lens's travel looked for,
 PARTS     = 12          # and what is between them is tried in so many parts:
-ABOUT     = 28          # so many tries, more or less
+ABOUT     = 32          # so many tries, more or less
 QUIET_S   = 1.1         # while the lens moves the camera reports every 0.4 to 1.0 s: after this it stands
 NO_WORD_S = 1.8         # and if no report comes at all for so long, it is where it was
+HUNTS_S   = 2.5         # but after Auto Focus its last word came up to 1.94 s later, once after 1.2 of silence
 AT_LAST_S = 6.0         # one whose number never comes to rest is taken as it is after so long
 # A lens that has not said a word for so long does not move at all.  One that is sent somewhere
 # speaks within a second, but it took 5.5 when its camera had just been switched on (2026-12-30).
@@ -174,24 +175,38 @@ class Mapping:
         yield from (1.0, 0.0)
         if self.said[1.0] is None:                  # it was there already, and had never said so
             yield 1.0
+        if _same(self.said[0.0], self.said[1.0]):   # it does not move; or one of its two words got lost
+            yield from (1.0, 0.0)
         near, far = self.said[0.0], self.said[1.0]
         if _same(near, far) or near > far:
             self.failed = DEAD if _same(near, far) else ODD
             return
         yield from (0.25, 0.5, 0.75)
-        for end in (0.0, 1.0):                      # where the lens begins to move, and has arrived
-            while True:
-                still, moved = self._edge(end)
-                if abs(moved - still) <= EDGE:
-                    break
-                yield round((still + moved) / 2 / STEP) * STEP
-        a, b = self._edge(0.0)[0], self._edge(1.0)[0]
-        for i in range(1, PARTS):
-            c = round((a + (b - a) * i / PARTS) / STEP) * STEP
-            if min(abs(c - x) for x in self.said) > (b - a) / PARTS / 3:
+        sure: set[float] = set()
+        while self.done < 2 * ABOUT:
+            for end in (0.0, 1.0):                  # where the lens begins to move, and has arrived
+                while True:
+                    still, moved = self._edge(end)
+                    if abs(moved - still) <= EDGE:
+                        break
+                    yield round((still + moved) / 2 / STEP) * STEP
+            a, b = self._edge(0.0)[0], self._edge(1.0)[0]
+            for i in range(1, PARTS):
+                c = round((a + (b - a) * i / PARTS) / STEP) * STEP
+                if min(abs(c - x) for x in self.said) > (b - a) / PARTS / 3:
+                    yield c
+            # A report can be lost, and then the lens seems to have stayed where it was, or on its way
+            # there.  Both ends, where it leaves them, and what is odd between them are tried again
+            # until they say the same twice, and then what was looked for by them.  It speaks only when
+            # it moves, so the one where it is now comes last.
+            again = {0.0, a, b, 1.0, *self._odd(a, b)} - sure
+            if not again:
+                break
+            for c in sorted(again, key=lambda c: (c == self.now, c)):
+                before = self.said[c]
                 yield c
-        # A report can be lost, and then the lens seems to have stayed where it was.
-        yield from self._odd(a, b)
+                if self.said[c] == before:
+                    sure.add(c)
         if self._odd():
             self.failed = ODD
 
@@ -699,7 +714,10 @@ class FocusOf:
         self._zero: Optional[tuple[float, float]] = None
         self._count = 1
         self._ref, self._ref_on = st.ref_deg, False
-        self._la, self._la_t = st.look_at_status, -math.inf
+        # What it said last about where it is aimed, when, and is that from the end of a look-at move?
+        self._la, self._la_at, self._ended = st.look_at_status, -math.inf, False
+        # Was it on such a move when it was looked at last; and where it stood then, if that was known.
+        self._looked, self._known = False, None
         self._moved_t = -math.inf
         self._at_rest = False                       # did it stand when it was looked at last,
         self._chosen: Optional[tuple] = None        # and with which subject chosen?
@@ -886,8 +904,12 @@ class FocusOf:
     def _find_zero(self, now: float) -> None:
         """What the mount's pan and tilt count from.  It says so at Set Ref.  And as a subject
         is chosen, just before it turns there, and as a look-at move ends, it says where it is
-        aimed against that: with where its motors stood at that moment, the difference is it."""
-        st = self._state()
+        aimed against that: with where its motors stood at that moment, the difference is it.
+
+        That comes a moment before the word that it has set off, or that it stands.  Until
+        2026-12-31 the second kind was dropped if that word had not come yet, so after a restart
+        of the app the aim could stay unknown for slide after slide."""
+        st, stood, looked = self._state(), self._at_rest, self._looked
         on = bool(st.flags & MountFlag.REF_SET)
         if self._ref_on and not on:                 # it has started again, and counts from nought
             self._zero = None
@@ -897,33 +919,41 @@ class FocusOf:
             self._ref = st.ref_deg
             if self._ref:                           # its motors count on as they did
                 self._zero, self._unsettled = tuple(self._ref), True
-        la, pos = st.look_at_status, st.position
+        pos, la = self._stands_at(), st.look_at_status
+        if pos and st.position_at <= self._la_at:   # when it said that, a stick may have had the head
+            pos = None
+        known, self._known, leaves = self._known, pos, False
         if la is not self._la:
-            self._la, self._la_t = la, now if la is not None and la.ref_set else -math.inf
-        # Known since it moved last, as far as that was known before this moment.
-        stood = pos is not None and st.position_at > self._moved_t
-        self._at_rest = st.state in (MountState.IDLE, MountState.ERROR)
+            self._la, self._la_at, self._known, self._ended = la, now, None, False
+            if la and la.ref_set:
+                if stood:
+                    pos, leaves = known or pos, True
+                else:                               # without a subject a stick may have had it till now
+                    self._ended = looked and la.subject_id != 0xFF
+        self._at_rest = st.connected and st.state in (MountState.IDLE, MountState.ERROR)
+        self._looked = st.connected and st.state in (MountState.LOOK_AT_MOVE, MountState.LOOK_AT_PRE_AIM)
         self._chosen = self._key(self._subject(st.active_subject_id))
+        # As it leaves, that goes with where it was known to stand; as a look-at move ends, with where
+        # it is found to stand, if nothing else moves it first.
+        if pos and (leaves or self._ended):
+            if abs(self._rail(pos) - la.slider_pos_mm) < 0.5:
+                pan, tilt = self._counted(pos)
+                self._take_zero((la.pan_deg - pan, la.tilt_deg - tilt))
+        self._ended = self._ended and not pos and (self._at_rest or self._looked)
+        if (on and not pos and (self._zero is None or self._ended) and self._at_rest
+                and now - self._asked >= 0.5):
+            self._asked = now
+            self._mm.ask_position(self.id)
         if not self._at_rest:
             if now - self._moved_t > 0.5:           # it leaves the place that they were about
                 self.press_said = self.set_said = ""
             self._moved_t = now
-            if now - self._la_t > 0.3:              # it did not end with this, but began
-                self._la_t = -math.inf
-        if stood and self._la_t > -math.inf:
-            if (not pos.moving_mask & (_TURNING | _SLIDING)
-                    and abs(self._rail(pos) - la.slider_pos_mm) < 0.5):
-                pan, tilt = self._counted(pos)
-                self._take_zero((la.pan_deg - pan, la.tilt_deg - tilt))
-            self._la_t = -math.inf
-        elif (on and not stood and (self._zero is None or self._la_t > -math.inf) and st.connected
-                and st.state == MountState.IDLE and now - self._asked >= 0.5):
-            self._asked = now
-            self._mm.ask_position(self.id)
 
     def _take_zero(self, zero: tuple) -> None:
         if self._zero is None or max(abs(a - b) for a, b in zip(zero, self._zero)) > 0.5:
-            if self._zero is not None:
+            if self._zero is None:
+                log.info("FOCUS cam%d: it is known from now on where the camera is aimed", self.id)
+            else:
                 self._count += 1                    # what was aimed before cannot be compared
             self._zero, self._unsettled = zero, True
 
@@ -1053,8 +1083,10 @@ class FocusOf:
         elif not fresh and (p.rest or p.stood is None) and now - self._asked >= 0.4:
             self._asked = now                       # an answer can get lost
             self._mm.ask_position(self.id)
-        # Set, and off it goes at once: all is known that there is to know.
-        leaves = self._moved_t > p.t and p.place is not None and p.stood is not None
+        # Set, and off it goes at once: all is known that there is to know.  Its answers tell that it
+        # has set off up to 0.1 s before its state does.
+        moves = self._moved_t > p.t or st.position_at > p.t and st.position.moving_mask & (_TURNING | _SLIDING)
+        leaves = bool(moves) and p.place is not None and p.stood is not None
         if not p.rest and not leaves:
             if p.set:
                 rests = p.place is not None and self._fits(p.place) or (
@@ -1346,7 +1378,7 @@ class FocusOf:
         t = self._sent_at["autofocus"]
         if t is None or t < (self._sent_at["focus"] or -math.inf) or now - t > AT_LAST_S:
             return False
-        return self._said_t <= t or now - self._said_t < QUIET_S
+        return now - t < HUNTS_S or self._said_t <= t or now - self._said_t < QUIET_S
 
     def _turn_to(self, now: float, m: _Move, slot: int, where: tuple) -> None:
         """The head is on its way to this subject from here on, and the focus with it."""
