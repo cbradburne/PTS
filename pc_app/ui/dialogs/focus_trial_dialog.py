@@ -148,7 +148,9 @@ class FocusTrialDialog(QDialog):
 
         vl.addStretch(1)
         row = QHBoxLayout()
-        note = QLabel("It goes on with this window closed, and is off again when the app starts.")
+        note = QLabel("It goes on with this window closed, and after a restart of the app, until you "
+                      "switch it off here.")
+        note.setWordWrap(True)
         note.setStyleSheet(qss(_NOTE))
         row.addWidget(note, 1)
         close = QPushButton("Close")

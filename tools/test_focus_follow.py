@@ -51,8 +51,10 @@ WHAT THIS TEST IS PROTECTING.
   never the mount        whatever happens, it asks the mount where it is, and nothing else
   a fault of its own     switches the trial off for that camera, once and with a line in the log;
                          the others go on, and so does the app
-  the file               maps and presses are there again after a restart, and following is off;
-                         a damaged file does no harm
+  the file               maps and presses are there again after a restart, and following is on for the
+                         cameras that it was on for, until it is switched off: three evenings running
+                         the operator forgot that it began switched off.  Started in the middle of a
+                         slide it goes along from there; a damaged file does no harm
   the log                says what the trial would have had for every press, and how a move went
   the window             opens beside the others, and says all of it in words
 
@@ -270,14 +272,8 @@ class World:
                     raise AttributeError(name)
                 return lambda *a, **k: None
 
-        self.file = ff.FILE = file or HOME / f"{next(files)}.json"
-        self.mm = mount_manager.MountManager(Link())
-        self.mm._hb_timer.stop()
-        self.runs = self.mm._focus_timer.isActive()             # by itself, before anybody opens it
-        self.mm._focus_timer.stop()
-        self.trial = self.mm._focus
-        self.trial._clock = lambda: clock.t
-        self.of = self.trial.of(mid)
+        self.link, self.file = Link(), file or HOME / f"{next(files)}.json"
+        self.start_app()
         # (t, rail, the lens's dioptres, the subject's; on the way from another one in between)
         self.log = []
         self.was, self.done = 0xFF, 1.0
@@ -291,6 +287,29 @@ class World:
         self.camera(0, 7, struct.pack("<h", zoom))
         self.camera(0, 2, struct.pack("<h", round(2 * math.log2(f) * 2048)))
         self.run(1.5)
+
+    def start_app(self):
+        ff.FILE = self.file
+        self.mm = mount_manager.MountManager(self.link)
+        self.mm._hb_timer.stop()
+        self.runs = self.mm._focus_timer.isActive()             # by itself, before anybody opens it
+        self.mm._focus_timer.stop()
+        self.trial = self.mm._focus
+        self.trial._clock = lambda: clock.t
+        self.of = self.trial.of(self.mid)
+
+    def restart(self, words=6.0):
+        """The app is closed and started again, whatever the mount is doing.  That answers its
+        questions, and what it knows of the camera comes one word after the other, all in so long."""
+        assert background_writer.finish(60)
+        self.mm._focus_timer.stop()
+        self.ears.clear()
+        self.start_app()
+        self.config()
+        self.status()
+        self.list_subjects()
+        for i, what in enumerate(sorted(self.cached)):
+            self.later(words * (i + 1) / len(self.cached), lambda what=what: self.camera(*what, self.cached[what]))
 
     # ---- the radio
     def later(self, s, what):
@@ -1574,10 +1593,94 @@ def by_hand():
     w.sees = w.away(2) + 60.0
     w.mm.send_cam_autofocus(1)
     w.run(1.6)
+    w.run(5, until=lambda: not w.of._hunts(clock.t))
     was, w.sees = off(w)[-1], None
     assert w.of._pressed is not None and was < -0.1, (w.of._pressed, was)
     jump, _ = start(w, B)
     assert jump < 0.6 * -was, f"Auto Focus was {was:+.2f} out, and in its first second the slide jumps by {jump:.2f}"
+    # Off it goes a second after Auto Focus was pressed, as five times on the first evening.  Nobody
+    # knows yet where that comes to rest, and what the lens says is from its way there.
+    def hunting(w, wait, miss=0.0):
+        """It is 6 cm in front of the subject; Auto Focus takes it there, or so far behind; and so
+        long goes by.  When it has come to rest."""
+        w.lens.goal = w.lens.place_for(w.away(w.subject) - 60.0)
+        w.run(3)
+        w.sees = w.away(w.subject) + miss
+        w.mm.send_cam_autofocus(1)
+        w.run(wait)
+        return clock.t - wait + 1.65
+    for wait, seed in itertools.product((0.3, 1.0, 1.6), range(8)):
+        w = ready(40, seed=seed)
+        w.on(2, M)
+        w.press()
+        done = hunting(w, wait, 60.0 * (seed % 2))
+        w.slide(B, 40)
+        w.run(done - clock.t)
+        left = abs(off(w)[-1])
+        w.run(2.0)
+        worst = max(map(abs, off(w, done)))
+        assert worst < left + fine, (f"off it goes {wait} s after Auto Focus was pressed, that was {left:.2f} out, "
+                                     f"and then it is {worst:.2f} out: it began where the lens was on its way")
+        assert abs(off(w)[-1]) < fine, f"and two seconds later it is {off(w)[-1]:+.2f} out"
+    outs = []
+    for (a, b), wait in itertools.product(((0, 2), (2, 0), (3, 2)), (0.3, 1.0, 1.6)):
+        w = ready(40, seed=len(outs))                           # or to another subject: with the head
+        w.on(a, M)
+        w.press()
+        done = hunting(w, wait)
+        w.run(w.turn(b) + 1.5)
+        outs.append(max(map(abs, off(w, done))))
+    assert sum(outs) < len(outs) * fine and max(outs) < 2 * fine, [round(x, 3) for x in outs]
+    for seed in range(8):                                       # not known well enough: it is Auto Focus's
+        w = ready(12, slots=(0,), places=(A,), seed=seed)
+        w.zoom_to(40)
+        w.run(1)
+        w.map()
+        w.on(2, M)
+        w.lens.goal = w.lens.place_for(w.away(2))
+        w.run(3)
+        w.of._left = None
+        w.mm.send_cam_autofocus(1)
+        w.run(0.5)
+        t0 = clock.t
+        w.slide(M + 60, 15)
+        w.run(3)
+        assert w.of._move and w.of._move.unknown and not w.focus_sent(t0), "the lens was taken away from Auto Focus"
+    w = ready(40)                                               # and with the camera on nothing that it knows, along
+    w.run(w.recall(M, 90.0, 0.0) + 1)                           # the rail, it begins from where the lens is
+    w.sees = 3000.0
+    w.mm.send_cam_autofocus(1)
+    w.run(1.0)
+    w.turn(2)
+    w.run(2.0, until=lambda: w.of._move and w.of._move.slot == 2)
+    assert w.of.on and w.of._move, Keep.lines[-3:]
+    assert w.of._move.turn.slot is None, f"Auto Focus was on something else, and it begins from {w.of._move.turn}"
+    # The slider was moved since: that has the last word, also if the app does not hear for a second
+    # where the mount is.
+    for wait, lost in ((0.05, 0), (0.2, 0), (0.5, 0), (0.5, 6)):
+        w = ready(40)
+        w.on(2, M)
+        hunting(w, 0.3)
+        w.lose_next = lost
+        w.by_eye(near, wait)
+        t0 = clock.t
+        w.slide(B, 15)
+        w.run(4, until=lambda: w.of._move)
+        assert w.of._move and not w.of._hunts(clock.t), "the slider was moved, and Auto Focus is said to have the lens still"
+        w.run(4, until=lambda: w.focus_sent(t0))
+        w.run(1.0)
+        found = off(w, clock.t - 0.2)
+        assert max(abs(x - near) for x in found) < 0.06, f"Auto Focus, then the slider, {near:+.2f}: and it begins with {found[0]:+.2f}"
+    w = ready(40)                                               # and a lens that said nothing is where it was
+    w.on(2, M)
+    hunting(w, 9.0, 60.0)
+    told, was = w.lens_told, off(w)[-1]
+    w.lens_told = lambda what, value: None if what == 1 else told(what, value)
+    w.mm.send_cam_autofocus(1)
+    w.run(9)
+    jump, _ = start(w, B)
+    assert jump < 0.6 * -was, f"pressed again and it did not move, {was:+.2f} out; and it begins with a jump of {jump:.2f}"
+    print("   off it goes a second after Auto Focus was pressed: right from the start, slide or turn   OK")
     # Another one that is farther away, and almost in the same direction; chosen at once.
     w = World(zoom=40)
     w.map()
@@ -1591,6 +1694,13 @@ def by_hand():
     for slot in (1, 0, 1):                                      # and with the head, not after it
         w.run(w.turn(slot) + 1.0)
         assert abs(off(w)[-1]) < fine, f"to {w.subjects[slot][0]}, almost in the same direction: {off(w)[-1]:+.3f} out"
+    for slot in (0, 1):                                         # also while Auto Focus hunts on the one before
+        w.on(1 - slot, M)
+        hunting(w, 1.0)
+        w.turn(slot)
+        w.run(1.0, until=lambda: w.of._move and w.of._move.slot == slot)
+        assert w.of._move.turn.slot == 1 - slot, f"Auto Focus was on the one, and to the other it begins from {w.of._move.turn}"
+        w.run(4)
     print("   for the subject it was on, and for no other; nor if the camera was not on it   OK")
 
     # The lens is mapped anew just after: it goes back there, and the next move still begins with it.
@@ -2462,13 +2572,21 @@ def fault():
     assert len(lines) == 1 and not w.of.on and "switched itself off" in w.of.shown().trouble, (lines, w.of.shown())
     assert len(ticks) > 25, "a fault with one camera, and the others are left standing"
     w.run(20)
+    w.trial._save()                                             # as Auto Focus on another camera does
+    w.restart()
+    assert w.of.on and not w.of.fault, "a fault of its own, and the app forgot that following was on"
+    w.run(8)
+    w.of._settle = lambda now: 1 / 0
+    w.run(1)
+    assert not w.of.on
     del w.of._settle
     w.of.switch(True)
     t0 = clock.t
     w.slide(A, 60)
     w.run(4)
     assert w.focus_sent(t0) and not w.of.trouble, "switched on again, and it does nothing"
-    print("12. a fault of its own: off for that camera, said once, the others go on; on again when switched   OK")
+    print("12. a fault of its own: off for that camera, said once, the others go on; on again when switched, "
+          "or at the next start   OK")
 
 
 def kept():
@@ -2481,7 +2599,7 @@ def kept():
     assert background_writer.finish(60)
     again = ff.FocusFollow(w.mm, clock=lambda: clock.t, file=w.file)
     of = again.of(1)
-    assert again.used and not of.on, "following is on at the start"
+    assert again.used and of.on, "following was on, and is off at the start"
     assert [(m.lens, m.zoom, m._table) for m in of.maps] == [(m.lens, m.zoom, m._table) for m in w.of.maps]
     assert [(p.said, p.subject, p.distance) for p in of.presses] == [(p.said, p.subject, p.distance) for p in w.of.presses]
     assert abs(of.scale().ahead - w.of.scale().ahead) < 1e-6 and all(p.slot is None for p in of.presses)
@@ -2513,16 +2631,29 @@ def kept():
     assert World().runs is False, "nobody has ever opened it on this PC, and it runs"
     there = World(file=w.file)
     assert there.runs is True, "a lens has been mapped, and it does not run: Auto Focus in the app goes unheard"
-    assert not there.of.on and there.of.maps
-    print("   maps and presses are there again, following is off, a damaged file does no harm   OK")
+    assert there.of.on and there.of.maps
+    for damaged in (None, 1, "true", [True], {}):
+        old = json.loads(w.file.read_text())
+        old["mounts"]["1"]["following"] = damaged
+        (HOME / "bad.json").write_text(json.dumps(old))
+        of = ff.FocusFollow(w.mm, file=HOME / "bad.json").of(1)
+        assert not of.on and len(of.maps) == len(w.of.maps) and len(of.presses) == len(w.of.presses), damaged
+    old["mounts"]["1"].update(following=True, maps=[{"lens": 3}])
+    (HOME / "bad.json").write_text(json.dumps(old))
+    assert not ff.FocusFollow(w.mm, file=HOME / "bad.json").of(1).on, "nothing of it can be read, and it is on"
+    print("   maps and presses are there again, and following is on again; a damaged file does no harm   OK")
 
-    # What it kept on the day of the first try knew of no odd presses.
+    # What it kept on the day of the first try knew of no odd presses, nor whether it was on.
     old = json.loads(w.file.read_text())
+    assert old["mounts"]["1"].pop("following") is True
     for p in old["mounts"]["1"]["presses"]:
         assert p.pop("sure") is False
     (HOME / "old.json").write_text(json.dumps(old))
+    n = len(Keep.lines)
     of = ff.FocusFollow(w.mm, file=HOME / "old.json").of(1)
+    assert len(Keep.lines) == n, f"a file from an earlier version, and the log complains: {Keep.lines[n:]}"
     assert len(of.presses) == len(w.of.presses) and of.scale().ahead == w.of.scale().ahead
+    assert not of.on, "nobody has said yet that it is to stay on, and it is"
     print("   and what was kept before there were odd presses is read as well   OK")
 
     # Subjects are taught anew each time the mount is switched on, and the old ones stay in here.
@@ -2563,12 +2694,123 @@ def kept():
     print("   the log has every press with what the trial would have had, and every command of a move   OK")
 
 
+def left_on():
+    """"I must admit, at the start I forgot that "Following" started as OFF." (2026-12-30)"""
+    begin("14. the app is closed, and started again")
+    w = ready(12)
+    for left in ((True, False), (False, True), (False, False), (True, True), (True, False)):
+        for i, on in zip((1, 2), left):
+            w.trial.of(i).switch(on)
+        n = len(Keep.lines)
+        w.restart()
+        found = tuple(w.trial.of(i).on for i in (1, 2))
+        assert found == left, f"cameras 1 and 2 were left {left}, and are {found} after a restart"
+        assert tuple(bool(said(f"FOCUS cam{i} following is ON, as it was left", n)) for i in (1, 2)) == left
+    w.on(0, A)
+    w.press()                                                   # that goes to the same file
+    n = len(Keep.lines) + 1
+    w.restart()
+    assert w.of.on, "it was on after a restart, Auto Focus was pressed, and after the next it is off"
+    t0 = clock.t
+    w.run(60)
+    w.run(w.recall(B, 10.0, 0.0) + 2)
+    assert not w.focus_sent(t0), "the app was started, and the lens moves, on a mount that stands or is recalled"
+    assert len(Keep.lines) == n, Keep.lines[n:]
+    print("   each camera follows again if it did; and nothing is sent before there is a move to follow   OK")
+
+    # In the middle of a slide.  Once it has heard which lens that is, it goes along from where the
+    # lens is; and three seconds later it is as good as an app that was there all the time.
+    began, waited, more = clock.t, [], []
+    for zoom, speed, at in ((12, 100, 3.0), (25, 60, 5.0), (40, 40, 6.0), (40, 15, 45.0)):
+        for seed in (1, 2):
+            errors = []
+            for restart in (True, False):
+                clock.t = began
+                w = ready(zoom, seed=seed)
+                w.on(0, A)
+                w.press()
+                w.slide(B, speed)
+                w.run(at)
+                if restart:
+                    n = len(Keep.lines)
+                    w.restart()
+                    t0 = clock.t + 0.005
+                    w.run(20, until=lambda: w.focus_sent(t0))
+                    assert w.focus_sent(t0) and w.state == MountState.LOOK_AT_MOVE, "it was left on, and does not go along"
+                    heard, (_, _, lens, subject) = clock.t, w.log[-1]
+                    for line in ("following is ON, as it was left", "does not go along: " + ff.LISTENING, "goes along, OLYMPUS"):
+                        assert len(said("FOCUS cam1 " + line, n)) == 1, (line, Keep.lines[n:])
+                    w.run(0.3)
+                    assert abs(w.log[-1][2] - lens) < 0.3 * abs(subject - lens), (
+                        f"{zoom} mm: it was {subject - lens:+.2f} dioptres out, and leapt by {w.log[-1][2] - lens:+.2f}")
+                    waited.append(heard - t0)
+                w.run(90, until=lambda: w.state == MountState.IDLE)
+                late = [abs(lens - subject) for t, _, lens, subject in w.log if t > heard + ff.TURN_S + 1]
+                errors.append(sum(late) / len(late) / ff.sharp(zoom, 2.8))
+            more.append(errors[0] - errors[1])
+            assert more[-1] < 0.15, f"{zoom} mm, {speed} mm/s: out by {errors[0]:.2f} on average after a restart, else {errors[1]:.2f}"
+    print(f"   in the middle of a slide: it goes along {max(waited):.0f} s later, without a leap, and soon as well as ever   OK")
+
+    # It does not know yet where the camera is aimed.  Auto Focus, and off it goes a second later.
+    w = ready(40)
+    w.on(2, M)
+    w.restart()
+    w.run(8)
+    w.mm.send_cam_autofocus(1)
+    w.run(1.0)
+    t0 = clock.t
+    w.slide(B, 40)
+    w.run(5)
+    assert w.of._zero is None and w.of.on and w.focus_sent(t0), f"it does not go along: {Keep.lines[-3:]}"
+    assert abs(w.log[-1][2] - w.log[-1][3]) < 3 * ff.sharp(40, 2.8), f"and it is {w.log[-1][2] - w.log[-1][3]:+.2f} out"
+
+    w = ready(12, on=False)
+    w.on(0, A)
+    w.slide(B, 60)
+    w.run(5)
+    n = len(Keep.lines)
+    w.restart()
+    t0 = clock.t
+    w.run(15)
+    assert not w.focus_sent(t0) and len(Keep.lines) == n, f"it was left off, and goes along after a restart: {Keep.lines[n:]}"
+
+    # Why it does not go along is in the log, once, until it does.
+    w = ready(12)
+    w.on(0, A)
+    w.slide(B, 60)
+    w.run(5)
+    n = len(Keep.lines)
+    w.cam = False
+    w.run(30)
+    w.run(w.slide(A, 60) + 3)
+    lines = [m for _, m in Keep.lines[n:] if "trace: " not in m]
+    assert len(lines) == 1 and "ended early (The camera is not connected.)" in lines[0], lines
+    w.cam = True
+    w.run(w.slide(B, 60) + 3)
+    assert len(said("goes along, ", n)) == 1, Keep.lines[n:]
+    w.cam, n = False, len(Keep.lines)
+    for to in (A, B):
+        w.run(w.slide(to, 60) + 3)
+    lines = [m for _, m in Keep.lines[n:]]
+    assert lines == ["FOCUS cam1 does not go along: The camera is not connected."], lines
+    w.of.switch(False)
+    w.of.switch(True)
+    w.run(w.slide(A, 60) + 3)
+    assert len(said("does not go along: ", n)) == 2, "switched on again, and the log does not say why nothing comes of it"
+    w.cam, n = True, len(Keep.lines)
+    w.of.map_lens(clock.t)
+    w.slide(B, 60)
+    w.run(5)
+    assert w.of.mapping and not said("does not go along: ", n), "it is being mapped, and the log says that it is not"
+    print("   left off, it stays off; and why it does not go along is in the log, once   OK")
+
+
 def window():
-    begin("14. the window")
+    begin("15. the window")
     from PyQt6.QtCore import QPoint, QPointF, Qt
     from PyQt6.QtGui import QWheelEvent
     from PyQt6.QtTest import QTest
-    from PyQt6.QtWidgets import QPushButton, QWidget
+    from PyQt6.QtWidgets import QLabel, QPushButton, QWidget
     import ui.dialogs.focus_trial_dialog as dialog
     from ui.dialogs.camera_control_dialog import CameraControlDialog
     from ui.widgets import position_grid
@@ -2728,8 +2970,9 @@ def window():
     app.processEvents()
     assert "in front of Subject 4, so it is left out" in dlg._press.text(), dlg._press.text()
     assert "1 left out" in dlg._rows[2][1].text(), dlg._rows[2][1].text()
-    for label in (dlg._press, dlg._set):
-        assert label.height() >= label.heightForWidth(label.width()), f"its words are cut off: {label.text()}"
+    note = next(x for x in dlg.findChildren(QLabel) if "until you switch it off here" in x.text())
+    for label in (dlg._press, dlg._set, note):
+        assert label.wordWrap() and label.height() >= label.heightForWidth(label.width()), f"its words are cut off: {label.text()}"
     assert all(row[1].width() >= row[1].sizeHint().width() for row in dlg._rows[:3]), "a subject's words are cut off"
     dlg._set_btn.click()
     w.run(4)
@@ -2757,10 +3000,25 @@ def window():
     print("   opens from Camera Control, once, stays when that is closed; maps, stops, focuses, sets, switches;\n"
           "   the lens goes along with its slider, five times a second; and what it started goes on without it   OK")
 
+    # The app is started again, and the mount is not switched on yet.
+    w.online = False
+    w.restart()
+    dlg = dialog.FocusTrialDialog.open(w.mm, [1, 2, 3], main)
+    assert dlg._on_btn.text() == "Following: ON" and dlg._on_btn.isEnabled() and dlg._now.text() == "The mount is offline."
+    dlg._cams[2].click()
+    assert dlg._on_btn.text() == "Following: OFF" and not dlg._on_btn.isEnabled()
+    dlg._cams[1].click()
+    dlg._on_btn.click()
+    assert dlg._on_btn.text() == "Following: OFF" and not dlg._on_btn.isEnabled()
+    dlg.close()
+    w.restart()
+    assert not w.of.on, "switched off in the window, and on again after the next start"
+    print("   after a restart it shows which cameras are on, and one that is offline can be switched off   OK")
+
 
 if __name__ == "__main__":
     for part in (words, maps, meaning, presses, by_hand, set_and_slider, slides, even, turns, alone, never_the_mount,
-                 fault, kept, window):
+                 fault, kept, left_on, window):
         part()
     sys.stdout.flush()
     print("ALL CHECKS PASSED")

@@ -1,5 +1,6 @@
 """Keep the lens on a look-at subject while the mount moves.  A TRIAL: it does nothing until
-it is switched on, in Camera Control > Focus trial, and it is off again at every start.
+it is switched on, in Camera Control > Focus trial.  From then on it is on for that camera until
+it is switched off there, after a restart of the app too.
 
 A look-at move changes how far away the subject is, and the lens stays where it was focused.
 But where the subject is, is known, and so is how far away; the camera takes a focus command,
@@ -31,7 +32,8 @@ well enough, the lens is left alone for as long as it is likely the better pictu
 WHOEVER FOCUSES BY HAND IS RIGHT.  A move begins with the focus that they left, if the camera is
 on the subject, and goes over to what the trial knows on the way.  During a move the lens is
 theirs until it ends.  After an Auto Focus it goes over within three seconds, for that one may
-have been a little out.
+have been a little out.  While Auto Focus still hunts nobody knows where the lens is, and then
+the trial's own focus counts from the start (_hunts).
 
 Tried on the bench on 2026-12-30: the lens is where it was sent 0.8 s after the command, as it
 says itself, and the camera takes two or three commands a second.
@@ -654,7 +656,8 @@ class FocusOf:
         self.maps: list[LensMap] = []
         self.presses: list[Press] = []
         self.on = False
-        self.fault = False
+        self.wanted = False                         # as somebody switched it last: that is kept, and
+        self.fault = False                          # a fault of its own does not change it
         self.mapping: Optional[Mapping] = None
         self.stop_map = ""                          # why it is to stop, if it is
         self.trouble = ""
@@ -689,7 +692,7 @@ class FocusOf:
         self._left: Optional[float] = None          # where a move left the lens, if nobody focused since
         self._on: Optional[tuple] = None            # the subject that it was focused for last, if known
         self._places: list[tuple[float, float]] = []
-        self._unmapped: Optional[float] = None      # the zoom at which that was last said in the log
+        self._why = ""                              # it does not go along, as last said in the log
         self._asked = -math.inf
         self._read_t = -math.inf
         # What the mount's pan and tilt count from, against Set Ref; None: not known.
@@ -925,8 +928,11 @@ class FocusOf:
             self._zero, self._unsettled = zero, True
 
     def switch(self, on: bool) -> None:
-        self.on, self.trouble, self.fault = on, "", False
+        self.on = self.wanted = on
+        self.trouble = self._why = ""
+        self.fault = False
         log.info("FOCUS cam%d following switched %s", self.id, "ON" if on else "off")
+        self._keep()
 
     def give_up(self) -> None:
         """There is a mistake in here.  It must not be anybody's but the trial's."""
@@ -1266,11 +1272,11 @@ class FocusOf:
                           or self._no_camera()):
             self._places = []
             self._read_t = st.position_at           # an older answer says nothing about this move
-            if self.on and slot is not None and self.zoom != self._unmapped and not (
-                    self.mapping or self._maps() or self._no_camera()):
-                self._unmapped = self.zoom
-                log.info("FOCUS cam%d does not go along: %s, and not mapped at this zoom", self.id,
-                         self._lens_words())
+            if self.on and slot is not None and not self.mapping:
+                why = self._no_camera() or f"{self._lens_words()}, and not mapped at this zoom"
+                if why != self._why:
+                    self._why = why
+                    log.info("FOCUS cam%d does not go along: %s", self.id, why)
             return
         stands = m is not None and slot is None
         if stands:
@@ -1285,7 +1291,7 @@ class FocusOf:
                 return
             by_hand = self._held                    # since it is on its way; and not just before that
             m = self._move = _Move(now, said=self.said)
-            self.trouble = ""
+            self.trouble = self._why = ""
             log.info("FOCUS cam%d goes along, %s", self.id, self._lens_words())
         if by_hand and not m.held:
             m.held = by_hand
@@ -1295,6 +1301,7 @@ class FocusOf:
         why = self._no_camera() or ("" if self.on else "The trial was switched off.") or (
             "" if self._maps() else "The lens is not mapped at this zoom.")
         if why:
+            self._why = why
             self._end_move(now, why)
             return
         if self.said != m.said:
@@ -1312,7 +1319,7 @@ class FocusOf:
         if where is None or m.slot is None or m.held or self._subject(m.slot) is None:
             return
         if m.unknown:
-            if not self._better(m.slot, where[1]):
+            if not self._better(now, m.slot, where[1]):
                 return
             m.unknown = ""
             m.turn = self._from_here(now, m, m.slot, self._here(), where)
@@ -1333,6 +1340,14 @@ class FocusOf:
                            f"{100 * command:.2f}% {_word(close)}")
         self._check_lens(now, m)
 
+    def _hunts(self, now: float) -> bool:
+        """Has Auto Focus still got the lens, as far as is known?  What that says on the way is not
+        where it comes to rest."""
+        t = self._sent_at["autofocus"]
+        if t is None or t < (self._sent_at["focus"] or -math.inf) or now - t > AT_LAST_S:
+            return False
+        return self._said_t <= t or now - self._said_t < QUIET_S
+
     def _turn_to(self, now: float, m: _Move, slot: int, where: tuple) -> None:
         """The head is on its way to this subject from here on, and the focus with it."""
         s, spot = self._subject(slot), self._spot(slot, where[1])
@@ -1342,7 +1357,7 @@ class FocusOf:
             m.turn = self._from_here(now, m, slot, close, where)
         else:
             m.turn = _Turn(now, None if m.unknown or m.turn else m.slot, close, self._counted(where[0]))
-        m.unknown = "" if self._better(slot, where[1]) else (
+        m.unknown = "" if self._better(now, slot, where[1]) else (
             f"{s.name}: not known well enough at this zoom. Choose it, let the mount stand, and "
             "press Auto Focus.")
         self.trouble = m.unknown
@@ -1357,15 +1372,21 @@ class FocusOf:
 
     def _from_here(self, now: float, m: _Move, slot: int, close: Optional[float], where: tuple) -> _Turn:
         """From where the lens is, to that subject."""
-        turn, s = _Turn(now, None, close, self._counted(where[0])), self._subject(slot)
-        off = self._off(self._rail(where[0]), turn.aim, s)
+        turn, rail = _Turn(now, None, close, self._counted(where[0])), self._rail(where[0])
+        off = self._off(rail, turn.aim, self._subject(slot))
+        if off is not None and self._hunts(now):
+            # Then it is for the subject that is in the picture, and that may be this one already.
+            beside = {i: self._off(rail, turn.aim, s) for i, s in enumerate(self._state().subjects) if self._key(s)}
+            on = min(beside, key=beside.get)
+            if beside[on] <= ON_IT_DEG:
+                turn.slot = on
         # Another one can be almost in the same direction: to that it goes along with the head.
-        if close is not None and off is not None and off <= ON_IT_DEG and (
-                self._on in (None, self._key(s))):
+        elif close is not None and off is not None and off <= ON_IT_DEG and (
+                self._on in (None, self._key(self._subject(slot)))):
             turn.off = close - self._right(m, slot, where[1])
         return turn
 
-    def _better(self, slot: int, rail: float) -> bool:
+    def _better(self, now: float, slot: int, rail: float) -> bool:
         """Is the subject likely sharper with the lens where the trial would have it, than with
         the lens as it is?  Yes if the trial is sure enough; or if it was the trial that left it
         there, for then what it does not know is in the picture already; or if the lens is out
@@ -1375,7 +1396,7 @@ class FocusOf:
             return True
         if self._left is not None and _there(_close(self.said), self._left):
             return True
-        return abs(scale.out(spot, self.said)) > 2 * scale.doubt(spot)
+        return not self._hunts(now) and abs(scale.out(spot, self.said)) > 2 * scale.doubt(spot)
 
     def _rest(self, now: float, m: _Move, pos: PositionPayload, speed: float) -> None:
         """On its way the lens keeps to the curve.  Where the mount stands it goes to what somebody has
@@ -1672,6 +1693,9 @@ class FocusFollow:
                 of = self.of(int(mount_id))
                 of.maps = [LensMap(m["lens"], m["zoom"], m["said"], m["when"]) for m in has["maps"]]
                 of.presses = [Press(**{**p, "subject": tuple(p["subject"])}) for p in has["presses"]]
+                of.on = of.wanted = has.get("following") is True
+                if of.on:
+                    log.info("FOCUS cam%d following is ON, as it was left", of.id)
             except Exception as e:
                 log.warning("FOCUS: what %s says of cam%s is not understood: %s",
                             self._file.name, mount_id, e)
@@ -1679,10 +1703,11 @@ class FocusFollow:
     def _save(self) -> None:
         def plain(p: Press) -> dict:
             return {k: v for k, v in asdict(p).items() if k not in ("slot", "aim", "count")}
-        known = {str(i): {"maps": [{"lens": m.lens, "zoom": m.zoom, "when": m.when,
+        known = {str(i): {"following": of.wanted,
+                          "maps": [{"lens": m.lens, "zoom": m.zoom, "when": m.when,
                                     "said": list(m.said.items())} for m in of.maps],
                           "presses": [plain(p) for p in of.presses]}
-                 for i, of in sorted(self._of.items()) if of.maps or of.presses}
+                 for i, of in sorted(self._of.items()) if of.maps or of.presses or of.wanted}
         background_writer.save(
             self._file, json.dumps({"mounts": known}, indent=1),
             lambda e: log.warning("FOCUS: the trial's file cannot be written: %s", e))
