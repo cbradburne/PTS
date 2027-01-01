@@ -398,26 +398,26 @@ try:
 except fu.ImageError as e:
     assert "no built firmware" in str(e)
 # A Teensy's is a .hex, linked for one place in its flash.
-good = made(170_000, "teensyts3-2", version=7)
-img = fu.FwImage.of(good, "teensyts3-2")
-assert (img.kind, img.version, img.place, img.target) == (6, 7, 2, "teensyts3")
+good = made(170_000, "teensy-2", version=7)
+img = fu.FwImage.of(good, "teensy-2")
+assert (img.kind, img.version, img.place, img.target) == (6, 7, 2, "teensy")
 assert len(img.data) == 167 * 1024 and img.data[:4] == b"FCFB" and img.data[170_000:] == b"\xFF" * (167 * 1024 - 170_000)
 assert img.image == img.sha256[:4], "it would not know its own firmware again"
 lines = good.split(b"\r\n")
 def changed(at, new): return b"\r\n".join(lines[:at] + new + lines[at + 1:])
 for what, data, target, words in [
-        ("one for the other place", good,                          "teensyts3-1", "built for another place"),
-        ("one for the cable",   made(170_000, "teensyts3-0"),      "teensyts3-1", "built for another place"),
-        ("the other library's", good,                              "teensy-2",    "is the firmware for teensyts3, not for teensy"),
-        ("half of one",         good[:200_000 - 200_000 % 45],     "teensyts3-2", "damaged"),
-        ("one without its end", b"\r\n".join(lines[:-2]),          "teensyts3-2", "not all there"),
+        ("one for the other place", good,                          "teensy-1", "built for another place"),
+        ("one for the cable",   made(170_000, "teensy-0"),         "teensy-1", "built for another place"),
+        ("the other library's", good,                              "teensyts4-2", "is the firmware for teensy, not for teensyts4"),
+        ("half of one",         good[:200_000 - 200_000 % 45],     "teensy-2", "damaged"),
+        ("one without its end", b"\r\n".join(lines[:-2]),          "teensy-2", "not all there"),
         ("a bit flipped",       changed(77, [lines[77][:20] + (b"0" if lines[77][20:21] != b"0" else b"1") + lines[77][21:]]),
-                                                                   "teensyts3-2", "damaged"),
-        ("an ESP32's",          made(50_000),                      "teensyts3-2", "not a Teensy's firmware"),
-        ("a text",              b"hello\nthere\n",                 "teensyts3-2", "not a Teensy's firmware"),
-        ("a big one",           made(1_100_000, "teensyts3-2"),    "teensyts3-2", "too big"),
-        ("another chip's",      made(170_000, "teensyts3-2").replace(lines[1], b":10000000" + b"00" * 16 + b"F0", 1),
-                                                                   "teensyts3-2", "not a Teensy 4.1's")]:
+                                                                   "teensy-2", "damaged"),
+        ("an ESP32's",          made(50_000),                      "teensy-2", "not a Teensy's firmware"),
+        ("a text",              b"hello\nthere\n",                 "teensy-2", "not a Teensy's firmware"),
+        ("a big one",           made(1_100_000, "teensy-2"),       "teensy-2", "too big"),
+        ("another chip's",      made(170_000, "teensy-2").replace(lines[1], b":10000000" + b"00" * 16 + b"F0", 1),
+                                                                   "teensy-2", "not a Teensy 4.1's")]:
     try:
         fu.FwImage.of(data, target)
     except fu.ImageError as e:

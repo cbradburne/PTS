@@ -3,7 +3,7 @@
 #
 # USAGE
 #   tools/build.sh                    compile the default targets (* below)
-#   tools/build.sh hub p4display      compile only the targets named
+#   tools/build.sh hub display        compile only the targets named
 #   tools/build.sh flash hub [port]   compile and upload one target.  The port
 #                                     is found by itself when one board is
 #                                     plugged in; with several, name it.
@@ -14,16 +14,19 @@
 #   hubeth     *  the hub, wired: Waveshare ESP32-S3-ETH.  Same source as hub
 #   hubdemo       the XIAO hub with five made-up mounts and stored positions,
 #                 for screenshots without a rig.  Flash hub to go back
-#   p4display  *  the hub display: Waveshare ESP32-P4-WIFI6-Touch-LCD-7B
+#   display    *  the hub display: Waveshare ESP32-P4-WIFI6-Touch-LCD-7B
 #   amoled     *  a mount's AMOLED bridge board (radio, camera Bluetooth)
 #   sat        *  a satellite: Waveshare ESP32-S3-ETH
-#   teensy     *  a mount's Teensy 4.1, on our patched TeensyStep4
-#   teensyts3  *  the same mount on TeensyStep 3: what our own mounts run, and
-#                 what the manual names (firmware/teensy41_mount_ts3/README.md)
-#   teensy-1, teensy-2, teensyts3-1, teensyts3-2
+#   teensy     *  a mount's Teensy 4.1, on TeensyStep 3: what our own mounts run
+#                 (firmware/teensy41_mount_ts3/README.md)
+#   teensyts4  *  the same mount on our patched TeensyStep4, the older one
+#   teensy-1, teensy-2, teensyts4-1, teensyts4-2
 #                 the same for one of the two places in a Teensy's memory that
 #                 wireless updates go to.  The PC app builds and sends them; a
 #                 cable cannot put them on
+#   teensyts3, p4display
+#                 what teensy and display were called until January 2027.  Both
+#                 still work.  teensyts4 was called teensy then
 #   bench         ESP-NOW bench test, sending end: an amoled board
 #   benchrx       ESP-NOW bench test, receiving end: a hubeth-type board.
 #                 One sketch; set each board's role over serial (role tx/rx)
@@ -49,17 +52,17 @@
 #     CAM_REPLAY_MS=0        no replay of the camera's status
 #     CAM_PAIR_KEEP_WIFI=1   keep WiFi on while pairing a camera (a diagnostic)
 #     UI_PROFILE=1 or 2      screen timings in the health report (temporary)
-#   p4display:
+#   display:
 #     CHIP=prev3             a P4 older than silicon v3.00 (default: v3.x).
 #                            The wrong one flashes, then restarts endlessly
 #     DISPLAY_FLIP=0         the picture not turned 180° (it is by default)
 #     TOUCH_MIRROR_XY=0      if taps land in the diagonally opposite corner
 #     PAD_USB=0              no USB controller
-#   teensy, teensyts3: none.  The Teensy toolchain ignores the compiler flags
+#   teensy, teensyts4: none.  The Teensy toolchain ignores the compiler flags
 #   this script passes, so their switches are #defines in the source:
-#     TS3_SOFT_STOP          teensyts3, at the top of ts4_on_ts3.h.  0 (the
+#     TS3_SOFT_STOP          teensy, at the top of ts4_on_ts3.h.  0 (the
 #                            default) stops a rotating motor at once, as
-#                            teensy does; 1 decelerates it
+#                            teensyts4 does; 1 decelerates it
 #
 # On Windows, tools\build.bat builds the same targets except hubdemo, bench
 # and benchrx, and takes two options only, CHIP and SAT_NAME: its top says how.
@@ -149,16 +152,28 @@ case "${CHIP:-}" in
     prev3)        P4_VARIANT=prev3 ;;
     *) echo "CHIP must be prev3 (a P4 older than v3.00), or left unset"; exit 1 ;;
 esac
-FQBN_P4DISPLAY="esp32:esp32:esp32p4:ChipVariant=$P4_VARIANT,PSRAM=enabled,FlashSize=32M,PartitionScheme=app5M_fat24M_32MB,USBMode=hwcdc,CDCOnBoot=default"
+FQBN_DISPLAY="esp32:esp32:esp32p4:ChipVariant=$P4_VARIANT,PSRAM=enabled,FlashSize=32M,PartitionScheme=app5M_fat24M_32MB,USBMode=hwcdc,CDCOnBoot=default"
 
-# A Teensy's firmware runs only from where it was linked for: "teensyts3-1" is
-# teensyts3 for the first of the places that wireless updates go to
+# A Teensy's firmware runs only from where it was linked for: "teensy-1" is
+# teensy for the first of the places that wireless updates go to
 # (firmware/shared/fw_places.h).
 place_of() {
-    case "$1" in teensy-[12]|teensyts3-[12]) echo "${1##*-}" ;; esac
+    case "$1" in teensy-[12]|teensyts4-[12]) echo "${1##*-}" ;; esac
 }
 without_place() {
-    case "$1" in teensy-[12]|teensyts3-[12]) echo "${1%-*}" ;; *) echo "$1" ;; esac
+    case "$1" in teensy-[12]|teensyts4-[12]) echo "${1%-*}" ;; *) echo "$1" ;; esac
+}
+
+# The names that two targets had until January 2027 still work.
+name_now() {
+    case "$1" in
+        teensyts3)      _now=teensy ;;
+        teensyts3-[12]) _now="teensy-${1##*-}" ;;
+        p4display)      _now=display ;;
+        *)              echo "$1"; return ;;
+    esac
+    echo "$1 is called $_now now" >&2
+    echo "$_now"
 }
 
 # Build directory for a target.  Verbose builds get their own, because they
@@ -168,7 +183,7 @@ out_for() {
         echo "$OUT/$1-dbg"; return
     fi
     # The two P4 revisions are two different cores, so two directories.
-    if [ "$1" = "p4display" ] && [ "$P4_VARIANT" = "prev3" ]; then
+    if [ "$1" = "display" ] && [ "$P4_VARIANT" = "prev3" ]; then
         echo "$OUT/$1-prev3"; return
     fi
     echo "$OUT/$1"
@@ -183,11 +198,11 @@ sketch_for() {
         benchrx) echo "$REPO/firmware/espnow_bench" ;;
         sat)     echo "$REPO/firmware/esp32_satellite" ;;
         hubeth)  echo "$REPO/firmware/esp32_hub_eth" ;;
-        teensy)  echo "$REPO/firmware/teensy41_mount" ;;
-        # The mount on TeensyStep 3 instead of our TeensyStep4:
+        # The mount, on TeensyStep 3; and the same on our TeensyStep4:
         # firmware/teensy41_mount_ts3/README.md.
-        teensyts3) echo "$REPO/firmware/teensy41_mount_ts3" ;;
-        p4display) echo "$REPO/firmware/esp32_display_p4" ;;
+        teensy)  echo "$REPO/firmware/teensy41_mount_ts3" ;;
+        teensyts4) echo "$REPO/firmware/teensy41_mount" ;;
+        display) echo "$REPO/firmware/esp32_display_p4" ;;
         *)       echo "" ;;
     esac
 }
@@ -217,8 +232,8 @@ fqbn_for() {
         sat)     echo "$FQBN_SAT" ;;
         hubeth)  echo "$FQBN_HUBETH" ;;
         teensy)  echo "$FQBN_TEENSY" ;;
-        teensyts3) echo "$FQBN_TEENSY" ;;
-        p4display) echo "$FQBN_P4DISPLAY" ;;
+        teensyts4) echo "$FQBN_TEENSY" ;;
+        display) echo "$FQBN_DISPLAY" ;;
     esac
 }
 
@@ -320,9 +335,9 @@ props_for() {
     #   DISPLAY_FLIP=0     the picture not turned 180° (it is, by default)
     #   TOUCH_MIRROR_XY=0  if taps land in the diagonally opposite corner
     #   PAD_USB=0          no USB controller
-    #   DISPLAY_FLIP=0 tools/build.sh flash p4display
+    #   DISPLAY_FLIP=0 tools/build.sh flash display
     case "$1" in
-        p4display)
+        display)
             [ -n "${DISPLAY_FLIP:-}" ]    && _f="$_f -DDISPLAY_FLIP=$DISPLAY_FLIP"
             [ -n "${TOUCH_MIRROR_XY:-}" ] && _f="$_f -DTOUCH_MIRROR_XY=$TOUCH_MIRROR_XY"
             [ -n "${PAD_USB:-}" ]         && _f="$_f -DPAD_USB=$PAD_USB" ;;
@@ -389,7 +404,7 @@ compile_one() {
     # What a Teensy does first at every start, only a cable can mend.  So those
     # instructions are run here before they go onto one.
     case "$t" in
-        teensy|teensyts3)
+        teensy|teensyts4)
             if python3 -c "" >/dev/null 2>&1; then
                 python3 "$REPO/tools/check_teensy_start.py" "$(out_for "$t")"
             else
@@ -400,6 +415,7 @@ compile_one() {
 
 if [ "${1:-}" = "flash" ]; then
     t="${2:?usage: build.sh flash <target> [port]}"
+    t="$(name_now "$t")"
     port="${3:-}"
     if [ -n "$(place_of "$t")" ]; then
         echo "$t is for a wireless update: the PC app builds it and sends it."
@@ -425,7 +441,7 @@ if [ "${1:-}" = "flash" ]; then
                  | awk 'NR>1 && $1 ~ /^\/dev\// { print $1 }' | sort -u \
                  | grep -Ev 'debug-console|Bluetooth-Incoming-Port|wlan-debug|\.BLTH')"
         [ -n "$teensies" ] && cands="$(printf '%s\n' "$cands" | grep -vxF -e "$teensies")"
-        case "$t" in teensy|teensyts3) [ -n "$teensies" ] && cands="$teensies" ;; esac
+        case "$t" in teensy|teensyts4) [ -n "$teensies" ] && cands="$teensies" ;; esac
         # A real board is a USB serial device.  If any are present, ignore
         # whatever else is still in the list.
         usb="$(printf '%s\n' "$cands" \
@@ -441,7 +457,7 @@ if [ "${1:-}" = "flash" ]; then
         n="$(printf '%s\n' "$cands" | grep -c '[^[:space:]]')"
         if [ "$n" -eq 0 ]; then
             case "$t" in
-                teensy|teensyts3)
+                teensy|teensyts4)
                     echo "no Teensy found — is it plugged in?  If it is, press the small button"
                     echo "on it once, and run this again." ;;
                 *)  echo "no board port found — is it plugged in, with a cable that carries data and"
@@ -465,9 +481,10 @@ if [ "${1:-}" = "flash" ]; then
         --input-dir "$(out_for "$t")" -p "$port" "$(sketch_for "$t")"
 fi
 
-targets="${*:-hub hubeth p4display amoled sat teensy teensyts3}"
+targets="${*:-hub hubeth display amoled sat teensy teensyts4}"
 fails=""
 for t in $targets; do
+    t="$(name_now "$t")"
     compile_one "$t" || fails="$fails $t"
     echo ""
 done

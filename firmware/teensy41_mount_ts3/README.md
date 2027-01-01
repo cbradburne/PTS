@@ -1,13 +1,13 @@
-# Mount firmware on TeensyStep 3
+# The mount's Teensy firmware
 
-The Teensy 4.1 mount firmware built on **TeensyStep 3.0.0** instead of our
-TeensyStep4 copy.  Our own five mounts have run it since 2026-12-15, and the
-manual has new ones flashed with it.  `firmware/teensy41_mount`, on TeensyStep4,
-is kept in step with it, to go back to.
+What runs on a mount's Teensy 4.1, on **TeensyStep 3.0.0**.  `tools/build.sh flash
+teensy` puts it on, and our own five mounts have run it since 2026-12-15.
+`firmware/teensy41_mount` is the same firmware on our TeensyStep4 copy, the older
+one.  It is kept in step with this one, to go back to (`teensyts4`).
 
 ## What is in it
 
-| File | Against production (`firmware/teensy41_mount`) |
+| File | Against the older one (`firmware/teensy41_mount`) |
 |---|---|
 | `MountMotion.cpp` | the same file, unchanged |
 | `MountMotion.h` | the same, except that it includes `ts4_on_ts3.h` instead of `<teensystep4.h>` |
@@ -15,38 +15,41 @@ is kept in step with it, to go back to.
 | `ts4_on_ts3.h` | **the port**: TeensyStep4's interface, as MountMotion uses it, on TeensyStep 3. Each call's mapping is described at its top |
 | `protocol.h`, `shared` | the same |
 
-So the motion code is production's; only the library under it differs.
-`tools/test_teensy_ts3.py` keeps it that way: a change to the production files
-fails it until it is copied here.  It also checks the mapping against a stand-in
+So the motion code is the same in both; only the library under it differs.
+`tools/test_teensy_ts3.py` keeps it that way: a change to one of them fails it
+until the other has it too.  It also checks the mapping against a stand-in
 for TeensyStep 3.  The suites that run the motion code (`tools/mount_motion_rig.py`)
 build it over both libraries' real source.
 
 ## Build and flash
 
 ```bash
-tools/build.sh flash teensyts3
+tools/build.sh flash teensy
 ```
 
-On Windows: `tools\build.bat flash teensyts3 COMxx`.  Back to production:
-`tools/build.sh flash teensy`.  Either is a Teensy flash like any other:
-re-home and set ref 0/0 afterwards, as usual.
+On Windows: `tools\build.bat flash teensy COMxx`.  The older one is
+`tools/build.sh flash teensyts4`.  Re-home and set ref 0/0 afterwards, as after any
+Teensy flash.
 
 From then on a newer version of the same firmware can come without a cable (the
-manual's "Updating without a cable").  Changing between `teensy` and `teensyts3`
+manual's "Updating without a cable").  Changing between `teensy` and `teensyts4`
 cannot: each takes only its own.
+
+(Until January 2027 the two were called `teensyts3` and `teensy`.  Inside the
+firmware they still are: a Teensy takes an update by that name, so it stays.)
 
 The build uses the repo's `libraries/TeensyStep` (3.0.0).  The Arduino IDE
 would use whichever TeensyStep it has installed — 2.3.4 on this Mac — and
 fail, so build it with the script.
 
-On the USB serial monitor (115200) the banner reads `TeensyStep 3 test build
+On the USB serial monitor (115200) the banner reads `TeensyStep 3
 (firmware/teensy41_mount_ts3)`, and anything TeensyStep 3 reports prints as
 `[TS3] … error(s), last: …` or `[TS3] … warning(s), last: …`, at most once a
 second.
 
-## What is different on the bench
+## Against TeensyStep4
 
-Kept as production does it, so that a difference is the library's:
+Kept as the older one does it, so that any difference is the library's:
 - how `setMaxSpeed()`, `setAcceleration()` and the speed override behave, the
   acceleration limit of v²/2 included;
 - a rotation's stop, which takes effect at once (see below).
@@ -66,10 +69,10 @@ TeensyStep 3's own, the things to watch:
   ESP32 and the StallGuard pins.  Watch for lost commands and for limit finds.
 - **Timers** are taken at the start of a move and given back at its end by
   TeensyStep 3 itself; none of our timer fixes are needed.
-- Memory: about 9 KB more code and 32 KB more RAM than production; 336 KB of
+- Memory: about 9 KB more code and 32 KB more RAM than the older one; 336 KB of
   RAM is still free.
 
-## A finding: a rotation stops dead in production
+## A rotation stops dead, in both
 
 Our TeensyStep4's rotation interrupt stops a motor the moment its target speed
 is 0.  So `stopAsync()` on a rotating axis never decelerates.  The acceleration
@@ -80,7 +83,7 @@ watchdog stops the axis from full speed.  (So does a soft limit, in either build
 and whatever the setting below: it must not run on.)
 
 `TS3_SOFT_STOP`, at the top of `ts4_on_ts3.h`, chooses:
-- **0, the default:** at once, as production;
+- **0, the default:** at once, as the older one;
 - **1:** decelerate at that acceleration, as MountMotion's comments intend.  A
   stick let go then runs on by v²/2a.
 
@@ -90,7 +93,7 @@ eases to its target, and to rest when it is given up.
 The Teensy toolchain takes no extra compiler flags from the build script, so
 this is a change to the header, not an environment variable.
 
-## What to try, on one mount
+## What to try after changing from one to the other
 
 - **Jog** each axis, slow and fast: reversals and letting go of the stick, from
   the PC app, a display's controller and the web app.

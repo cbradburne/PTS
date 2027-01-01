@@ -80,16 +80,22 @@ if "%TARGET%"=="" (
     echo usage: tools\build.bat ^<target^>
     echo        tools\build.bat flash ^<target^> [port]
     echo.
-    echo targets: hub hubeth amoled sat teensy teensyts3 p4display
+    echo targets: hub hubeth display amoled sat teensy teensyts4
     goto :fail
 )
 
-REM teensy-1, teensyts3-2 and so on: a Teensy's firmware runs only from where it was
+REM The names that two targets had until January 2027 still work.
+if /i "%TARGET%"=="p4display" set "TARGET=display"
+if /i "%TARGET%"=="teensyts3" set "TARGET=teensy"
+if /i "%TARGET%"=="teensyts3-1" set "TARGET=teensy-1"
+if /i "%TARGET%"=="teensyts3-2" set "TARGET=teensy-2"
+
+REM teensy-1, teensyts4-2 and so on: a Teensy's firmware runs only from where it was
 REM linked for, and wireless updates go to two places of their own in its memory
 REM (firmware\shared\fw_places.h).  The PC app builds and sends these.
 set "PLACE="
 set "BASE=%TARGET%"
-for %%t in (teensy teensyts3) do for %%p in (1 2) do if /i "%TARGET%"=="%%t-%%p" (
+for %%t in (teensy teensyts4) do for %%p in (1 2) do if /i "%TARGET%"=="%%t-%%p" (
     set "PLACE=%%p"
     set "BASE=%%t"
 )
@@ -137,7 +143,7 @@ REM What a Teensy does first at every start, only a cable can mend.  So those
 REM instructions are run here before they go onto one.
 set "START="
 if /i "%TARGET%"=="teensy" set "START=1"
-if /i "%TARGET%"=="teensyts3" set "START=1"
+if /i "%TARGET%"=="teensyts4" set "START=1"
 if defined START (
     %PY% -c "" >nul 2>&1
     if errorlevel 1 (
@@ -232,24 +238,24 @@ if /i "%~1"=="sat" (
     set "SKETCH=firmware\esp32_satellite"
     set "SKETCHNAME=esp32_satellite.ino"
 )
+REM The mount, on TeensyStep 3.  firmware\teensy41_mount_ts3\README.md.
 if /i "%~1"=="teensy" (
-    set "FQBN=teensy:avr:teensy41:usb=serial,speed=600,opt=o2std"
-    set "SKETCH=firmware\teensy41_mount"
-    set "SKETCHNAME=teensy41_mount.ino"
-)
-REM The mount on TeensyStep 3 instead of our TeensyStep4: what our own mounts run, and
-REM what the manual names.  firmware\teensy41_mount_ts3\README.md.
-if /i "%~1"=="teensyts3" (
     set "FQBN=teensy:avr:teensy41:usb=serial,speed=600,opt=o2std"
     set "SKETCH=firmware\teensy41_mount_ts3"
     set "SKETCHNAME=teensy41_mount_ts3.ino"
+)
+REM The same mount on our TeensyStep4, the older one.
+if /i "%~1"=="teensyts4" (
+    set "FQBN=teensy:avr:teensy41:usb=serial,speed=600,opt=o2std"
+    set "SKETCH=firmware\teensy41_mount"
+    set "SKETCHNAME=teensy41_mount.ino"
 )
 REM The P4 hub display (Waveshare ESP32-P4-WIFI6-Touch-LCD-7B).  Built for v3.x
 REM chips, as the first board is; for a P4 older than v3.00 first
 REM   $env:CHIP="prev3"     (in the old Command Prompt: set CHIP=prev3)
 REM The flasher does not check: the wrong build flashes, then restarts endlessly.
 REM Its log is on the "UART" Type-C at 115200.
-if /i "%~1"=="p4display" (
+if /i "%~1"=="display" (
     set "FQBN=esp32:esp32:esp32p4:ChipVariant=postv3,PSRAM=enabled,FlashSize=32M,PartitionScheme=app5M_fat24M_32MB,USBMode=hwcdc,CDCOnBoot=default"
     if /i "%CHIP%"=="prev3" set "FQBN=esp32:esp32:esp32p4:ChipVariant=prev3,PSRAM=enabled,FlashSize=32M,PartitionScheme=app5M_fat24M_32MB,USBMode=hwcdc,CDCOnBoot=default"
     set "SKETCH=firmware\esp32_display_p4"

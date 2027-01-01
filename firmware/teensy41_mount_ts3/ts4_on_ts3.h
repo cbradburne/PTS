@@ -2,11 +2,11 @@
 /*
  * ts4_on_ts3.h — TeensyStep4's interface, as MountMotion uses it, on TeensyStep 3.
  *
- * The TeensyStep 3 test build of the mount (firmware/teensy41_mount_ts3).  Its
- * MountMotion.cpp is the production file unchanged and its MountMotion.h differs
- * only in including this instead of <teensystep4.h>, so what changes on the bench
- * is the library underneath, not the motion code.  tools/test_teensy_ts3.py keeps
- * it that way and checks the mapping below.
+ * The mount's firmware (firmware/teensy41_mount_ts3).  Its MountMotion.cpp is the
+ * same file as in the older one on TeensyStep4 (firmware/teensy41_mount), and its
+ * MountMotion.h differs only in including this instead of <teensystep4.h>, so what
+ * differs is the library underneath, not the motion code.  tools/test_teensy_ts3.py
+ * keeps it that way and checks the mapping below.
  *
  * TeensyStep4 here means OUR copy, libraries/TeensyStep4: 0.0.3 plus our fixes.
  * What each call did there, and what it does here:
@@ -63,12 +63,12 @@
 //     MountMotion sets just before a stopAsync() is never used.  A joystick
 //     hides it — the PC app and the displays ease the speed down before they send
 //     the stop — but a soft limit or the jog watchdog stops from full speed.
-//     Kept so that the first bench test changes the library and nothing else.
+//     Kept so that the two firmwares differ in the library and nothing else.
 //   1: decelerate at the acceleration set before it, as MountMotion's comments
 //     intend ("Soft stop — ... decelerate gently").  A stick let go then runs on
 //     by v²/2a.
 // Change the 0 below.  The Teensy toolchain takes no compiler flags from
-// tools/build.sh, so "TS3_SOFT_STOP=1 tools/build.sh flash teensyts3" builds 0
+// tools/build.sh, so "TS3_SOFT_STOP=1 tools/build.sh flash teensy" builds 0
 // without a word.
 #ifndef TS3_SOFT_STOP
 #define TS3_SOFT_STOP 0

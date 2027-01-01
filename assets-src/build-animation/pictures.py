@@ -12,7 +12,7 @@ from PIL import Image
 
 HERE = pathlib.Path(__file__).resolve().parent
 IMG = HERE.parents[1] / "docs" / "assets" / "img"
-WANT = {"hub": ("hub-home.png", 768, 82), "mount": ("mount-home.png", 360, 84), "pc": ("pc-app.png", 900, 80), "phone": ("phone-portrait.png", 300, 80)}
+WANT = {"hub": ("hub-home.png", 768, 82), "mount": ("mount-home.png", 360, 84), "pc": ("pc-app.png", 900, 80), "phone": ("phone-portrait.png", 300, 80), "tablet": ("ipad-landscape.png", 900, 80)}
 
 out = {}
 with tempfile.TemporaryDirectory() as tmp:

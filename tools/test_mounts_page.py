@@ -47,7 +47,7 @@ br = Bridge(); mm = MountManager(br)
 br.firmware.versions = fwv.Versions({
     "hub": [R(1, "2026-12-25", "One.")], "sat": [R(2, "2027-01-02", "Its name is kept."), R(1, "2026-12-25", "One.")],
     "amoled": [R(3, "2027-01-03", "Red."), R(2, "2027-01-02", "Green."), R(1, "2026-12-25", "One.")],
-    "teensyts3": [R(2, "2027-01-02", "Softer."), R(1, "2026-12-25", "One.")], "p4display": [R(1, "2026-12-25", "One.")]})
+    "teensy": [R(2, "2027-01-02", "Softer."), R(1, "2026-12-25", "One.")], "display": [R(1, "2026-12-25", "One.")]})
 DID = []
 U = br.updater
 U.start   = lambda boards: DID.append(("start", [b.name for b in boards]))
@@ -116,10 +116,10 @@ for (s, t), runs, state, said in [
     ((screen(3), teensy(1)), [f"version 3{BUILT}", "version 1, and 2 is out [amber]"], "", "Update"),
     ((screen(1), teensy(2)), ["version 1, and 3 is out [amber]", f"version 2{BUILT}"], "", "Update"),
     ((screen(1), teensy(1)), ["version 1, and 3 is out [amber]", "version 1, and 2 is out [amber]"], "", "Update"),
-    ((screen(3), None),      [f"version 3{BUILT}", f"{OLD}; 2 is out [amber]"], f"Teensy: by cable: {flash}teensyts3 [amber]", "(By cable)"),
+    ((screen(3), None),      [f"version 3{BUILT}", f"{OLD}; 2 is out [amber]"], f"Teensy: by cable: {flash}teensy [amber]", "(By cable)"),
     ((None, None),           [f"{OLD}; 3 is out [amber]", f"{OLD}; 2 is out [amber]"],
-     f"Round screen: by cable: {flash}amoled\nTeensy: by cable: {flash}teensyts3 [amber]", "(By cable)"),
-    ((screen(1), None),      ["version 1, and 3 is out [amber]", f"{OLD}; 2 is out [amber]"], f"Teensy: by cable: {flash}teensyts3 [amber]", "Update"),
+     f"Round screen: by cable: {flash}amoled\nTeensy: by cable: {flash}teensy [amber]", "(By cable)"),
+    ((screen(1), None),      ["version 1, and 3 is out [amber]", f"{OLD}; 2 is out [amber]"], f"Teensy: by cable: {flash}teensy [amber]", "Update"),
     ((screen(3), teensy(1, T | fwv.FLAG_WENT_BACK)), [f"version 3{BUILT}", "version 1, and 2 is out [amber]"],
      "Teensy: back on this version: the last update did not work out [red]", "Update"),
     ((screen(9), teensy(2)), [f"version 9{BUILT}", f"version 2{BUILT}"],

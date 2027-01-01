@@ -15,7 +15,7 @@
  *
  * Requires:
  *   - TeensyStep4      (https://github.com/luni64/TeensyStep4)
- *     (TS3) This test build has TeensyStep 3.0.0 under that interface instead
+ *     (TS3) This one has TeensyStep 3.0.0 under that interface instead
  *     (TS3) (ts4_on_ts3.h, libraries/TeensyStep): see README.md.
  *   - TMCStepper       (https://github.com/teemuatlut/TMCStepper)
  *   - EEPROM           (built-in Teensy)
@@ -2520,7 +2520,7 @@ static FwTeensy _fw_teensy(fw_why_not_go, [](const uint8_t *p, uint8_t n) {
     ESP_SERIAL.write(buf, build_packet(buf, MOUNT_WIRE, ++_tx_seq, CMD_FW_STATE, p, n));
 });
 // No password: the round screen has looked who sent it.
-static FwUpdate _fw_update(_fw_teensy, FW_KIND_TEENSYTS3, nullptr, "PTSFW1|teensyts3|");   // (TS3)
+static FwUpdate _fw_update(_fw_teensy, FW_KIND_TEENSY, nullptr, "PTSFW1|teensyts3|");   // (TS3)
 
 // ---------------------------------------------------------------------------
 // Setup
@@ -2543,8 +2543,8 @@ void setup() {
     while (!Serial && (millis() - t0) < 2000) {}
 
     Serial.println("\n=== Teensy 4.1 Mount ===");
-    Serial.println(FW_MARK("teensyts3", FW_VERSION_TEENSYTS3));   // (TS3)
-    Serial.println("    TeensyStep 3 test build (firmware/teensy41_mount_ts3)");   // (TS3)
+    Serial.println(FW_MARK("teensyts3", FW_VERSION_TEENSY));   // (TS3)
+    Serial.println("    TeensyStep 3 (firmware/teensy41_mount_ts3)");   // (TS3)
     Serial.printf("Mount ID: %d\n", THIS_MOUNT_ID);
 
     ESP_SERIAL.addMemoryForRead(_esp_rx, sizeof(_esp_rx));
@@ -2771,8 +2771,8 @@ void loop() {
             h.flags         = (anomaly && !periodic) ? 0x01 : 0x00;
             h.node_u32      = 0;
             FwInfo fw = {};
-            fw.kind    = FW_KIND_TEENSYTS3;      // (TS3)
-            fw.version = FW_VERSION_TEENSYTS3;   // (TS3)
+            fw.kind    = FW_KIND_TEENSY;      // (TS3)
+            fw.version = FW_VERSION_TEENSY;   // (TS3)
             fw.built   = fw_built_minutes(__DATE__, __TIME__);
             _fw_teensy.info(fw);
             uint8_t p[24 + HEALTH_FW_LEN];

@@ -12,8 +12,9 @@ nobody here, because nobody here starts from nothing any more.  So:
   3. every page is in the manual's list, and every link leads somewhere, down to the heading,
      and to a file that git takes along: one that .gitignore hides is there only on this computer
   4. the wires between the boards: the firmware's pins, the page's tables and the graphic
-  5. the graphic's chapters all play, have their still picture and their button, and each
-     sentence stays long enough to be read (needs node; without it these are left out)
+  5. the graphic's chapters all play, have their still picture and their button, every lead
+     ends in its plug, every radio line comes to its antenna once and passes the others by,
+     and each sentence stays long enough to be read (needs node; without it these are left out)
 
 Run directly, or via tools/run_tests.sh with the rest.  An argument names another copy of
 the project to check instead.
@@ -44,7 +45,7 @@ def fail_unless(ok, text):
 # ---- 1. the commands -------------------------------------------------------------------
 sh = set(re.findall(r"^        (\w+)\)\s+echo \"\$REPO/firmware/", read("tools/build.sh"), re.M))
 bat = set(re.findall(r'^if /i "%~1"=="(\w+)" \(\s*\n\s*set "FQBN=', read("tools/build.bat"), re.M))
-fail_unless({"hub", "hubeth", "sat", "amoled", "p4display", "teensyts3"} <= sh & bat,
+fail_unless({"hub", "hubeth", "sat", "amoled", "display", "teensy"} <= sh & bat,
             f"the build scripts' targets were not found: {sorted(sh)} and {sorted(bat)}")
 
 GUIDES = ([f"docs/manual/{p.name}" for p in sorted(MANUAL.glob("*.html"))]
@@ -66,7 +67,7 @@ for task in tasks:
                 == win.replace("py ", "", 1), f"VS Code's '{task['label']}' differs between Mac and Windows")
     fail_unless((REPO / mac.replace("python3 ", "").split()[0]).is_file(), f"{mac}: there is no such file")
     offered.update(re.findall(r" flash (\w+)", mac))
-BOARDS = {"hub", "hubeth", "sat", "p4display", "amoled", "teensyts3"}
+BOARDS = {"hub", "hubeth", "sat", "display", "amoled", "teensy"}
 fail_unless(offered == BOARDS, f"VS Code's tasks flash {sorted(offered)}, the boards are {sorted(BOARDS)}")
 for name in ("README.md", "docs/manual/install.html", "tools/setup.py"):
     there = set(re.findall(r"flash +(\w+)", read(name)))
@@ -184,16 +185,65 @@ globalThis.window = globalThis; globalThis.document = { createElement: () => ({ 
 for (const f of ["engine", "boards", "pictures", "cases", "scenes", "player"]) vm.runInThisContext(fs.readFileSync(D + f + ".js", "utf8"), f + ".js");
 const art = Object.fromEntries(Object.keys(PICTURES).map(k => [k, { width: 900, height: 560 }])), out = {};
 const good = m => m.every(Number.isFinite), walk = (x, see) => { see(x); for (const k of x.kids || []) walk(k, see); };
+/* How far a point is from a triangle, and from everything in the picture that is not itself a lead. */
+const sub = (a, b) => a.map((v, k) => v - b[k]), dot = (a, b) => a.reduce((s, v, k) => s + v * b[k], 0), hit = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+function toLine(p, a, b) { const d = sub(b, a), q = sub(p, a), k = hit(dot(q, d) / (dot(d, d) || 1), 0, 1); return Math.hypot(...q.map((v, i) => v - k * d[i])); }
+function toTriangle(p, a, b, c) {
+  const u = sub(b, a), v = sub(c, a), w = sub(p, a), uu = dot(u, u), uv = dot(u, v), vv = dot(v, v), wu = dot(w, u), wv = dot(w, v), d = uu * vv - uv * uv;
+  const s = (vv * wu - uv * wv) / d, r = (uu * wv - uv * wu) / d;
+  return d > 1e-12 && s >= 0 && r >= 0 && s + r <= 1 ? Math.hypot(...w.map((q, i) => q - s * u[i] - r * v[i])) : Math.min(toLine(p, a, b), toLine(p, b, c), toLine(p, c, a));
+}
+function nearest(p, things) {
+  let best = Infinity;
+  for (const x of things) {
+    const m = x.w, size = Math.hypot(m[0], m[1], m[2]), d = [p[0] - m[12], p[1] - m[13], p[2] - m[14]], q = [0, 4, 8].map(k => (d[0] * m[k] + d[1] * m[k + 1] + d[2] * m[k + 2]) / size ** 2);
+    const f = x.shape.f, ids = x.shape.i, at = k => [f[8 * ids[k]], f[8 * ids[k] + 1], f[8 * ids[k] + 2]];
+    if (!x.shape.ball) { const lo = [1e9, 1e9, 1e9], hi = [-1e9, -1e9, -1e9]; for (let k = 0; k < f.length; k++) if (k % 8 < 3) { lo[k % 8] = Math.min(lo[k % 8], f[k]); hi[k % 8] = Math.max(hi[k % 8], f[k]); } x.shape.ball = [lo, hi]; }
+    if (Math.hypot(...q.map((v, k) => v - hit(v, x.shape.ball[0][k], x.shape.ball[1][k]))) * size >= Math.min(best, 60)) continue;
+    for (let k = 0; k < ids.length; k += 3) best = Math.min(best, toTriangle(q, at(k), at(k + 1), at(k + 2)) * size);
+  }
+  return best;
+}
+/* Every lead ends in something, or leaves the picture.  (A radio beam stops up to 3.1 mm short.) */
+function loose(s, t) {
+  const things = [], leads = [], look = (x, a) => { a *= x.a; if (a < 0.05) return; if (x instanceof B3D.Lead) { if (a > 0.95) leads.push(x); } else if (x.shape) things.push(x); x.kids.forEach(k => look(k, a)); };
+  s.pose(t); s.root.place(); look(s.root, 1);
+  seen += leads.length;
+  for (const l of leads) for (const p of [l.points[0], l.points[l.points.length - 1]]) { const far = nearest(l.w ? B3D.M.point(l.w, p) : p, things) - l.r; if (far > 3.5 && far < 50) return `a lead hangs in the air ${far.toFixed(1)} mm from anything at ${t} s, at ${p.map(Math.round)}`; }
+  return "";
+}
+/* A radio line meets its own antenna once, at the tip, and keeps clear of the others: as seen in a picture 1280 wide. */
+const like = (a, b) => a.f.length === b.f.length && a.f.slice(0, 40).every((v, k) => v === b.f[k]), WHIPS = [BOARDS.whip(), BOARDS.whipBent()];
+function beams(s, t, cam) {
+  const lines = [], whips = [], look = (x, a) => { a *= x.a; if (a < 0.3) return; if (x.radio) lines.push(x); else if (x.shape) { const k = WHIPS.findIndex(w => like(w, x.shape)); if (k >= 0) whips.push([x, k]); } x.kids.forEach(q => look(q, a)); };
+  look(s.root, 1); radio += lines.length;
+  const draw = p => { const q = B3D.project(cam, 16 / 9, p); return [1280 * q[0], 720 * q[1]]; }, seen = p => p[0] > 0 && p[0] < 1280 && p[1] > 0 && p[1] < 720, far = (a, b) => Math.hypot(...sub(a, b));
+  const rods = whips.map(([x, k]) => [[[0, 0, 0], [0, 0, 103]], [[0, 0, 0], [0, 0, 21.3], [0, 87.6, 21.3]]][k].map(p => x.where(p)));
+  for (const l of lines) {
+    const p = l.points, n = p.length, end = p[n - 1], flat = p.map(draw); let own = 0;
+    for (let k = Math.ceil(n * 0.6); k < n; k++) if (far(p[k], end) > far(p[k - 1], end)) return `a radio line runs past its end and comes back, at ${t} s`;
+    for (const rod of rods) {
+      const r = rod.map(draw), tip = rod[rod.length - 1], mine = Math.min(far(p[0], tip), far(end, tip)) < 9; own += mine; if (!r.some(seen)) continue;
+      const near = flat.map(q => seen(q) ? Math.min(...r.slice(1).map((b, k) => toLine(q, r[k], b))) : Infinity), times = near.filter((v, k) => v < 7 && !(near[k - 1] < 7)).length;
+      if (mine ? times > 1 : Math.min(...near) < 12) return `a radio line ${times > 1 ? "touches an antenna " + times + " times" : "runs through an antenna that is not its own"}, at ${t} s`;
+    }
+    if (!own) return `a radio line belongs to no antenna, at ${t} s`;
+  }
+  return "";
+}
+let seen = 0, radio = 0;
 for (const [name, make] of Object.entries(SCENES.all)) {
   const s = make(art); let bad = "";
   for (let t = 0; t <= s.seconds + 1e-6 && !bad; t += 0.25) {
     s.pose(t); s.root.place(); const c = s.cam(t);
     if (!good([...c.at, c.dist, c.yaw, c.pitch, c.fov])) bad = "the camera is nowhere at " + t;
     walk(s.root, x => { if (x.w && !good([...x.w])) bad = "a part is nowhere at " + t; });
+    bad = bad || beams(s, t, c);
   }
+  bad = bad || loose(s, s.still) || loose(s, s.seconds - 1);
   out[name] = { seconds: s.seconds, still: s.still, says: s.says, bad };
 }
-console.log(JSON.stringify({ order: BUILD3D.ORDER, out }));
+console.log(JSON.stringify({ order: BUILD3D.ORDER, out, seen, radio }));
 """
 r = subprocess.run(["node", "-", str(REPO)], input=JS, capture_output=True, text=True, encoding="utf-8", timeout=120)
 fail_unless(r.returncode == 0, f"the graphic's scripts do not run:\n{r.stderr[:2000]}")
@@ -202,6 +252,11 @@ order, chapters = [n for n, _ in told["order"]], told["out"]
 fail_unless(sorted(order) == sorted(chapters), f"the player's chapters {order} are not the scenes' {sorted(chapters)}")
 buttons = re.findall(r'data-show="(\w+)"', wiring)
 fail_unless(set(buttons) <= set(order) and len(buttons) >= 5, f"wiring.html has buttons for {buttons}")
+steps = re.findall(r'data-show="(\w+)" data-at="([\d.]+)"', wiring)
+fail_unless([name for name, _ in steps] == ["wired", "mount"], f"wiring.html has buttons for single steps of {steps}")
+for name, at in steps:                                          # a chapter that gets longer moves its steps
+    spoken = [text for begin, text in chapters[name]["says"] if begin <= float(at) + 1][-1]
+    fail_unless("resistor" in spoken, f"wiring.html shows the antenna resistor at {at} s of {name}, where it says: {spoken}")
 fail_unless(re.findall(r'build3d/(\w+)\.js"', wiring) == ["engine", "boards", "pictures", "cases", "scenes", "player"],
             "wiring.html loads the graphic's scripts in another order than they need")
 render = re.search(r"const all = (\[.*?\])", read("assets-src/build-animation/render.mjs")).group(1)
@@ -217,5 +272,6 @@ for name in order:
         fail_unless(end > begin, f"{name}: the sentences are out of order at {begin} s")
         fail_unless(len(text) / (end - begin) <= LETTERS_A_SECOND,
                     f"{name}: nobody can read this in {end - begin:.1f} s: {text}")
-print(f"[5] {len(order)} chapters play from end to end, and every sentence can be read")
+fail_unless(told["seen"] >= 50 and told["radio"] >= 1000, f"only {told['seen']} leads and {told['radio']} radio lines were looked at")
+print(f"[5] {len(order)} chapters play from end to end, every lead ends in its plug, every radio line comes to its antenna once, and every sentence can be read")
 print("ALL CHECKS PASSED")

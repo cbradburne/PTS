@@ -51,8 +51,8 @@ class Keep(logging.Handler):
 logging.getLogger().addHandler(Keep())
 logging.getLogger().setLevel(logging.INFO)
 
-NODE = {"hub": 0, "sat": 4, "amoled": 1, "teensyts3": 2}
-KIND = {t: k for k, (t, _, _) in fwv.KINDS.items()}
+NODE = {"hub": 0, "sat": 4, "amoled": 1, "teensy": 2}
+KIND = {t: k for k, (t, _, _, _) in fwv.KINDS.items()}
 
 
 class Mock:
@@ -66,8 +66,8 @@ class Mock:
         self.rx = self._new(False)
 
     def _new(self, trial):
-        b = sim.Board(kind=KIND[self.target], mark=f"PTSFW1|{self.target}|", trial=trial,
-                      password=None if self.target == "teensyts3" else sim.PASSWORD)
+        b = sim.Board(kind=KIND[self.target], mark=f"PTSFW1|{sim.MARK[self.target]}|", trial=trial,
+                      password=None if self.target == "teensy" else sim.PASSWORD)
         b.WRITE_MS = 1
         return b
 
@@ -297,16 +297,16 @@ with tempfile.TemporaryDirectory() as td:
     img = up.build_firmware("sat", threading.Event(), root)
     assert img.version == 7 and (root / "said.txt").read_text() == "target sat, name []\n", \
         "a satellite's update was built with a name: every satellite would get it"
-    out = root / ".build/teensyts3-2"; out.mkdir()
-    (out / "teensy41_mount_ts3.ino.hex").write_bytes(sim.made(40_000, "teensyts3-2", version=3))
+    out = root / ".build/teensy-2"; out.mkdir()
+    (out / "teensy41_mount_ts3.ino.hex").write_bytes(sim.made(40_000, "teensy-2", version=3))
     script.write_text("true\n")
-    img = up.build_firmware("teensyts3-2", threading.Event(), root)
+    img = up.build_firmware("teensy-2", threading.Event(), root)
     assert (img.version, img.place) == (3, 2)
     script.write_text("echo compiling\necho 'x.ino:7:3: error: no such thing'\necho more\nexit 1\n")
     try: up.build_firmware("sat", threading.Event(), root); raise SystemExit("a failed build passed")
     except up.BuildError as e: assert str(e) == "the build failed: x.ino:7:3: error: no such thing", e
     script.write_text("""echo "Error during build: Platform 'teensy:avr' not found: platform not installed"\nexit 1\n""")
-    try: up.build_firmware("teensyts3-1", threading.Event(), root); raise SystemExit("built without its board package")
+    try: up.build_firmware("teensy-1", threading.Event(), root); raise SystemExit("built without its board package")
     except up.BuildError as e:
         assert str(e) == "this computer cannot build it: the board package teensy:avr is not installed (tools/setup.py installs it)", e
     script.write_text("sleep 8 & echo $! > child\nwait\n")
@@ -324,7 +324,7 @@ with tempfile.TemporaryDirectory() as td:
     up.shutil.which = real; os.environ["PATH"] = path
     del os.environ["SAT_NAME"], os.environ["SAT_CH"]
 bat = (REPO / "tools/build.bat").read_text(encoding="utf-8", errors="replace")
-assert ".build" in bat and all(f'"{t}"' in bat for t in ("amoled", "sat", "hub", "hubeth", "teensy", "teensyts3")), \
+assert ".build" in bat and all(f'"{t}"' in bat for t in ("amoled", "sat", "hub", "hubeth", "teensy", "teensyts4")), \
     "build.bat does not build what a Windows PC would ask it for"
 print("   every satellite the same file; a failure in the compiler's words; stopped with all it began   OK")
 
@@ -363,7 +363,7 @@ print("   an update is not a fault, and the next restart is; a Teensy's reason i
 print("\n9. a mount's Teensy:")
 BUILDS.clear(); LINES.clear()
 def teensy(n, next_place, **kw):
-    t = Mock("teensyts3", f"cam{n}", n, **kw)
+    t = Mock("teensy", f"cam{n}", n, **kw)
     t.flags = fwv.FLAG_PLACE_1 if next_place == 1 else fwv.FLAG_PLACE_2
     return t
 t1, t2, t3 = teensy(1, 1), teensy(2, 2), teensy(3, 1)
@@ -377,7 +377,7 @@ names = ["cam1 round screen", "cam1 Teensy", "cam2 Teensy", "cam3 Teensy"]
 update(rig, *names, updater=u)
 wait(lambda: all(u.job(n).over or u.job(n).state == up.READY for n in names), show(u))
 assert [u.job(n).state for n in names] == [up.DONE] * 3 + [up.READY], show(u)()
-assert BUILDS == ["amoled", "teensyts3-1", "teensyts3-2"], f"built {BUILDS}"
+assert BUILDS == ["amoled", "teensy-1", "teensy-2"], f"built {BUILDS}"
 assert rig.order == ["cam1", "cam1", "cam2"] and (t1.ran_in, t2.ran_in) == (1, 2)
 assert (r1.version, t1.version, t2.version, t3.version, r2.version) == (2, 2, 2, 1, 1), "the wrong board of a mount"
 assert (r1.kept, t1.kept, t2.kept, r2.kept) == (1, 1, 1, 0)
@@ -387,7 +387,7 @@ r3.wire.not_go(0); u.restart("cam3 Teensy"); wait(lambda: u.job("cam3 Teensy").o
 assert u.job("cam3 Teensy").state == up.DONE and t3.version == 2, show(u)()
 assert not [ln for ln in LINES if ln.startswith("WARN")], LINES
 u = update(rig, "cam1 Teensy"); wait(lambda: u.job("cam1 Teensy").over, show(u))          # and again: by turns
-assert u.job("cam1 Teensy").state == up.DONE and t1.ran_in == 2 and BUILDS[-1] == "teensyts3-2", show(u)()
+assert u.job("cam1 Teensy").state == up.DONE and t1.ran_in == 2 and BUILDS[-1] == "teensy-2", show(u)()
 rig.on = False
 t4 = teensy(4, 1); rig = Rig(Mock("amoled", "cam4", 4).before(t4, passes_on=False), t4)
 u = update(rig, "cam4 Teensy"); wait(lambda: u.job("cam4 Teensy").over, show(u))

@@ -1,13 +1,14 @@
-"""The mount's TeensyStep 3 test build: the rig's motion code, another library under it.
+"""The mount's two Teensy firmwares: one motion code, two libraries under it.
 
-firmware/teensy41_mount_ts3 is the production Teensy firmware with TeensyStep 3.0.0
-in place of our TeensyStep4 copy, for bench tests (asked for on 2026-11-28).  The
-port is one header, ts4_on_ts3.h, that gives MountMotion TeensyStep4's interface
-on TeensyStep 3; everything else is a copy.
+firmware/teensy41_mount_ts3, on TeensyStep 3.0.0, is what the mounts run
+(tools/build.sh teensy).  firmware/teensy41_mount, on our TeensyStep4 copy, is the
+older one (teensyts4), and where a change is made first.  The port is one header,
+ts4_on_ts3.h, that gives MountMotion TeensyStep4's interface on TeensyStep 3;
+everything else is a copy.
 
-1. The copies stay copies.  MountMotion.cpp is the production file; MountMotion.h
-   and the .ino differ only in the lines that say so.  A change to production
-   fails here until it is copied, so the bench never tests yesterday's code.
+1. The copies stay copies.  MountMotion.cpp is the same file; MountMotion.h and
+   the .ino differ only in the lines that say so.  A change to one fails here
+   until the other has it, so the mounts never run yesterday's code.
 2. Every TeensyStep4 call MountMotion makes is one ts4_on_ts3.h answers.
 3. The mapping, compiled on this machine against a stand-in for TeensyStep 3 that
    records what it is told: what each TeensyStep4 call becomes, both ways of
@@ -16,8 +17,8 @@ on TeensyStep 3; everything else is a copy.
    settings that wait for the next start).  And our own additions to TeensyStep4,
    which every move to a position is made with: glideTo(), glideStop(), getSpeed()
    and startSpeed().  What they do to a motor is tools/test_glide.py's subject.
-4. The library and the build target: TeensyStep 3.0.0 pinned, `teensyts3` in both
-   build scripts.
+4. The library and the build targets: TeensyStep 3.0.0 pinned, `teensy` and
+   `teensyts4` in both build scripts.
 
 Run directly, or via tools/run_tests.sh with the rest.
 """
@@ -34,33 +35,33 @@ def lines_without(text, pred):
 
 
 # ---- 1. the copies stay copies -------------------------------------------------
-print("1. the test build is the production code:")
+print("1. both have the same code:")
 for name in ("MountMotion.cpp", "protocol.h"):
     assert (TS3 / name).read_text() == (PROD / name).read_text(), \
-        f"{name} differs from production — copy the change into firmware/teensy41_mount_ts3"
+        f"{name} is not the same in both — copy the change into firmware/teensy41_mount_ts3"
 print("   MountMotion.cpp and protocol.h: the same files          OK")
 link = TS3 / "shared"
 assert link.is_symlink() and os.readlink(link) == "../shared", \
-    "the test build's `shared` is not the symlink production has"
+    "teensy41_mount_ts3's `shared` is not the symlink the other has"
 
 pairs = {
     "MountMotion.h": ("MountMotion.h", {"#include <teensystep4.h>"}),
     # Each says its own name: which of the two builds a mount runs.
     "teensy41_mount_ts3.ino": ("teensy41_mount.ino", {
-        "            fw.kind    = FW_KIND_TEENSY;",
-        "            fw.version = FW_VERSION_TEENSY;",
-        '    Serial.println(FW_MARK("teensy", FW_VERSION_TEENSY));',
-        'static FwUpdate _fw_update(_fw_teensy, FW_KIND_TEENSY, nullptr, "PTSFW1|teensy|");'}),
+        "            fw.kind    = FW_KIND_TEENSYTS4;",
+        "            fw.version = FW_VERSION_TEENSYTS4;",
+        '    Serial.println(FW_MARK("teensy", FW_VERSION_TEENSYTS4));',
+        'static FwUpdate _fw_update(_fw_teensy, FW_KIND_TEENSYTS4, nullptr, "PTSFW1|teensy|");'}),
 }
 for ts3_name, (prod_name, dropped) in pairs.items():
     ours = lines_without((TS3 / ts3_name).read_text(), lambda ln: "(TS3)" in ln)
     theirs = lines_without((PROD / prod_name).read_text(), lambda ln: ln in dropped)
     assert ours == theirs, \
-        f"{ts3_name} differs from production {prod_name} beyond its (TS3) lines —\n" \
+        f"{ts3_name} differs from {prod_name} beyond its (TS3) lines —\n" \
         "    copy the change, or mark a deliberate one (TS3)"
 h = (TS3 / "MountMotion.h").read_text()
 assert '#include "ts4_on_ts3.h"' in h and "teensystep4.h>" not in h, \
-    "the test build's MountMotion.h does not take TeensyStep4's interface from ts4_on_ts3.h"
+    "teensy41_mount_ts3's MountMotion.h does not take TeensyStep4's interface from ts4_on_ts3.h"
 ino = (TS3 / "teensy41_mount_ts3.ino").read_text()
 loop = ino[ino.index("void loop() {"):]
 assert "TS4::reportErrors(Serial);" in loop[:loop.index("\n}")], \
@@ -334,8 +335,8 @@ assert soft["stop-rotation"] == "setAcceleration(30000) stopAsync()" and \
 assert soft["override-to-zero"] == "stopAsync()", \
     f"TS3_SOFT_STOP=1: an override to 0 changed the acceleration: {soft['override-to-zero']}"
 assert re.search(r"#ifndef TS3_SOFT_STOP\s*\n#define TS3_SOFT_STOP 0\b", ADAPTER), \
-    "the default is no longer production's stop at once"
-print("   a rotation's stop: at once by default (production), decelerating with 1   OK")
+    "the default is no longer the stop at once that the other has"
+print("   a rotation's stop: at once by default, as the other, decelerating with 1   OK")
 
 # Reports: counted wherever they happen, printed from loop(), at most once a second.
 r1, r2, r3, r4 = (hard[f"report{i}"] for i in (1, 2, 3, 4))
@@ -346,7 +347,7 @@ assert "1 error(s), last: no timer" in r4 and "warning" not in r4, r4
 print("   TeensyStep 3's reports: counted, printed from loop() once a second   OK")
 
 # ---- 4. the library and the target -----------------------------------------------------
-print("\n4. the library and the build target:")
+print("\n4. the library and the build targets:")
 props = (REPO / "libraries/TeensyStep/library.properties").read_text()
 assert "name=TeensyStep\n" in props and "version=3.0.0\n" in props, \
     "libraries/TeensyStep is not TeensyStep 3.0.0"
@@ -355,12 +356,13 @@ assert re.search(r"\bsetPullInSpeed\(100\);", (REPO / "libraries/TeensyStep/src/
     "TeensyStep 3's own pull-in speed is no longer the 100 steps/s ts4_on_ts3.h says it is"
 sh = (REPO / "tools/build.sh").read_text()
 bat = (REPO / "tools/build.bat").read_text()
-assert 'teensyts3) echo "$REPO/firmware/teensy41_mount_ts3" ;;' in sh and \
-       'teensyts3) echo "$FQBN_TEENSY" ;;' in sh, "build.sh has no teensyts3 target"
-assert re.search(r'targets="\$\{\*:-[^"]*\bteensyts3\b', sh), \
-    "a plain tools/build.sh no longer compiles the test build, so it can rot unseen"
-assert re.search(r'if /i "%~1"=="teensyts3" \(\s*\r?\n\s*set "FQBN=teensy:avr:teensy41[^"]*"\s*\r?\n\s*'
-                 r'set "SKETCH=firmware\\teensy41_mount_ts3"', bat), "build.bat has no teensyts3 target"
-print("   TeensyStep 3.0.0 pinned; teensyts3 in build.sh and build.bat   OK")
+for target, folder in (("teensy", "teensy41_mount_ts3"), ("teensyts4", "teensy41_mount")):
+    assert re.search(rf'^ *{target}\) +echo "\$REPO/firmware/{folder}" ;;$', sh, re.M) and \
+        re.search(rf'^ *{target}\) +echo "\$FQBN_TEENSY" ;;$', sh, re.M), f"build.sh does not build {target} from {folder}"
+    assert re.search(rf'targets="\$\{{\*:-[^"]*\b{target}\b', sh), \
+        f"a plain tools/build.sh does not compile {target}, so it can rot unseen"
+    assert re.search(rf'if /i "%~1"=="{target}" \(\s*\r?\n\s*set "FQBN=teensy:avr:teensy41[^"]*"\s*\r?\n\s*'
+                     rf'set "SKETCH=firmware\\{folder}"', bat), f"build.bat does not build {target} from {folder}"
+print("   TeensyStep 3.0.0 pinned; teensy and teensyts4 in build.sh and build.bat   OK")
 
 print("\nALL CHECKS PASSED")

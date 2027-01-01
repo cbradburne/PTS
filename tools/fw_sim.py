@@ -13,9 +13,11 @@ import tempfile
 from collections import deque
 from pathlib import Path
 
+from comms.fw_versions import KINDS
 from comms.protocol import Cmd
 
 REPO = Path(__file__).resolve().parent.parent
+MARK = {target: mark for target, _, _, mark in KINDS.values()}     # the name inside each
 
 SRC = r"""
 #include "firmware/shared/fw_update.h"
@@ -127,19 +129,19 @@ def as_hex(data, at):
 
 def made(size, target="amoled", version=2, seed=1, mark=True):
     """A file as arduino-cli leaves it, as far as anybody here looks at it.  For a Teensy
-    ("teensyts3-1") that is a .hex."""
+    ("teensy-1") that is a .hex."""
     d = bytearray(random.Random(seed).randbytes(size))
     if "-" in target:
         target, place = target.split("-")
         at = 0x60000000 + int(place) * 0x100000
         d[:4] = b"FCFB"
         d[0x1000:0x1018] = struct.pack("<6I", 0x432000D1, at + 0x1401, 0, 0, 0, at + 0x1000)
-        m = f"PTSFW1|{target}|{version}|Dec 25 2026|01:02:03|".encode()
+        m = f"PTSFW1|{MARK[target]}|{version}|Dec 25 2026|01:02:03|".encode()
         d[0x1500:0x1500 + len(m)] = m
         return as_hex(d, at)
     d[0] = 0xE9
     d[0x20:0x24] = b"\x32\x54\xcd\xab"
-    m = f"PTSFW1|{target}|{version}|Dec 25 2026|01:02:03|".encode()
+    m = f"PTSFW1|{MARK[target]}|{version}|Dec 25 2026|01:02:03|".encode()
     if mark:
         at = min(size - 100, 3 * 4096 - 7)              # across the edge of two blocks
         d[at:at + len(m)] = m

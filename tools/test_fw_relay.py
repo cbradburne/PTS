@@ -41,7 +41,7 @@ def teensy(**kw):
 
 
 def image(size, seed=1):
-    return fu.FwImage.of(made(size, target="teensyts3-1", seed=seed), "teensyts3-1")
+    return fu.FwImage.of(made(size, target="teensy-1", seed=seed), "teensy-1")
 
 
 def sender(img, key=KEY, session=None):

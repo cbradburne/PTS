@@ -4677,7 +4677,7 @@ static void lvgl_task_fn(void *arg) {
                     h.rssi          = 0;
                     h.flags         = (anomaly && !periodic) ? 0x01 : 0x00;
                     h.node_u32      = 0;
-                    const FwInfo fw = fw_info_now(FW_KIND_P4DISPLAY, FW_VERSION_P4DISPLAY,
+                    const FwInfo fw = fw_info_now(FW_KIND_DISPLAY, FW_VERSION_DISPLAY,
                                                   FW_BUILT);
                     uint8_t p[24 + HEALTH_FW_LEN];
                     encode_health_payload(p, &h);
@@ -4702,7 +4702,7 @@ static void lvgl_task_fn(void *arg) {
 // ============================================================
 
 void hub_display_init(hub_send_fn_t send_cb) {
-    Serial.println(FW_MARK("p4display", FW_VERSION_P4DISPLAY));
+    Serial.println(FW_MARK("p4display", FW_VERSION_DISPLAY));
     Serial.println("[DISP] hub_display_init start");
     _send_cb  = send_cb;
     _lvgl_mux = xSemaphoreCreateMutex();

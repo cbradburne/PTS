@@ -298,6 +298,18 @@ function p4(screen) {
 
 /* ── Waveshare ESP32-S3-Touch-AMOLED-1.75: a mount's round screen, from behind ── */
 const AM = ["IO18", "IO17", "IO16", "RXD", "TXD", "3V3", "GND", "VBUS"];
+/* Three tiny pads in an L say which antenna its radio uses. The chip's line comes in at the corner,
+   where this is; the built-in antenna is to the left, the antenna socket below. */
+const AM_FLAT = [-17.2, 2.5, 0], MASK = paint("#1c5793", 0.45);
+const amoledFlat = s => s.at(AM_FLAT, null, q => {
+  const track = (a, b) => q.use(MASK).box([...a, 0], [...b, 0.012], 0), silk = (a, b) => q.use(S.white).box([...a, 0], [...b, 0.014], 0);
+  track([-0.07, 0], [0.07, 2.63]); track([-0.07, 2.49], [5.2, 2.63]);                       // from the chip
+  track([-3.2, -0.07], [-0.65, 0.07]); track([-0.07, -7], [0.07, -0.6]); track([-0.07, -7.07], [0.5, -6.93]);
+  crumbs(q, [[0, 2.25, 1, 0.45], [1.13, 2.25, 1, 0.45], [2.4, 2.1, 0, 0.45, S.chip], [3.77, 2.25, 1, 0.45, S.chip], [2.4, 0.8, 0, 0.45], [2.4, -0.2, 0, 0.45], [2.4, -1.3, 0, 0.75], [2.4, -2.35, 0, 0.45], [2.4, -3.2, 0, 0.45]]);
+  for (const [x, y] of [[0, 0], [-0.65, 0], [0, -0.6]]) q.use(S.tin).box([x - 0.17, y - 0.17, 0], [x + 0.17, y + 0.17, 0.03], 0.01);
+  silk([-1.05, 0.28], [-0.72, 0.36]); silk([-1.05, -0.36], [-0.97, 0.36]); silk([-1.05, -0.36], [-0.72, -0.28]);
+  silk([0.12, 0.28], [0.37, 0.36]); silk([0.29, 0.05], [0.37, 0.36]); silk([-0.37, -0.99], [0.37, -0.91]); silk([-0.37, -0.99], [-0.29, -0.7]); silk([0.29, -0.99], [0.37, -0.7]);
+});
 function amoled(screen) {
   const px = x => (x - 605) / 11.56, py = y => (418 - y) / 11.56;
   const t = board(ring(23, 90), 1.2, 46, 46, faces(46, 46, 26, "#0c2d54", p => {
@@ -310,21 +322,23 @@ function amoled(screen) {
     chip(s, px(507), py(398), 7.2, 7.2, 0.85); chip(s, px(688), py(331), 4.6, 4.6, 0.8); chip(s, px(700), py(430), 5.4, 5.4, 0.8); chip(s, px(593), py(418), 2.6, 3.4, 0.9); chip(s, px(529), py(574), 2.8, 2.8, 0.8);
     s.at([px(519), py(510), 0], [0, 0, 90], q => legged(q, 0, 0, 5.3, 4.8, 1.6, 0, 7, 0.75, false, 1)); s.at([px(609), py(262), 0], null, q => legged(q, 0, 0, 2.8, 2.7, 1, 0, 4, 0.65, false, 0.9));
     ufl(s, px(433), py(470)); ufl(s, px(767), py(512));
-    s.use(S.white).box([px(345), py(447), 0], [px(369), py(379), 0.8], 0.08); s.use(S.red).box([px(345), py(440), 0.02], [px(369), py(399), 0.86], 0.08);
+    s.use(S.white).box([px(345), py(447), 0], [px(369), py(379), 0.8], 0.08); s.use(S.red).box([px(344.5), py(440), 0.02], [px(369.5), py(399), 0.86], 0.08);
     for (const [x, y, a] of [[405, 282, -34], [405, 551, 34]]) s.at([px(x), py(y), 0], [0, 0, a + 90], q => { q.use(S.tin).box([-2, -1.3, 0], [2, 1.3, 1.5], 0.15); q.use(S.white).box([-1, 1.2, 0.3], [1, 2.3, 1.2], 0.15); });
     for (const x of [532, 692]) s.at([px(x), py(210), 0], null, q => jst(q, 2, 1.25, { h: 2.6, deep: 3.6, pin: 0.3, wall: 0.5, side: 2.6 }));
     for (const [x, y] of [[0, 20.5], [-13.75, -14.7], [13.75, -14.7]]) s.use(S.gold).turn([x, y, 0], [[1.75, 0], [1.75, 3.5], [1.0, 3.5], [1.0, 0.6], [0, 0.6]], 20);
     for (const [x, y, a] of [[818, 288, -30], [814, 558, 30]]) s.at([px(x), py(y), 0], [0, 0, a], q => q.use(S.tin).box([-1.5, -1.9, 0], [1.5, 1.9, 1], 0.15));
     s.use(S.tin).box([px(449), py(320), 0], [px(484), py(288), 0.7], 0.1); s.use(S.orange).box([px(634), py(412), 0], [px(660), py(375), 1.8], 0.3);
     const few = []; let r = 5; const rnd = () => (r = r * 16807 % 2147483647) / 2147483647;
-    for (const [x0, x1, y0, y1, n] of [[555, 655, 300, 325, 9], [635, 740, 300, 380, 18], [640, 660, 400, 470, 7], [650, 735, 490, 580, 16], [425, 450, 340, 430, 7], [425, 470, 505, 540, 6], [800, 855, 485, 515, 6]])
+    for (const [x0, x1, y0, y1, n] of [[555, 655, 300, 325, 9], [635, 740, 300, 380, 18], [640, 660, 400, 470, 7], [650, 735, 490, 580, 16], [425, 470, 510, 540, 5], [800, 855, 485, 515, 6]])
       for (let k = 0; k < n; k++) few.push([px(x0 + rnd() * (x1 - x0)), py(y0 + rnd() * (y1 - y0)), rnd() > 0.5, 0.75, rnd() > 0.4 ? S.tan : S.chip]);
-    crumbs(s, few);
+    crumbs(s, few); amoledFlat(s);
   }, null);
+  const resistor = new Thing(new Shape().use(S.tin).box([-0.15, -0.15, 0.02], [0.8, 0.15, 0.24], 0.03).use(S.chip).box([0.12, -0.16, 0.03], [0.53, 0.16, 0.27], 0.03), { p: AM_FLAT, t: [0, 0, 180] });
+  t.add(resistor);
   const back = new Shape().use(S.dull).rod([0, 0, -6.2], 22.6, 5, { seg: 80, e: 0.3 }).use(S.glass).rod([0, 0, -7.65], 24.48, 1.5, { seg: 96, e: 0.6 });
   t.add(new Thing(back));
   if (screen) { const s = new Shape().use(lit).board(ring(21.88, 90), -7.78, -7.67, 43.76, 43.76, S.glass); s.picture = screenOf(screen); t.add(new Thing(s)); }
-  return Object.assign(t, { at: { usb: [23.8, 0, 1.7], ufl: [px(433), py(470), 1], gps: [px(767), py(512), 1], boot: [px(385), py(556), 1], pin: n => [-8.89 + 2.54 * AM.indexOf(n), -18.7, 3.5], head: [0, -18.7, 3.5] } });
+  return Object.assign(t, { resistor, flat: AM_FLAT, at: { usb: [23.8, 0, 1.7], ufl: [px(433), py(470), 1], gps: [px(767), py(512), 1], boot: [px(385), py(556), 1], pin: n => [-8.89 + 2.54 * AM.indexOf(n), -18.7, 3.5], head: [0, -18.7, 3.5] } });
 }
 
 /* ── PJRC Teensy 4.1, lying with its USB end at +y as on the mount's board ───── */
@@ -407,6 +421,9 @@ const plugJST = (n, pitch, h = 6.4, deep = 4) => new Shape().use(S.white).box([-
 const sma = () => new Shape().use(S.gold).rod([0, 0, -7], 2.1, 6, { seg: 20 }).turn([0, 0, -1.2], [[0, 0], [4.6, 0], [4.6, 1.4], [0, 1.4]], 6).at([0, 0, 0.2], null, s => { for (let k = 0; k < 9; k++) s.turn([0, 0, 0], [[2.85, k], [3.15, k + 0.45], [2.85, k + 0.9]], 24); s.turn([0, 0, 0], [[2.85, 0], [2.85, 9.2], [1.9, 9.2], [1.9, 4]], 24); });
 const nut = () => new Shape().use(S.gold).turn([0, 0, 0], [[3.2, 0], [4.6, 0], [4.6, 1.8], [3.2, 1.8]], 6);
 const whip = (l = 108) => new Shape().use(S.gold).turn([0, 0, -6.5], [[3.3, 0], [4, 0], [4, 6], [3.3, 6]], 8).use(S.rubber).rod([0, 0, -0.6], 4.9, 11, { e: 0.5 }).turn([0, 0, 10.4], [[4.9, 0], [4.7, 4], [4.7, 12], [4.1, l * 0.55], [3.4, l - 14], [2.9, l - 11.5], [0, l - 10.6]], 26);
+/* The same antenna with its knee bent: it is screwed on along z, and its rod stands up along y. */
+const whipBent = (l = 84) => new Shape().use(S.gold).turn([0, 0, -6.5], [[3.3, 0], [4, 0], [4, 6], [3.3, 6]], 8).use(S.rubber).rod([0, 0, -0.6], 4.9, 8, { e: 0.5 }).rod([0, 0, 7.2], 4.2, 11, { e: 0.4 })
+  .box([-3.5, -4.4, 17], [3.5, 4.4, 25.6], 1.4).at([0, 3.6, 21.3], [-90, 0, 0], s => s.turn([0, 0, 0], [[4.2, 0], [4.1, 9], [3.6, 15], [3.3, l - 15], [2.9, l - 14], [2.9, l - 12.8], [3.3, l - 12], [3.2, l - 2.4], [2.2, l - 0.6], [0, l]], 26));
 /* A panel lead's far end: the socket in the case's wall, opening towards +z. */
 const panelRJ = () => new Shape().use(S.black).box([-13.5, -8.3, -3], [13.5, 8.3, 0], 0.6).at([0, -6.6, -17], null, rj45);
 const panelC = () => new Shape().use(S.rubber).box([-11, -5, -2.5], [11, 5, 0], 0.8).box([-6, -4, -16], [6, 4, -2.5], 0.8).at([0, 0, -6.9], null, usbC).use(S.steel).rod([-8.4, 0, -0.2], 1.6, 1.2, { seg: 18 }).rod([8.4, 0, -0.2], 1.6, 1.2, { seg: 18 });
@@ -420,7 +437,7 @@ const fan = () => new Shape().at([0, 0, -12.5], null, s => {
   for (let k = 0; k < 7; k++) s.at([0, 0, 12.5], [0, 0, k * 360 / 7], q => q.at([26, 0, 0], [0, 38, 0], r => r.at([0, 0, 0], [38, 0, 0], v => v.box([-11, -11, -0.7], [10, 11, 0.7], 0.4)))); });
 
 const motor = (w, l, round, shaft = 20) => new Shape().at([0, 0, 0], null, s => {
-  if (round) s.use(S.dull).rod([0, 0, -l], w / 2, l, { seg: 44, e: 0.6 });
+  if (round) s.use(S.dull).rod([0, 0, -l], w / 2, l, { seg: 44, e: 0.6 }).use(S.rubber).box([-4.6, -w / 2 - 1.8, -l + 2.6], [4.6, -w / 2 + 3, -l + 7.4], 0.8);
   else { s.use(S.dull).box([-w / 2, -w / 2, -l + 9], [w / 2, w / 2, -9], 0.5); s.use(S.tin).box([-w / 2, -w / 2, -l], [w / 2, w / 2, -l + 9], 2).box([-w / 2, -w / 2, -9], [w / 2, w / 2, 0], 2); }
   s.use(S.steel).rod([0, 0, 0], 11, 2, { seg: 36 }).rod([0, 0, 2], 2.5, shaft, { seg: 20 }); if (!round) s.use(S.white).box([-8, -w / 2 - 5, -l + 2], [8, -w / 2, -l + 8], 0.3); });
 
@@ -457,5 +474,5 @@ const gamepad = () => new Thing(new Shape().at([0, 0, 15], null, s => {
 const netSwitch = () => new Thing(new Shape().use(S.dull).box([-62, -34, 0], [62, 40, 27], 2.5).use(S.green).box([-57, -34.3, 21.5], [-55, -33.9, 23], 0.1)
   .at([0, -18.4, 11.5], [90, 0, 0], s => { for (let k = 0; k < 5; k++) s.at([-44 + 22 * k, 0, 0], null, rj45); }));
 
-return { S, WIRE, slab, laptop, camera, gamepad, netSwitch, lit, screenOf, faces, fan, eth, poe, xiao, p4, amoled, teensy, driver, mountBoard, plugC, plugMicro, plugA, plugRJ, plugUfl, plugJST, sma, nut, whip, panelRJ, panelC, motor, legged, chip, jst, usbC, rj45, ethPin, ETH_A, P1, AM, JACKS };
+return { S, WIRE, slab, laptop, camera, gamepad, netSwitch, lit, screenOf, faces, fan, eth, poe, xiao, p4, amoled, teensy, driver, mountBoard, plugC, plugMicro, plugA, plugRJ, plugUfl, plugJST, sma, nut, whip, whipBent, panelRJ, panelC, motor, legged, chip, jst, usbC, rj45, ethPin, ETH_A, P1, AM, JACKS };
 })();

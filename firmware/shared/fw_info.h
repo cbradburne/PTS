@@ -29,9 +29,9 @@
 #define FW_KIND_HUBETH     2    // the wired hub          ... flash hubeth
 #define FW_KIND_SAT        3    // a satellite            ... flash sat
 #define FW_KIND_AMOLED     4    // a mount's round screen ... flash amoled
-#define FW_KIND_TEENSY     5    // a mount's Teensy, on TeensyStep4   ... flash teensy
-#define FW_KIND_TEENSYTS3  6    // ...on TeensyStep 3                 ... flash teensyts3
-#define FW_KIND_P4DISPLAY  7    // the hub display        ... flash p4display
+#define FW_KIND_TEENSYTS4  5    // a mount's Teensy, on TeensyStep4, the older one   ... flash teensyts4
+#define FW_KIND_TEENSY     6    // ...on TeensyStep 3                                ... flash teensy
+#define FW_KIND_DISPLAY    7    // the hub display        ... flash display
 
 // The record's flags.
 #define FW_FLAG_WIRELESS   0x01 // it can be given a new version without a cable
@@ -104,6 +104,12 @@ static inline uint32_t fw_built_minutes(const char *date, const char *time) {
 // ── The mark ────────────────────────────────────────────────────────────────
 // "PTSFW1|amoled|3|Dec 25 2026|01:02:03|": what it is, its version, and when it
 // was compiled.  Anything looking for it looks for FW_MARK_START.
+//
+// The name in it is for the boards, and never changes: a board takes a wireless update only
+// if it finds the name it has itself (shared/fw_update.h).  So three of them still carry the
+// name that tools/build.sh had for them until January 2027:
+//     teensy    "teensyts3"      teensyts4  "teensy"      display  "p4display"
+// pc_app/comms/fw_versions.py knows both names.
 #define FW_MARK_START  "PTSFW1|"
 #define FW_STR_(x)     #x
 #define FW_STR(x)      FW_STR_(x)

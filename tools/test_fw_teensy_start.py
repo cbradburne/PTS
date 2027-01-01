@@ -72,7 +72,7 @@ void _VectorsFlash(void) {}
 }
 static FwTeensy T([]() -> uint8_t { return (uint8_t)t_why; },
                   [](const uint8_t *p, uint8_t n) { for (int i = 0; i < n; i++) t_state[i] = p[i]; t_said = t_said + 1; });
-static FwUpdate U(T, FW_KIND_TEENSYTS3, nullptr, "PTSFW1|teensyts3|");
+static FwUpdate U(T, FW_KIND_TEENSY, nullptr, "PTSFW1|teensyts3|");
 extern "C" {
 __attribute__((used)) const char t_mark[] = FW_MARK("teensyts3", 7);
 ENTRY void t_start(uint32_t now)                  { U.start(T.first_run(), now); }

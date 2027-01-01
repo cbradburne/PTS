@@ -13,7 +13,7 @@
  *   0x60300000  the list   a row for each one that was put there, oldest first
  *
  * A firmware works only in the place it was linked for, so the PC app builds it for the
- * place the Teensy names (tools/build.sh teensyts3-1, shared/teensy41_place.ld).
+ * place the Teensy names (tools/build.sh teensy-1, shared/teensy41_place.ld).
  *
  * Place 0's very first instructions (startup_early_hook in fw_teensy.h) read the list:
  *

@@ -99,7 +99,7 @@ for src, kind, name, touch in ((SAT, "FW_KIND_SAT", '"sat"', "_uplink.connected(
     assert src.index("_fw_update.start(") > src.index("void setup()") and \
         src.index("_fw_update.poll(") > src.index("void loop()")
     assert '#include "../shared/fw_esp_update.h"' in src
-for src, kind, name in ((TS4, "FW_KIND_TEENSY", "teensy"), (TS3, "FW_KIND_TEENSYTS3", "teensyts3")):
+for src, kind, name in ((TS4, "FW_KIND_TEENSYTS4", "teensy"), (TS3, "FW_KIND_TEENSY", "teensyts3")):
     assert f'_fw_update(_fw_teensy, {kind}, nullptr, "PTSFW1|{name}|");' in src, \
         f"{name} would take the other Teensy firmware, or none"
     assert f'FW_MARK("{name}", ' in src and f"fw.kind    = {kind};" in src

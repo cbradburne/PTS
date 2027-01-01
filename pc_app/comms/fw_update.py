@@ -89,7 +89,7 @@ class FwImage:
     @staticmethod
     def read(path: Path, target: str) -> "FwImage":
         """The file that tools/build.sh made for `target`: a .bin, or a .hex for a Teensy,
-        whose targets have the place behind the name, "teensyts3-1".  Raises ImageError."""
+        whose targets have the place behind the name, "teensy-1".  Raises ImageError."""
         try:
             data = path.read_bytes()
         except OSError as e:
@@ -117,9 +117,10 @@ class FwImage:
         if len(marks) > 1:
             raise ImageError(f"the file says it is {len(marks)} different firmwares")
         name, version, date, time = (m.decode() for m in marks.pop())
-        if name != target:
-            raise ImageError(f"the file is the firmware for {name}, not for {target}")
-        kind = next(k for k, (t, _, _) in KINDS.items() if t == target)
+        kind = next((k for k, v in KINDS.items() if v[3] == name), 0)
+        is_for = KINDS[kind][0] if kind else name
+        if is_for != target:
+            raise ImageError(f"the file is the firmware for {is_for}, not for {target}")
         return FwImage(data, kind, int(version), f"{date} {time}", image, int(place or 0))
 
 

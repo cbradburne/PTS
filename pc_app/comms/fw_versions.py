@@ -25,15 +25,17 @@ VERSIONS_H = (Path(__file__).resolve().parent.parent.parent
               / "firmware" / "shared" / "fw_versions.h")
 
 # FW_KIND_* in fw_info.h: (what tools/build.sh calls it, the name its number goes
-# by in fw_versions.h, what a person calls the board)
-KINDS: dict[int, tuple[str, str, str]] = {
-    1: ("hub",       "hub",       "XIAO hub"),
-    2: ("hubeth",    "hub",       "wired hub"),
-    3: ("sat",       "sat",       "satellite"),
-    4: ("amoled",    "amoled",    "round screen"),
-    5: ("teensy",    "teensy",    "Teensy"),
-    6: ("teensyts3", "teensyts3", "Teensy"),
-    7: ("p4display", "p4display", "display"),
+# by in fw_versions.h, what a person calls the board, the name in its mark).
+# The last one is for the boards, which take a wireless update by it, so it never
+# changes: for three of them it is what build.sh called them until January 2027.
+KINDS: dict[int, tuple[str, str, str, str]] = {
+    1: ("hub",       "hub",       "XIAO hub",     "hub"),
+    2: ("hubeth",    "hub",       "wired hub",    "hubeth"),
+    3: ("sat",       "sat",       "satellite",    "sat"),
+    4: ("amoled",    "amoled",    "round screen", "amoled"),
+    5: ("teensyts4", "teensyts4", "Teensy",       "teensy"),
+    6: ("teensy",    "teensy",    "Teensy",       "teensyts3"),
+    7: ("display",   "display",   "display",      "p4display"),
 }
 
 # FW_FLAG_* in fw_info.h
@@ -192,8 +194,8 @@ def parse_versions(text: str) -> dict[str, list[Release]]:
 _NODES: dict[int, tuple[str, str]] = {
     0: ("hub", "hub"),
     1: ("round screen", "amoled"),
-    2: ("Teensy", "teensyts3"),
-    3: ("hub display", "p4display"),
+    2: ("Teensy", "teensy"),
+    3: ("hub display", "display"),
     4: ("satellite", "sat"),
 }
 

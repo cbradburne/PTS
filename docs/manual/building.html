@@ -35,14 +35,15 @@
       <tr><td><strong>Hub</strong> — wired</td><td>Waveshare ESP32-S3-ETH (W5500): Ethernet and satellites</td><td><code>firmware/esp32_hub_eth</code>, target <code>hubeth</code></td></tr>
       <tr><td><strong>Hub</strong> — simple kit</td><td>Seeed Studio XIAO ESP32S3: WiFi only, no satellites</td><td><code>firmware/esp32_hub_eth</code>, target <code>hub</code></td></tr>
       <tr><td><strong>Satellite</strong></td><td>Waveshare ESP32-S3-ETH (W5500)</td><td><code>firmware/esp32_satellite</code>, target <code>sat</code></td></tr>
-      <tr><td><strong>Hub display</strong></td><td>Waveshare ESP32-P4-WIFI6-Touch-LCD-7B, 7″ (1024×600, LVGL 9), game controller on its USB-A port</td><td><code>firmware/esp32_display_p4</code>, target <code>p4display</code></td></tr>
+      <tr><td><strong>Hub display</strong></td><td>Waveshare ESP32-P4-WIFI6-Touch-LCD-7B, 7″ (1024×600, LVGL 9), game controller on its USB-A port</td><td><code>firmware/esp32_display_p4</code>, target <code>display</code></td></tr>
       <tr><td><strong>Mount bridge</strong></td><td>Waveshare ESP32-S3 Touch AMOLED 1.75″ (466×466 round, LVGL 9)</td><td><code>firmware/esp_mount_amoled175</code>, target <code>amoled</code></td></tr>
-      <tr><td><strong>Motion controller</strong></td><td>Teensy 4.1 @ 600 MHz, TMC2209 ×4, TeensyStep 3</td><td><code>firmware/teensy41_mount_ts3</code>, target <code>teensyts3</code></td></tr>
+      <tr><td><strong>Motion controller</strong></td><td>Teensy 4.1 @ 600 MHz, TMC2209 ×4, TeensyStep 3</td><td><code>firmware/teensy41_mount_ts3</code>, target <code>teensy</code></td></tr>
     </table>
-    <p>The Teensy's firmware exists twice: <code>teensyts3</code> on TeensyStep&nbsp;3 and
-    <code>teensy</code> on our TeensyStep4. The motion code is the same. Our own mounts run
-    <code>teensyts3</code>. Choose one and stay with it: a mount takes updates without a cable
-    only for the one it was flashed with.</p>
+    <p><code>teensy</code> is on TeensyStep&nbsp;3, and is what our own mounts run. The older one,
+    on our TeensyStep4, is still there as <code>teensyts4</code>, with the same motion code. A mount
+    takes updates without a cable only for the one it was flashed with, and the PC app knows which
+    that is. (Until January 2027 these two were called <code>teensyts3</code> and
+    <code>teensy</code>, and <code>display</code> was <code>p4display</code>.)</p>
 
     <h2>Libraries</h2>
     <p>Every Arduino library <strong>comes with the project, in
@@ -57,7 +58,7 @@
     written in it, so there's no Tools menu to get wrong. On Windows it is
     <code>tools\build.bat</code>, with the same names behind it:</p>
     <pre><code>tools/build.sh                      # compile every target
-tools/build.sh hubeth p4display     # compile a subset
+tools/build.sh hubeth display       # compile a subset
 tools/build.sh flash hubeth         # compile + upload to the board that is plugged in
 tools/build.sh flash hub            # the same hub firmware, for the XIAO
 tools/build.sh flash hub /dev/…     # with several boards plugged in: name the port</code></pre>

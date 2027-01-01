@@ -22,7 +22,7 @@
     picture to look round it.</p>
 
     <div class="b3d" id="build">
-      <div class="b3d-view"><img src="../assets/img/build3d/overview.webp" alt="The whole rig on a table: a laptop, the hub with its touch display, a game controller, a phone, three mounts, and a satellite with a fourth mount in another room."></div>
+      <div class="b3d-view"><img src="../assets/img/build3d/overview.webp" alt="The whole rig on a table: a laptop, the hub with its touch display, a game controller, a phone, three mounts, and in another room a satellite with a fourth mount and a tablet."></div>
     </div>
 
     <p>The printed cases are drawn see-through, only to show where a board sits. The
@@ -60,7 +60,8 @@
     quarter, and solder it to the pad that leads to the socket. Waveshare shows the place in
     the <a href="https://docs.waveshare.com/ESP32-S3-ETH/FAQ">questions and answers</a> for
     this board. Without it the hub works on the desk and is weak across a room. Satellites
-    use the same board and need the same change.</div>
+    use the same board and need the same change.
+    <button class="b3d-show" type="button" data-show="wired" data-at="5">Watch this step</button></div>
     <ol class="steps">
       <li>Move the resistor, then press the antenna lead onto the socket.</li>
       <li>Put the lead's threaded end through the hole in the top of the console. Nut, then
@@ -114,6 +115,9 @@
     <div class="warn"><b>PoE or USB-C, never both</b> The two end at the same 5&nbsp;V. While the
     network cable brings power, leave the USB-C socket empty, and take that cable out before you
     plug in a computer.</div>
+    <p>A phone or a tablet can join the satellite's own Wi-Fi, <code>PTS-</code> and the name
+    you gave it, and run every camera from there:
+    <a href="satellites.html#phones">Phones and tablets at a satellite</a>.</p>
 
     <h2 id="mount">A mount</h2>
     <p>Each mount has one circuit board, made from the files in the repository. It carries a
@@ -130,7 +134,14 @@
       Teensy's USB end. A driver that is the wrong way round is destroyed.</li>
       <li>Plug in the motors: <code>PAN</code>, <code>TILT</code>, <code>SLIDE</code>,
       <code>ZOOM</code>.</li>
+      <li>On the back of the round screen, <a href="#round-antenna">move the antenna
+      resistor</a>. Then press the antenna lead onto its socket, square, until it clicks.</li>
       <li>Connect the round screen to <code>COMMS</code> and the power as below.</li>
+      <li>In the mount, the antenna lead's threaded end comes out through the hole in the
+      front-left edge, beside the round screen. Nut, then antenna, its knee bent so that the
+      rod stands upright. Lay the lead in while the mount is still in two halves: it runs in a
+      groove on the underside of the upper one, and its threaded end does not fit through from
+      above.</li>
     </ol>
     <div class="warn"><b>No USB lead once the Teensy is on the board</b> The board feeds the
     Teensy its own 5&nbsp;V. With a computer on the Teensy's USB socket the two supplies meet,
@@ -150,11 +161,17 @@
       <tr><td><code>5V-OUT</code></td><td>An SDI converter, if you use one</td><td></td></tr>
       <tr><td><code>SONY_LANC</code></td><td>Nothing</td><td>Not used at present</td></tr>
     </table>
-    <p id="round-antenna">The round screen is the mount's radio, so it gets an antenna with a
-    lead as well. It too leaves the factory set to the small antenna on its board, and a resistor
-    has to be moved to change that:
-    <a href="https://docs.waveshare.com/ESP32-S3-Touch-AMOLED-1.75">Waveshare's page for this
-    board</a>.</p>
+    <div class="warn" id="round-antenna"><b>The round screen has a resistor to move too</b> It is
+    the mount's radio, and it leaves the factory set to its built-in antenna. Hold it with its
+    back towards you and the USB-C socket at the top. The built-in antenna is the red and white
+    block at the bottom edge. Just above it are three tiny pads in an L, and the resistor sits
+    between the corner pad and the lower one. Unsolder it, turn it a quarter, and solder it
+    between the corner pad and the one on its right, whose track leads to the antenna socket. It is
+    even smaller than the one on the hub, so take a fine tip and tweezers. If your board has a
+    second socket of the same kind near the USB-C socket, that one is for GPS. Waveshare has
+    pictures of the board's back on
+    <a href="https://docs.waveshare.com/ESP32-S3-Touch-AMOLED-1.75">its page</a>.
+    <button class="b3d-show" type="button" data-show="mount" data-at="36.6">Watch this step</button></div>
 
     <p>Next: <a href="install.html">installing the tools and flashing the boards</a>.</p>
   </main>
@@ -170,7 +187,8 @@
   const stills = Object.fromEntries(BUILD3D.ORDER.map(([name]) => [name, `../assets/img/build3d/${name}.webp`]));
   const graphic = BUILD3D.page(document.getElementById("build"), stills);
   for (const b of document.querySelectorAll(".b3d-show")) b.onclick = () => {
-    graphic.open(b.dataset.show, !matchMedia("(prefers-reduced-motion: reduce)").matches);
+    const calm = matchMedia("(prefers-reduced-motion: reduce)").matches, at = +b.dataset.at || 0;
+    graphic.open(b.dataset.show, !calm, calm && at ? at + 2.5 : at);      // one step of a chapter; where nothing may move, its middle
     document.getElementById("build").scrollIntoView({ block: "start" });
   };
 </script>

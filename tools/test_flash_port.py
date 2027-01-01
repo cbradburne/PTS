@@ -67,19 +67,20 @@ RUNNING = [serial("/dev/cu.usbmodem178888801", "0x16C0", "Teensy 4.1"), teensy("
 
 CASES = [   # what is plugged in, what is flashed, the port (None: it has to refuse)
     ("the XIAO alone", [XIAO], "hub", "/dev/cu.usbmodem1101"),
-    ("the display alone", [P4], "p4display", "/dev/cu.usbmodem5A6B0123451"),
-    ("a new Teensy alone", [NEW], "teensyts3", "usb:14100000"),
-    ("a running Teensy alone", RUNNING, "teensyts3", "/dev/cu.usbmodem178888801"),
-    ("a new Teensy beside a hub", [ETH, NEW], "teensyts3", "usb:14100000"),
+    ("the display alone", [P4], "display", "/dev/cu.usbmodem5A6B0123451"),
+    ("a new Teensy alone", [NEW], "teensy", "usb:14100000"),
+    ("a running Teensy alone", RUNNING, "teensy", "/dev/cu.usbmodem178888801"),
+    ("a new Teensy beside a hub", [ETH, NEW], "teensy", "usb:14100000"),
     ("the hub beside a new Teensy", [ETH, NEW], "hubeth", "/dev/cu.usbmodem2101"),
-    ("a running Teensy beside a hub", [ETH, *RUNNING], "teensy", "/dev/cu.usbmodem178888801"),
+    ("a running Teensy beside a hub", [ETH, *RUNNING], "teensyts4", "/dev/cu.usbmodem178888801"),
     ("the hub beside a running Teensy", [ETH, *RUNNING], "hubeth", "/dev/cu.usbmodem2101"),
+    ("a new Teensy, by the name it had", [ETH, NEW], "teensyts3", "usb:14100000"),
     ("nothing", [], "amoled", None),
-    ("nothing, for a Teensy", [], "teensyts3", None),
+    ("nothing, for a Teensy", [], "teensy", None),
     ("only a Teensy, for a hub", [NEW], "hub", None),
     ("only a running Teensy, for a hub", RUNNING, "hub", None),
     ("two boards", [XIAO, ETH], "hub", None),
-    ("two Teensies", [NEW, teensy("usb:14200000")], "teensyts3", None),
+    ("two Teensies", [NEW, teensy("usb:14200000")], "teensy", None),
 ]
 
 top = Path(tempfile.mkdtemp())
@@ -164,7 +165,7 @@ try:
     # Windows names them COM3 and so on, and a Bluetooth one among them has no vendor.
     win = [serial("COM3"), serial("COM7", "303A"), teensy("usb:0/140000/0/1")]
     assert find_port.choose("hubeth", find_port.ports(as_json(win))) == {"COM7": ""}
-    assert find_port.choose("teensyts3", find_port.ports(as_json(win))) == {"usb:0/140000/0/1": "Teensy 4.1"}
+    assert find_port.choose("teensy", find_port.ports(as_json(win))) == {"usb:0/140000/0/1": "Teensy 4.1"}
     assert find_port.ports('{"detected_ports": null}') == [] == find_port.ports("")
     assert find_port.ports(json.dumps([{"port": {"address": "COM4", "protocol": "serial"}}]))[0]["address"] == "COM4", "as older ones say it"
 

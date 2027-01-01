@@ -41,8 +41,8 @@
             "label": "5  Flash the 7-inch hub display: ESP32-P4",
             "detail": "Through its USB-C socket marked UART",
             "type": "shell",
-            "command": "tools/build.sh flash p4display",
-            "windows": { "command": "tools\\build.bat flash p4display" },
+            "command": "tools/build.sh flash display",
+            "windows": { "command": "tools\\build.bat flash display" },
             "problemMatcher": []
         },
         {
@@ -57,8 +57,8 @@
             "label": "7  Flash a mount's Teensy 4.1",
             "detail": "Before it goes onto the circuit board, never while it sits on it",
             "type": "shell",
-            "command": "tools/build.sh flash teensyts3",
-            "windows": { "command": "tools\\build.bat flash teensyts3" },
+            "command": "tools/build.sh flash teensy",
+            "windows": { "command": "tools\\build.bat flash teensy" },
             "problemMatcher": []
         },
         {

@@ -109,9 +109,9 @@
       <tr><td>Simple hub<br><small>XIAO ESP32S3</small></td><td>USB-C</td><td><code class="mac">tools/build.sh flash hub</code> <code class="win">tools\build.bat flash hub</code></td></tr>
       <tr><td>Wired hub<br><small>ESP32-S3-ETH</small></td><td>USB-C, underneath the network socket</td><td><code class="mac">tools/build.sh flash hubeth</code> <code class="win">tools\build.bat flash hubeth</code></td></tr>
       <tr><td>Satellite<br><small>ESP32-S3-ETH with PoE</small></td><td>The same, with no network cable plugged in</td><td><code class="mac">tools/build.sh flash sat</code> <code class="win">tools\build.bat flash sat</code><br>It can be given a <a href="#sat-name">name</a></td></tr>
-      <tr><td>7″ display<br><small>ESP32-P4</small></td><td>The USB-C marked <strong>USB TO UART</strong></td><td><code class="mac">tools/build.sh flash p4display</code> <code class="win">tools\build.bat flash p4display</code></td></tr>
+      <tr><td>7″ display<br><small>ESP32-P4</small></td><td>The USB-C marked <strong>USB TO UART</strong></td><td><code class="mac">tools/build.sh flash display</code> <code class="win">tools\build.bat flash display</code></td></tr>
       <tr><td>A mount's round screen<br><small>ESP32-S3 AMOLED 1.75″</small></td><td>USB-C</td><td><code class="mac">tools/build.sh flash amoled</code> <code class="win">tools\build.bat flash amoled</code></td></tr>
-      <tr><td>A mount's Teensy<br><small>Teensy 4.1</small></td><td>Micro-USB</td><td><code class="mac">tools/build.sh flash teensyts3</code> <code class="win">tools\build.bat flash teensyts3</code></td></tr>
+      <tr><td>A mount's Teensy<br><small>Teensy 4.1</small></td><td>Micro-USB</td><td><code class="mac">tools/build.sh flash teensy</code> <code class="win">tools\build.bat flash teensy</code></td></tr>
     </table>
     <p>With a Teensy, a small window called <em>Teensy</em> opens: the program that writes the
     firmware. Leave it open until it says it is done.</p>
@@ -135,9 +135,9 @@
       <code>COM5</code>.</span></li>
       <li>A 7″ display that restarts again and again has an older chip, from before version
       3.00. Flash it once more like this:
-      <pre class="mac"><code>CHIP=prev3 tools/build.sh flash p4display</code></pre>
+      <pre class="mac"><code>CHIP=prev3 tools/build.sh flash display</code></pre>
       <pre class="win"><code>$env:CHIP="prev3"
-tools\build.bat flash p4display</code></pre></li>
+tools\build.bat flash display</code></pre></li>
     </ul>
 
     <h3 id="sat-name">Naming a satellite</h3>

@@ -80,12 +80,12 @@ flowchart TB
 | Part | Hardware | Firmware |
 |---|---|---|
 | Hub | Waveshare ESP32-S3-ETH (W5500 Ethernet, PoE variant) | [`firmware/esp32_hub_eth`](firmware/esp32_hub_eth) |
-| Satellite | Waveshare ESP32-S3-ETH — extends ESP-NOW to another room over the wire | [`firmware/esp32_satellite`](firmware/esp32_satellite) |
+| Satellite | Waveshare ESP32-S3-ETH — extends ESP-NOW, and the phones' WiFi, to another room over the wire | [`firmware/esp32_satellite`](firmware/esp32_satellite) |
 | Hub display | Waveshare ESP32-P4-WIFI6-Touch-LCD-7B, 7″ (1024×600, LVGL 9), game controller on its USB-A port | [`firmware/esp32_display_p4`](firmware/esp32_display_p4) |
 | Mount bridge | Waveshare ESP32-S3 Touch AMOLED 1.75″ (466×466 round, LVGL 9) | [`firmware/esp_mount_amoled175`](firmware/esp_mount_amoled175) |
 | Motion controller | Teensy 4.1 @ 600 MHz, TMC2209 ×4, TeensyStep 3 | [`firmware/teensy41_mount_ts3`](firmware/teensy41_mount_ts3) |
 | PC app | Python 3.11+, PyQt6, OpenCV (+ optional YOLO) | [`pc_app`](pc_app) |
-| Web app | Served by the hub itself — join its `PTS-<name>` WiFi | embedded in [`web_app.h`](firmware/shared/web_app.h) |
+| Web app | Served by the hub and by every satellite — join the `PTS-<name>` WiFi of either | embedded in [`web_app.h`](firmware/shared/web_app.h) |
 
 One binary per board type — **no per-unit configuration anywhere in source**.
 Identity, pairing and settings live in NVS/EEPROM, set from touchscreens.
@@ -130,9 +130,9 @@ Plug one board in, on its own, and:
 tools/build.sh flash hub            # the hub on a XIAO ESP32S3
 tools/build.sh flash hubeth         # the wired hub
 tools/build.sh flash sat            # a satellite
-tools/build.sh flash p4display      # the 7" hub display
+tools/build.sh flash display        # the 7" hub display
 tools/build.sh flash amoled         # a mount's round screen
-tools/build.sh flash teensyts3      # a mount's Teensy, before it goes onto the PCB
+tools/build.sh flash teensy         # a mount's Teensy, before it goes onto the PCB
 tools/build.sh                      # only compile, every target
 ```
 
@@ -201,8 +201,8 @@ firmware/
   esp32_satellite/      relay: extends ESP-NOW to another room over Ethernet
   esp32_display_p4/     7" hub touchscreen (LVGL 9) + USB game controller
   esp_mount_amoled175/  mount bridge + round touchscreen, pairing UI
-  teensy41_mount/       motion control: TMC2209, StallGuard, look-at solver
-  teensy41_mount_ts3/   the same on TeensyStep 3: the one our mounts run
+  teensy41_mount_ts3/   motion control: TMC2209, StallGuard, look-at solver
+  teensy41_mount/       the same on TeensyStep4, the older one
 pc_app/                 PyQt6 controller: joystick, positions, look-at, CV, OSC
 libraries/              pinned Arduino library versions (see its README)
 tools/                  setup.py, build.sh, protocol checker, simulator, tests, PDF gen

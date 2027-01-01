@@ -93,7 +93,7 @@ for name, sketch in tool.SKETCHES.items():
                 key = str(near.resolve().relative_to(REPO.resolve()))
                 assert key in have, f"{name}: {part} includes {inc}, which is not counted"
 for name, libs in {"hub": {"Async_TCP", "ESP_Async_WebServer"}, "amoled": {"lvgl", "SensorLib"},
-                   "teensy": {"TeensyStep4", "TMCStepper"}, "teensyts3": {"TeensyStep"}}.items():
+                   "teensy": {"TeensyStep", "TMCStepper"}, "teensyts4": {"TeensyStep4"}}.items():
     for lib in libs:
         assert f"libraries/{lib}/" in parts[name], f"{name} uses {lib}, which is not counted"
 assert "firmware/esp_mount_amoled175/lv_conf.h" in parts["amoled"], \
@@ -137,8 +137,8 @@ with tempfile.TemporaryDirectory() as td:
         tool.same("hub", root)
         assert not tool.problems(root), (what, tool.problems(root))
     (root / tool.PLACE_LD).write_text("FLASH 2\n")      # how a wireless one is linked
-    assert [p.split()[0] for p in tool.problems(root)] == ["teensy", "teensyts3"], tool.problems(root)
-    tool.same("teensy", root); tool.same("teensyts3", root)
+    assert [p.split()[0] for p in tool.problems(root)] == ["teensy", "teensyts4"], tool.problems(root)
+    tool.same("teensy", root); tool.same("teensyts4", root)
     (root / "firmware/shared/ap_secret.h").write_text('#define AP_PASSWORD "y"\n')
     assert not tool.problems(root), "another password on this computer counts as new firmware"
 
@@ -192,27 +192,36 @@ print("   every entry read, the contradictions refused   OK")
 print("\n6. each sketch, its own name:")
 info_h = src("firmware/shared/fw_info.h")
 kinds = {k.lower(): int(v) for k, v in re.findall(r"^#define FW_KIND_(\w+)\s+(\d+)", info_h, re.M)}
-assert kinds == {target: k for k, (target, _, _) in fwv.KINDS.items()}, \
+assert kinds == {target: k for k, (target, _, _, _) in fwv.KINDS.items()}, \
     "fw_info.h and fw_versions.py name the kinds differently"
 flags = {k: int(v, 16) for k, v in re.findall(r"^#define FW_FLAG_(\w+)\s+(0x\w+)", info_h, re.M)}
 assert flags == {"WIRELESS": fwv.FLAG_WIRELESS, "ON_TRIAL": fwv.FLAG_ON_TRIAL,
                  "WENT_BACK": fwv.FLAG_WENT_BACK, "PLACE_1": fwv.FLAG_PLACE_1,
                  "PLACE_2": fwv.FLAG_PLACE_2, "PASSES_ON": fwv.FLAG_PASSES_ON}, flags
-build = src("tools/build.sh")
-for kind, (target, number_of, _) in fwv.KINDS.items():
+build, build_bat = src("tools/build.sh"), src("tools/build.bat").replace("\r\n", "\n")
+for kind, (target, number_of, _, _) in fwv.KINDS.items():
     assert number_of in tool.SKETCHES, target
     m = re.search(rf'^\s*{target}\)\s+echo "\$REPO/(\S+?)"', build, re.M)
     assert m and m[1] == tool.SKETCHES[number_of], f"build.sh builds {target} from {m and m[1]}"
+    m = re.search(rf'^if /i "%~1"=="{target}" \($(.*?)^\)$', build_bat, re.M | re.S)
+    folder = m and re.search(r'set "SKETCH=(\S+)"', m[1])[1].replace("\\", "/")
+    assert folder == tool.SKETCHES[number_of], f"build.bat builds {target} from {folder}"
+# The name inside each firmware.  A board in use takes a wireless update only with its own,
+# so these stay as they are, whatever the build scripts call them.
+assert {k: v[3] for k, v in fwv.KINDS.items()} == {
+    1: "hub", 2: "hubeth", 3: "sat", 4: "amoled", 5: "teensy", 6: "teensyts3", 7: "p4display"}, \
+    "the boards in use would refuse their next update"
 sends = {
     "firmware/esp32_satellite/esp32_satellite.ino": ("sat", "SAT"),
     "firmware/esp_mount_amoled175/esp_mount_amoled175.ino": ("amoled", "AMOLED"),
-    "firmware/teensy41_mount/teensy41_mount.ino": ("teensy", "TEENSY"),
-    "firmware/teensy41_mount_ts3/teensy41_mount_ts3.ino": ("teensyts3", "TEENSYTS3"),
-    "firmware/esp32_display_p4/hub_display.cpp": ("p4display", "P4DISPLAY"),
+    "firmware/teensy41_mount_ts3/teensy41_mount_ts3.ino": ("teensyts3", "TEENSY"),
+    "firmware/teensy41_mount/teensy41_mount.ino": ("teensy", "TEENSYTS4"),
+    "firmware/esp32_display_p4/hub_display.cpp": ("p4display", "DISPLAY"),
 }
-for path, (target, NAME) in sends.items():
+for path, (mark, NAME) in sends.items():
     text = src(path)
-    assert f'FW_MARK("{target}", FW_VERSION_{NAME})' in text, f"{path} does not print its mark"
+    assert mark == fwv.KINDS[kinds[NAME.lower()]][3], f"{path}: the app looks for another name in it"
+    assert f'FW_MARK("{mark}", FW_VERSION_{NAME})' in text, f"{path} does not print its mark"
     assert set(re.findall(r"FW_KIND_(\w+)", text)) == {NAME}, f"{path} sends another board's kind"
     assert set(re.findall(r"FW_VERSION_(\w+)", text)) == {NAME}, f"{path} sends another's number"
 hub_ino = src("firmware/esp32_hub_eth/esp32_hub_eth.ino")

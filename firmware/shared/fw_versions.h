@@ -92,7 +92,7 @@
 //                  start.
 #define FW_VERSION_TEENSY     4
 
-// ── teensyts3 ───────────────────────────────────────────────────────────────
+// ── teensyts4 ───────────────────────────────────────────────────────────────
 //   4  2026-12-29  Look-at takes subjects behind the slider as well as in front of it:
 //                  turn the camera round and teach them the same way.
 //   3  2026-12-25  A pan, tilt or zoom arrow in the PC app no longer stops a slider
@@ -106,9 +106,9 @@
 //                  now 40 at 25 mm/s for the slider and 70 at 180 degrees a second for
 //                  the zoom. A mount from before takes them over once, at its first
 //                  start.
-#define FW_VERSION_TEENSYTS3  4
+#define FW_VERSION_TEENSYTS4  4
 
-// ── p4display ───────────────────────────────────────────────────────────────
+// ── display ─────────────────────────────────────────────────────────────────
 //   3  2026-12-25  Stored positions have a thin white border, and on Home a white ring,
 //                  no longer red. Red is left to the camera on air. A subject chosen on
 //                  one screen shows on the others at once.
@@ -119,4 +119,4 @@
 //   1  2026-12-25  Says which version it runs. Red and green borders. The cameras of the
 //                  location it is at, with numbers up to 20. The mounts are in Config,
 //                  and the bar at the top has more room.
-#define FW_VERSION_P4DISPLAY  3
+#define FW_VERSION_DISPLAY    3

@@ -43,9 +43,9 @@ SKETCHES = {
     "hub":       "firmware/esp32_hub_eth",
     "sat":       "firmware/esp32_satellite",
     "amoled":    "firmware/esp_mount_amoled175",
-    "teensy":    "firmware/teensy41_mount",
-    "teensyts3": "firmware/teensy41_mount_ts3",
-    "p4display": "firmware/esp32_display_p4",
+    "teensy":    "firmware/teensy41_mount_ts3",
+    "teensyts4": "firmware/teensy41_mount",
+    "display":   "firmware/esp32_display_p4",
 }
 VERSIONS = "firmware/shared/fw_versions.h"
 MADE_OF  = "tools/fw_made_of.json"

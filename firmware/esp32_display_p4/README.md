@@ -74,12 +74,12 @@ draw through the hub's USB-C.  A computer's USB port only guarantees 0.5 A
 ## Build and flash
 
 ```bash
-tools/build.sh flash p4display
+tools/build.sh flash display
 ```
 
 As every other board: the port is found by itself when the P4 is the only
-board plugged in, or named after the target (`… p4display /dev/cu.wchusbserial…`).
-On Windows: `tools\build.bat flash p4display COM5`.  (`build_p4.sh` and
+board plugged in, or named after the target (`… display /dev/cu.wchusbserial…`).
+On Windows: `tools\build.bat flash display COM5`.  (`build_p4.sh` and
 `build_p4.bat` in this folder still work: they call these.)
 
 - Flash and watch the log through the **"UART" Type-C** (CH343P), at 115200 baud.
@@ -103,7 +103,7 @@ On Windows: `tools\build.bat flash p4display COM5`.  (`build_p4.sh` and
 | `PAD_USB=0`         | 1       | Builds without the USB controller.                                   |
 
 On the Mac these are environment variables for `tools/build.sh`, as for the
-other boards: `DISPLAY_FLIP=0 tools/build.sh flash p4display`.  On Windows,
+other boards: `DISPLAY_FLIP=0 tools/build.sh flash display`.  On Windows,
 change the defaults in `board_p4.h` (or the `.ino` for `PAD_USB`).
 
 ## First power-up: what the log should say
@@ -224,5 +224,5 @@ Tests the controller code:
 | `pad_reports.h` | Report layouts, per controller family (pure C++) |
 | `pad_map.h` | Sticks to jog, the PC app's law (pure C++) |
 | `esp_lcd_ek79007.c/.h`, `esp_lcd_panel_interface.h` | Espressif's panel driver and its interface header (Apache-2.0), vendored |
-| `build_p4.sh`, `build_p4.bat` | Shortcuts to `tools/build.sh p4display` / `tools\build.bat p4display` |
+| `build_p4.sh`, `build_p4.bat` | Shortcuts to `tools/build.sh display` / `tools\build.bat display` |
 | `host/` | The Mac render harness and the controller tests |

@@ -356,9 +356,9 @@ What next
       %(b)s flash hub          the hub on a XIAO ESP32S3
       %(b)s flash hubeth       the wired hub
       %(b)s flash sat          a satellite
-      %(b)s flash p4display    the 7-inch display, by its socket marked UART
+      %(b)s flash display      the 7-inch display, by its socket marked UART
       %(b)s flash amoled       a mount's round screen
-      %(b)s flash teensyts3    a mount's Teensy, before it goes onto its circuit board
+      %(b)s flash teensy       a mount's Teensy, before it goes onto its circuit board
    Start the PC app:
       %(p)s
    In VS Code all of them are in Terminal > Run Task...""" % {
