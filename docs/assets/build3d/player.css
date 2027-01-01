@@ -1,0 +1,34 @@
+/* The build graphic on a page of the manual: wider than the text, in the manual's colours. */
+/* Never so large that the picture, its caption and the controls don't fit into the window together. */
+.b3d { --w: clamp(520px, (100vh - 236px) * 16 / 9, min(1080px, 100vw - 264px - 72px)); width: var(--w); margin: 22px 0 30px calc((100% - var(--w)) / 2); scroll-margin-top: 10px;
+  border: 1px solid var(--border); border-radius: 12px; background: var(--bg2); overflow: hidden; }
+.b3d-pick { display: flex; flex-wrap: wrap; gap: 6px; padding: 12px 14px; border-bottom: 1px solid var(--border); }
+.b3d button { font: 600 14px/1.2 inherit; font-family: inherit; color: var(--text); background: var(--surface); border: 1px solid var(--border); border-radius: 7px; padding: 9px 13px; cursor: pointer; }
+.b3d button:hover { border-color: #4a5a70; }
+.b3d button:focus-visible, .b3d input:focus-visible, .b3d-view:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.b3d-view:focus-visible { outline-offset: -3px; }
+.b3d-pick button[aria-pressed="true"] { background: var(--accent2); border-color: var(--accent2); color: #fff; }
+.b3d-view { position: relative; aspect-ratio: 16 / 9; background: #0e1014; cursor: grab; touch-action: pan-y; user-select: none; -webkit-user-select: none; }
+.b3d-view:active { cursor: grabbing; }
+.b3d-view img, .b3d-view canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+.b3d-view img { object-fit: cover; }
+.b3d-view canvas { visibility: hidden; pointer-events: none; }
+.b3d-live .b3d-view canvas { visibility: visible; }
+main.doc .b3d-says { margin: 0; padding: 14px 18px 4px; min-height: 4.7em; font-size: 16.5px; line-height: 1.5; color: var(--text); max-width: 74ch; }
+.b3d-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 8px 14px 14px; }
+.b3d-bar button:first-child { min-width: 104px; background: var(--accent2); border-color: var(--accent2); color: #fff; }
+.b3d-bar .b3d-on { border-color: var(--accent); color: #fff; }
+.b3d-bar input { flex: 1 1 180px; min-width: 120px; height: 26px; margin: 0; background: none; -webkit-appearance: none; appearance: none; cursor: pointer; }
+.b3d-bar input::-webkit-slider-runnable-track { height: 6px; border-radius: 3px; background: linear-gradient(90deg, var(--accent) var(--done, 0%), var(--border) var(--done, 0%)); }
+.b3d-bar input::-moz-range-track { height: 6px; border-radius: 3px; background: linear-gradient(90deg, var(--accent) var(--done, 0%), var(--border) var(--done, 0%)); }
+.b3d-bar input::-webkit-slider-thumb { -webkit-appearance: none; width: 18px; height: 18px; margin-top: -6px; border-radius: 50%; background: #fff; border: 0; }
+.b3d-bar input::-moz-range-thumb { width: 18px; height: 18px; border-radius: 50%; background: #fff; border: 0; }
+.b3d:fullscreen { display: flex; flex-direction: column; width: 100%; margin: 0; border: 0; border-radius: 0; }
+.b3d:fullscreen .b3d-view { flex: 1 1 auto; aspect-ratio: auto; min-height: 0; }
+.b3d:fullscreen .b3d-says { min-height: 3.2em; max-width: none; text-align: center; }
+/* The buttons in the text that open a chapter. */
+main.doc .b3d-show { display: inline-block; margin-left: 6px; padding: 4px 12px; font: 600 14px/1.4 inherit; font-family: inherit; color: #fff; background: var(--accent2); border: 1px solid var(--accent2); border-radius: 7px; cursor: pointer; white-space: nowrap; }
+main.doc .b3d-show:hover { filter: brightness(1.15); }
+main.doc .b3d-show:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+@media (max-width: 820px) { .b3d { --w: 100%; scroll-margin-top: 60px; } }        /* the manual's own bar stays at the top there */
+@media (max-width: 620px) { .b3d-view { aspect-ratio: 4 / 3; } .b3d-pick button { padding: 9px 10px; font-size: 13.5px; } main.doc .b3d-says { min-height: 6.4em; font-size: 15.5px; } }

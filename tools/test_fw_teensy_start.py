@@ -407,9 +407,16 @@ def checker():
     assert code == 0 and said.endswith("tried out on this computer: ok\n"), (code, said)
     code, said = says(TMP / "wrong")
     assert code == 1 and "must not go onto a Teensy" in said, (code, said)
-    for instead in ({"toolchain": lambda: (None, None)}, {"check": unknown}):
+    # Tools that are not there, or that this computer does not let run.
+    none, broken = TMP / "no tools", TMP / "broken tools"
+    for d in (none, broken): d.mkdir()
+    for n in ("nm", "objdump", "objcopy"):
+        (broken / f"arm-none-eabi-{n}").write_text("#!/bin/sh\nexit 1\n")
+        (broken / f"arm-none-eabi-{n}").chmod(0o755)
+    for instead in ({"toolchain": lambda: (None, None)}, {"check": unknown},
+                    {"toolchain": lambda: (CORE, none)}, {"toolchain": lambda: (CORE, broken)}):
         code, said = says(good, **instead)
-        assert code == 0 and "not checked" in said and "ok" not in said, (code, said)
+        assert code == 0 and "not checked" in said and not said.endswith("ok\n"), (code, said)
     return "the small one passes, one that starts in RAM does not, and when it cannot tell it says so"
 
 

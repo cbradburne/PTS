@@ -20,13 +20,17 @@ const PAGES = [
   { href: "hub-display.html",   title: "Hub touchscreen" },
   { href: "companion.html",     title: "Companion / QLab (OSC)" },
 
+  { group: "Build one" },
+  { href: "bom.html",           title: "Bill of materials" },
+  { href: "wiring.html",        title: "How the boards go together" },
+  { href: "install.html",       title: "Installing & flashing" },
+  { href: "building.html",      title: "Building the firmware" },
+
   { group: "Setup & reference" },
   { href: "pairing.html",       title: "Pairing & identity" },
   { href: "camera.html",        title: "Blackmagic camera control" },
   { href: "satellites.html",    title: "Wired hub & satellites" },
   { href: "config.html",        title: "Configuration reference" },
-  { href: "building.html",      title: "Building the firmware" },
-  { href: "bom.html",           title: "Bill of materials" },
   { href: "troubleshooting.html", title: "Troubleshooting" },
 ];
 

@@ -308,7 +308,7 @@ with tempfile.TemporaryDirectory() as td:
     script.write_text("""echo "Error during build: Platform 'teensy:avr' not found: platform not installed"\nexit 1\n""")
     try: up.build_firmware("teensyts3-1", threading.Event(), root); raise SystemExit("built without its board package")
     except up.BuildError as e:
-        assert str(e) == "this computer cannot build it: the board package teensy:avr is not installed", e
+        assert str(e) == "this computer cannot build it: the board package teensy:avr is not installed (tools/setup.py installs it)", e
     script.write_text("sleep 8 & echo $! > child\nwait\n")
     stop = threading.Event(); threading.Timer(0.5, stop.set).start(); t = time.monotonic()
     try: up.build_firmware("sat", stop, root); raise SystemExit("a cancelled build passed")

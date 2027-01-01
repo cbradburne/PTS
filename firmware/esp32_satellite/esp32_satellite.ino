@@ -147,6 +147,14 @@ static char AP_SSID[5 + HUB_NAME_MAX];      // composed at boot, see SAT_NAME
 // warns about the redefinition.  Use one or the other, not both.
 //
 // #define SAT_NAME "Foyer"
+//
+// On Windows tools\build.bat hands it over without the quotes, which cmd has no safe way
+// to pass on, and they are put round it here.
+#if defined(SAT_NAME_PLAIN) && !defined(SAT_NAME)
+#define SAT_QUOTE_(x)  #x
+#define SAT_QUOTE(x)   SAT_QUOTE_(x)
+#define SAT_NAME       SAT_QUOTE(SAT_NAME_PLAIN)
+#endif
 
 // Unnamed, a satellite is "PTS-Sat-A3F2" off its own MAC: unique, so two of
 // them never collide in a scan list, and honest about having no name yet.

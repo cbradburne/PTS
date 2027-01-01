@@ -37,7 +37,7 @@
  "sat": {
   "version": 4,
   "made_of": {
-   "firmware/esp32_satellite/esp32_satellite.ino": "49f4e05c63be9d69",
+   "firmware/esp32_satellite/esp32_satellite.ino": "7f93901c762b5260",
    "firmware/shared/board_eth.h": "8b34ce0350b0ec45",
    "firmware/shared/clock_age.h": "a8a97dd0cb2dbaa1",
    "firmware/shared/clock_window.h": "cb300e40649ff58e",

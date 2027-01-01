@@ -88,7 +88,8 @@ On Windows: `tools\build.bat flash p4display COM5`.  (`build_p4.sh` and
   TinyUSB would take the USB-A port the controller needs.
 - **Chip revision.** The build is for v3.x chips (400 MHz): the first board
   here is v3.2.  For a chip older than v3.00 build with `CHIP=prev3`
-  (`set CHIP=prev3` on Windows).  The flasher does not check this.  The wrong
+  (`$env:CHIP="prev3"` first, in Windows PowerShell).  The flasher does not check
+  this.  The wrong
   build flashes without complaint, then restarts endlessly
   (`rst:0x10 (CHIP_LP_WDT_RESET)` in the log, with no message).  The flash
   output's `Chip type: ESP32-P4 (revision vX.Y)` line says which you have.

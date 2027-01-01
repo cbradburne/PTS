@@ -7,7 +7,7 @@ ultralytics had brought the plain OpenCV along, over the one that has the tracke
      (no internet, and nothing of this computer's own is touched):
        the plain one on top      the trackers come back, and OpenCV keeps its version
        no ultralytics            it is installed first, then the trackers once more
-       nothing at all            both
+       nothing at all            both, and no OpenCV newer than the app was tried with
        pip thinks it is there    and the folder is gone: installed all the same
        broken                    the app starts without it, and it is repaired
        no internet, not on offer, still not found, does not load: it says why
@@ -25,6 +25,7 @@ import io
 import json
 import os
 import pathlib
+import re
 import shutil
 import signal
 import subprocess
@@ -197,7 +198,7 @@ assert a["missing"] == [U] and a["steps"] == [U, C] and a["state"] == "done" and
 assert a["tracker"] == "the tracker of 4.14.0.94", f"a 4 became {a['tracker']}"
 a = r["nothing"]
 assert a["missing"] == [U, C] and a["opencv"] == ["", False] and a["steps"] == [U, C] and a["state"] == "done", a
-assert a["tracker"] == "the tracker of 5.1.0.95" and a["now"] == [], a
+assert a["tracker"] == "the tracker of 4.14.0.94" and a["now"] == [], f"not one that nobody has tried with the app: {a}"
 print("   ultralytics first, then the trackers over what it brought              OK")
 a = r["folder gone"]
 assert a["missing"] == [C] and a["opencv"] == ["", False] and a["state"] == "done" and a["tracker"], a
@@ -227,6 +228,13 @@ while "contrib = True" not in (site(TMP / "closed") / "cv2/version.py").read_tex
     time.sleep(0.05)
 print("   the app closed meanwhile: pip goes on to its end                        OK")
 assert not any(x.get("left") for x in r.values()), {n: x.get("left") for n, x in r.items() if x.get("left")}
+
+limit = "<" + re.search(r"^BELOW\s*=\s*(\d+)", (APP / "cv/libraries.py").read_text(encoding="utf-8"), re.M)[1]
+wanted = (APP / "requirements.txt").read_text(encoding="utf-8")
+for package in (C, P):
+    got = [l.split("#")[0].strip() for l in wanted.splitlines() if l.startswith(package)]
+    assert len(got) == 1 and got[0].endswith(limit), f"requirements.txt and cv/libraries.py differ about {package}: {got}, {limit}"
+print("   requirements.txt stops at the same OpenCV                              OK")
 
 print("2. When cv2 is loaded:")
 assert r["well"]["loaded"] and r["well"]["missing"] == [], r["well"]

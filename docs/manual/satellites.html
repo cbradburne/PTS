@@ -110,6 +110,11 @@
 
     <pre><code>SAT_NAME="Concert_Hall" tools/build.sh flash sat</code></pre>
 
+    <p>On Windows these are two lines, in PowerShell:</p>
+
+    <pre><code>$env:SAT_NAME="Concert_Hall"
+tools\build.bat flash sat</code></pre>
+
     <p>Maximum 12 characters; use <code>_</code> for spaces. An over-long name
     fails the build rather than being quietly cut short once the unit is up a
     pole. Never named, a satellite calls itself <code>PTS-Sat-A3F2</code> from its own

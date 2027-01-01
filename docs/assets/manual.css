@@ -109,6 +109,12 @@ main.doc table { width: 100%; border-collapse: collapse; margin: 18px 0; font-si
 main.doc th { text-align: left; background: var(--accent2); color: #fff; padding: 9px 12px; }
 main.doc td { padding: 9px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }
 
+/* a path in a narrow table breaks rather than making the page wider than the phone */
+@media (max-width: 700px) {
+  main.doc td, main.doc th { padding: 9px 8px; }
+  main.doc td code { overflow-wrap: anywhere; }
+}
+
 /* prev / next footer */
 .pager { display: flex; justify-content: space-between; gap: 12px; margin-top: 48px;
          border-top: 1px solid var(--border); padding-top: 20px; }

@@ -83,7 +83,7 @@ flowchart TB
 | Satellite | Waveshare ESP32-S3-ETH — extends ESP-NOW to another room over the wire | [`firmware/esp32_satellite`](firmware/esp32_satellite) |
 | Hub display | Waveshare ESP32-P4-WIFI6-Touch-LCD-7B, 7″ (1024×600, LVGL 9), game controller on its USB-A port | [`firmware/esp32_display_p4`](firmware/esp32_display_p4) |
 | Mount bridge | Waveshare ESP32-S3 Touch AMOLED 1.75″ (466×466 round, LVGL 9) | [`firmware/esp_mount_amoled175`](firmware/esp_mount_amoled175) |
-| Motion controller | Teensy 4.1 @ 600 MHz, TMC2209 ×4, TeensyStep4 | [`firmware/teensy41_mount`](firmware/teensy41_mount) |
+| Motion controller | Teensy 4.1 @ 600 MHz, TMC2209 ×4, TeensyStep 3 | [`firmware/teensy41_mount_ts3`](firmware/teensy41_mount_ts3) |
 | PC app | Python 3.11+, PyQt6, OpenCV (+ optional YOLO) | [`pc_app`](pc_app) |
 | Web app | Served by the hub itself — join its `PTS-<name>` WiFi | embedded in [`web_app.h`](firmware/shared/web_app.h) |
 
@@ -101,42 +101,57 @@ hub, display — including both the HDMI and SDI variants.
 | | |
 |---|---|
 | [Bill of materials](https://cbradburne.github.io/PTS/manual/bom.html) | Motors, drivers, belts, pulleys, power, connectors, fasteners |
+| [How the boards go together](https://cbradburne.github.io/PTS/manual/wiring.html) | Every board and wire, animated in 3D |
 | [`Print Files/`](Print%20Files) | STEP models — PT mount and slider |
 | [`PTS_4_PCB_2026-05-26.zip`](PTS_4_PCB_2026-05-26.zip) | PCB fabrication files |
 
-> 🔧 *Still to write: assembly instructions, and a wiring diagram. The parts and
-> the board are documented; how they physically go together is not.*
+> 🔧 *Still to write: how the printed parts are assembled.*
 
-## Building the firmware
+## Installing
 
-**Arduino IDE:** board settings and pinned library versions are documented in
-[`libraries/README.md`](libraries/README.md) — copy the `libraries/` folders
-into your Arduino libraries directory.
-
-**Command line:** with `arduino-cli` installed (`brew install arduino-cli`),
-one command compiles everything against the repo-pinned libraries:
+You need Python 3.11 or newer and this repository. One command fetches the rest: the
+Arduino CLI, the board packages for the ESP32 and the Teensy, and the PC app's packages,
+each in the version everything here is tested with. It says what it would fetch and asks
+first.
 
 ```sh
-tools/build.sh                      # every target
-tools/build.sh hubeth p4display     # a subset
-tools/build.sh flash hubeth [port]  # compile + upload
+python3 tools/setup.py              # Windows:  py tools\setup.py
 ```
 
-First-time bring-up: flash hubeth and the mounts, power up, then pair each mount
+The Arduino libraries are in [`libraries/`](libraries) and are used from there: nothing to
+install, nothing to copy. The manual goes through all of it step by step, for the Mac and
+for Windows: [**Installing & flashing**](https://cbradburne.github.io/PTS/manual/install.html).
+
+## Flashing the boards
+
+Plug one board in, on its own, and:
+
+```sh
+tools/build.sh flash hub            # the hub on a XIAO ESP32S3
+tools/build.sh flash hubeth         # the wired hub
+tools/build.sh flash sat            # a satellite
+tools/build.sh flash p4display      # the 7" hub display
+tools/build.sh flash amoled         # a mount's round screen
+tools/build.sh flash teensyts3      # a mount's Teensy, before it goes onto the PCB
+tools/build.sh                      # only compile, every target
+```
+
+On Windows it is `tools\build.bat`, with the same words behind it. In VS Code, all of them
+are in **Terminal → Run Task**.
+
+First-time bring-up: flash the hub and the mounts, power up, then pair each mount
 from its own screen (hold ~1.5 s → CAM number → pick hub → SAVE). The hub
 needs no action. See the pairing sections in the firmware sources.
 
 ## Running the PC app
 
 ```sh
-cd pc_app
-python3 -m pip install -r requirements.txt
-python3 main.py
+python3 pc_app/main.py              # Windows:  py pc_app\main.py
 ```
 
-If CV tracking still misses a library after that, the app says so when you press
-**CV Track** and installs it: `ultralytics` can bring along a plain OpenCV that takes
-the place of `opencv-contrib-python`.
+On a computer that flashes no boards, `python3 tools/setup.py --app` fetches only what the
+app needs. If CV tracking misses a library, the app says so when you press **CV Track** and
+installs it.
 
 Connects to the hub over USB serial or TCP (`Config` dialog). Includes
 joystick control, position management, look-at calibration, CV tracking, and
@@ -187,9 +202,10 @@ firmware/
   esp32_display_p4/     7" hub touchscreen (LVGL 9) + USB game controller
   esp_mount_amoled175/  mount bridge + round touchscreen, pairing UI
   teensy41_mount/       motion control: TMC2209, StallGuard, look-at solver
+  teensy41_mount_ts3/   the same on TeensyStep 3: the one our mounts run
 pc_app/                 PyQt6 controller: joystick, positions, look-at, CV, OSC
 libraries/              pinned Arduino library versions (see its README)
-tools/                  build.sh, protocol checker, simulator, tests, PDF gen
+tools/                  setup.py, build.sh, protocol checker, simulator, tests, PDF gen
 docs/                   Companion guide, overview PDF
 Print Files/            STEP models        PTS_4_PCB_*.zip   PCB fab files
 ```

@@ -1,0 +1,7 @@
+# What the app cannot start without.  requirements.txt has CV Track's as well.
+PyQt6>=6.6.0
+pyserial>=3.5
+# The game controller.  pygame has nothing for Python 3.14 and newer, and pygame-ce, the same
+# thing carried on by others, has.  One or the other, never both: they share one folder.
+pygame>=2.5.0; python_version < "3.14"
+pygame-ce>=2.5.6; python_version >= "3.14"

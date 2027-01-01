@@ -435,27 +435,42 @@
 <section id="build">
   <div class="wrap">
     <h2>Build it</h2>
-    <p class="lead">Everything is in the repository: firmware for all four
-    board types (one binary each — no per-unit configuration), the PC app,
-    pinned Arduino libraries, STEP models and PCB fabrication files.</p>
+    <p class="lead">Everything is in the repository: the firmware of every board
+    (one binary per type — no per-unit configuration), the PC app, the Arduino
+    libraries, STEP models and PCB fabrication files.</p>
 
-    <pre class="code"><span class="c"># compile every firmware target against the repo-pinned libraries</span>
-tools/build.sh
+    <pre class="code"><span class="c"># set the computer up, once: fetches the compilers and the app's packages</span>
+python3 tools/setup.py
+
+<span class="c"># flash a board: plug it in, one command each</span>
+tools/build.sh flash hub
 
 <span class="c"># run the PC app</span>
-cd pc_app && python3 -m pip install -r requirements.txt && python3 main.py
+python3 pc_app/main.py
 
 <span class="c"># develop with zero hardware</span>
 python3 tools/mount_sim.py</pre>
 
-    <p>First bring-up is a few taps per mount: hold its screen, pick its
+    <p><a href="manual/install.html">Installing &amp; flashing</a> takes you through it
+    on a Mac or a Windows PC, from an empty computer.
+    First bring-up is a few taps per mount: hold its screen, pick its
     camera number, tap your hub, save. The hub learns each mount on first
     contact.</p>
 
     <h3>Hardware</h3>
     <p style="color:var(--dim)">STEP models for the pan/tilt head and slider are in
-    <code>Print&nbsp;Files/</code>; PCB fabrication files in the repo root.
-    <i>Detailed mechanics, BOM and wiring docs are on their way.</i></p>
+    <code>Print&nbsp;Files/</code>; PCB fabrication files in the repo root. The
+    <a href="manual/bom.html">bill of materials</a> lists every part, and
+    <a href="manual/wiring.html">How the boards go together</a> shows every board and
+    wire in 3D.</p>
+
+    <figure class="shot" data-file="build3d/overview.webp">
+      <a href="manual/wiring.html"><img src="assets/img/build3d/overview.webp"
+           alt="The whole rig drawn in 3D: a laptop, the hub with its touch display, a game controller, a phone, three mounts, and a satellite with a fourth mount in another room"
+           onerror="this.closest('figure').classList.add('missing')"></a>
+      <figcaption>The whole rig, from <a href="manual/wiring.html">the 3D build guide</a>:
+      watch each part go together, and drag it to look round it.</figcaption>
+    </figure>
 
     <div class="shotrow">
       <figure class="shot" data-file="cad.png">

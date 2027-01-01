@@ -25,12 +25,13 @@
     and gives you everything in one window.</p>
 
     <h2>Install &amp; run</h2>
-    <pre><code>cd pc_app
-python3 -m pip install -r requirements.txt
-python3 main.py</code></pre>
-    <p>Python 3.11+ is recommended. The requirements cover the core app and
-    <a href="cv.html">CV tracking</a>. If CV tracking still misses a library, the app
-    says so when you press <strong>CV Track</strong> and installs it.</p>
+    <pre><code>python3 tools/setup.py --app     # once.  Windows:  py tools\setup.py --app
+python3 pc_app/main.py           #        Windows:  py pc_app\main.py</code></pre>
+    <p>The app needs Python 3.11 or newer; <a href="install.html">Installing &amp; flashing</a>
+    begins with that. The first command fetches the app's own packages, about 100&nbsp;MB.
+    <a href="cv.html">CV tracking</a> needs more, and the setup asks whether you want that too.
+    If it is missing later on, the app says so when you press <strong>CV Track</strong>, and
+    installs it.</p>
 
     <h2 id="connecting">Connecting</h2>
     <p>Open <strong>Config → Hub Connection</strong> and pick one:</p>

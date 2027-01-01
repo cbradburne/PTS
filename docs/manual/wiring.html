@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>How the boards go together — PTS Manual</title>
+<link rel="stylesheet" href="../assets/manual.css">
+<link rel="stylesheet" href="../assets/build3d/player.css">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎥</text></svg>">
+</head>
+<body>
+<button id="menu-toggle">☰  Manual contents</button>
+<div class="layout">
+  <aside id="sidebar">
+    <a class="brand" href="../index.html">P<span>T</span>S</a>
+    <a class="home" href="../index.html">← Project home</a>
+  </aside>
+
+  <main class="doc">
+    <h1>How the boards go together</h1>
+    <p class="subtitle">Every board, every wire, and where each board sits. Drag the
+    picture to look round it.</p>
+
+    <div class="b3d" id="build">
+      <div class="b3d-view"><img src="../assets/img/build3d/overview.webp" alt="The whole rig on a table: a laptop, the hub with its touch display, a game controller, a phone, three mounts, and a satellite with a fourth mount in another room."></div>
+    </div>
+
+    <p>The printed cases are drawn see-through, only to show where a board sits. The
+    parts themselves are on the <a href="bom.html">Bill of materials</a> page.
+    <strong>Flash each board before it goes into its case</strong>:
+    <a href="install.html">Installing &amp; flashing</a> has the commands.</p>
+
+    <h2 id="which">Which boards do I need?</h2>
+    <table>
+      <tr><th style="width:34%">You want</th><th>You build</th></tr>
+      <tr><td>A phone or a tablet, and nothing else</td><td>The <a href="#simple">simple hub</a> and your <a href="#mount">mounts</a></td></tr>
+      <tr><td>A desk with a touch display and a game controller</td><td>The <a href="#wired">wired hub</a>, its <a href="#display">display</a> and your mounts</td></tr>
+      <tr><td>The PC app as well</td><td>Nothing more: it runs on any computer. With the wired hub it connects over the network, with the simple hub over USB</td></tr>
+      <tr><td>Mounts in another room, or too far from the hub</td><td>The wired hub, and a <a href="#satellite">satellite</a> near those mounts</td></tr>
+    </table>
+
+    <h2 id="simple">Simple hub</h2>
+    <p>One Seeed Studio XIAO ESP32S3. Nothing on it needs soldering.
+    <button class="b3d-show" type="button" data-show="simple">Watch it go together</button></p>
+    <ol class="steps">
+      <li>Press the antenna lead's small plug onto the board's antenna socket, square,
+      until it clicks. The board has no antenna of its own, so it must never run
+      without one.</li>
+      <li>Lay the board into its case with the USB-C socket at the opening, and put the
+      lead's threaded end through the hole at the other end. Nut, then antenna.</li>
+      <li>Close the lid. A computer or any USB-C charger powers it.</li>
+    </ol>
+
+    <h2 id="wired">Wired hub</h2>
+    <p>One Waveshare ESP32-S3-ETH, with the network socket on top and USB-C underneath.
+    <button class="b3d-show" type="button" data-show="wired">Watch it go together</button></p>
+    <div class="warn" id="antenna"><b>Move one tiny resistor first</b> The board leaves the
+    factory set to its built-in antenna, and the antenna socket is dead. A 0&nbsp;Ω
+    resistor beside the socket decides which of the two is used: unsolder it, turn it a
+    quarter, and solder it to the pad that leads to the socket. Waveshare shows the place in
+    the <a href="https://docs.waveshare.com/ESP32-S3-ETH/FAQ">questions and answers</a> for
+    this board. Without it the hub works on the desk and is weak across a room. Satellites
+    use the same board and need the same change.</div>
+    <ol class="steps">
+      <li>Move the resistor, then press the antenna lead onto the socket.</li>
+      <li>Put the lead's threaded end through the hole in the top of the console. Nut, then
+      antenna.</li>
+      <li>Run the two panel leads from the board to the openings in the back wall: the
+      network lead to the lower one, the USB-C lead to the upper one. From then on power,
+      network and flashing all work from outside.</li>
+    </ol>
+
+    <h2 id="display">The hub's display</h2>
+    <p>The Waveshare ESP32-P4 7″ display joins the wired hub with five wires. The leads come
+    in the display's box: one with 12 pins and one with 4, of which only these are used.
+    <button class="b3d-show" type="button" data-show="display">Watch it go together</button></p>
+    <table>
+      <tr><th>Display</th><th>Hub</th><th>What it carries</th></tr>
+      <tr><td><code>P1</code> socket, pin 6: <code>IO47</code></td><td><code>IO44</code></td><td>Display to hub</td></tr>
+      <tr><td><code>P1</code> socket, pin 7: <code>IO46</code></td><td><code>IO43</code></td><td>Hub to display</td></tr>
+      <tr><td><code>P1</code> socket, pin 8: <code>GND</code></td><td><code>GND</code></td><td>Ground</td></tr>
+      <tr><td><code>RS485</code> socket: <code>5V</code></td><td><code>VBUS</code></td><td>5 V for the display</td></tr>
+      <tr><td><code>RS485</code> socket: <code>GND</code></td><td><code>GND</code></td><td>Ground</td></tr>
+    </table>
+    <p>Go by the names printed on the boards, not by the colours of the wires: those differ
+    from one packet to the next. The <code>CAN</code> socket has the same 5&nbsp;V and ground
+    and can be used instead.</p>
+    <div class="warn"><b>VBUS, never VSYS</b> The two pins are neighbours on the hub. VSYS
+    comes through a small diode that is there for the hub alone, and the display would
+    overload it.</div>
+    <div class="warn"><b>Two supplies must not meet</b> Unplug the display's power lead from
+    the hub before you plug a computer into the display, for example to flash it. Otherwise
+    the computer's 5&nbsp;V and the hub's are joined together. If you expect to do that
+    often, power the display through its <em>USB</em> Type-C socket instead, with a
+    power-only lead from the same two pins of the hub: then a computer can stay plugged
+    into the other one.</div>
+    <p>A game controller plugs into the display's USB-A socket with an ordinary USB lead. One
+    good 5&nbsp;V, 3&nbsp;A supply on the hub's USB-C carries the hub, the display and the
+    controller.</p>
+
+    <h2 id="satellite">Satellite</h2>
+    <p>The same board as the wired hub, with the same resistor to move, and a PoE module on
+    its six pins.
+    <button class="b3d-show" type="button" data-show="satellite">Watch it go together</button></p>
+    <ol class="steps">
+      <li>Move the antenna resistor, as <a href="#antenna">on the wired hub</a>.</li>
+      <li>Push the PoE module onto the board's pins, and the antenna lead onto its
+      socket.</li>
+      <li>Slide the board into the hook with its sockets at the bottom, and the antenna out
+      at the top.</li>
+      <li>One network cable from a switch with PoE brings data and power. Without PoE, plug a
+      USB-C charger in beside the network cable.</li>
+    </ol>
+    <div class="warn"><b>PoE or USB-C, never both</b> The two end at the same 5&nbsp;V. While the
+    network cable brings power, leave the USB-C socket empty, and take that cable out before you
+    plug in a computer.</div>
+
+    <h2 id="mount">A mount</h2>
+    <p>Each mount has one circuit board, made from the files in the repository. It carries a
+    Teensy 4.1 and four motor drivers, and the round touch screen hangs on it by four
+    wires.
+    <button class="b3d-show" type="button" data-show="mount">Watch it go together</button></p>
+    <ol class="steps">
+      <li>Solder the small parts, then the 5&nbsp;V regulator, the sockets and the plugs. The
+      diode and the capacitors only go one way round.</li>
+      <li><strong>Flash the Teensy now</strong>, through its micro-USB socket, before it goes
+      onto the board. Later versions reach it without a cable.</li>
+      <li>Plug in the Teensy, its USB end at the board's edge, and the four TMC2209 drivers.
+      Match the names on the two boards: <code>VM</code> sits at the corner nearest the
+      Teensy's USB end. A driver that is the wrong way round is destroyed.</li>
+      <li>Plug in the motors: <code>PAN</code>, <code>TILT</code>, <code>SLIDE</code>,
+      <code>ZOOM</code>.</li>
+      <li>Connect the round screen to <code>COMMS</code> and the power as below.</li>
+    </ol>
+    <div class="warn"><b>No USB lead once the Teensy is on the board</b> The board feeds the
+    Teensy its own 5&nbsp;V. With a computer on the Teensy's USB socket the two supplies meet,
+    and the computer's USB port can be damaged.</div>
+    <table>
+      <tr><th style="width:26%">On the board</th><th style="width:34%">Goes to</th><th>Notes</th></tr>
+      <tr><td><code>COMMS</code> pin 1</td><td>Round screen <code>VBUS</code></td><td>5 V</td></tr>
+      <tr><td><code>COMMS</code> pin 2</td><td>Round screen <code>GND</code></td><td></td></tr>
+      <tr><td><code>COMMS</code> pin 3</td><td>Round screen <code>RXD</code></td><td>Teensy to screen</td></tr>
+      <tr><td><code>COMMS</code> pin 4</td><td>Round screen <code>TXD</code></td><td>Screen to Teensy</td></tr>
+      <tr><td><code>PAN</code>, <code>TILT</code></td><td>Two Nema 17 motors, 0.9°</td><td></td></tr>
+      <tr><td><code>SLIDE</code></td><td>The long Nema 17, 1.8°</td><td></td></tr>
+      <tr><td><code>ZOOM</code></td><td>The round Nema 14</td><td></td></tr>
+      <tr><td><code>12V-IN</code></td><td>12 V, 8 A supply</td><td>Screw terminal; mind + and −</td></tr>
+      <tr><td><code>12V-OUT</code></td><td>The camera</td><td>Three pins</td></tr>
+      <tr><td><code>5V-FAN</code></td><td>The 80 mm fan</td><td></td></tr>
+      <tr><td><code>5V-OUT</code></td><td>An SDI converter, if you use one</td><td></td></tr>
+      <tr><td><code>SONY_LANC</code></td><td>Nothing</td><td>Not used at present</td></tr>
+    </table>
+    <p id="round-antenna">The round screen is the mount's radio, so it gets an antenna with a
+    lead as well. It too leaves the factory set to the small antenna on its board, and a resistor
+    has to be moved to change that:
+    <a href="https://docs.waveshare.com/ESP32-S3-Touch-AMOLED-1.75">Waveshare's page for this
+    board</a>.</p>
+
+    <p>Next: <a href="install.html">installing the tools and flashing the boards</a>.</p>
+  </main>
+</div>
+<script src="manual.js"></script>
+<script src="../assets/build3d/engine.js"></script>
+<script src="../assets/build3d/boards.js"></script>
+<script src="../assets/build3d/pictures.js"></script>
+<script src="../assets/build3d/cases.js"></script>
+<script src="../assets/build3d/scenes.js"></script>
+<script src="../assets/build3d/player.js"></script>
+<script>
+  const stills = Object.fromEntries(BUILD3D.ORDER.map(([name]) => [name, `../assets/img/build3d/${name}.webp`]));
+  const graphic = BUILD3D.page(document.getElementById("build"), stills);
+  for (const b of document.querySelectorAll(".b3d-show")) b.onclick = () => {
+    graphic.open(b.dataset.show, !matchMedia("(prefers-reduced-motion: reduce)").matches);
+    document.getElementById("build").scrollIntoView({ block: "start" });
+  };
+</script>
+</body>
+</html>

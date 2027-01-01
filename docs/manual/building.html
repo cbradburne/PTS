@@ -17,8 +17,12 @@
 
   <main class="doc">
     <h1>Building the firmware</h1>
-    <p class="subtitle">Boards, pinned libraries and flashing — one binary per board
-    type, no per-unit configuration.</p>
+    <p class="subtitle">The reference behind <a href="install.html">Installing &amp;
+    flashing</a>: the targets, the versions, and doing it by hand.</p>
+
+    <div class="tip"><b>Building one for the first time?</b>
+    <a href="install.html">Installing &amp; flashing</a> takes you through it step by step, from
+    an empty computer. This page explains what happens there.</div>
 
     <p>There are six firmware targets. Each builds to a single binary that runs on
     every unit of that type — identity, pairing and settings live in
@@ -30,62 +34,72 @@
       <tr><th style="width:24%">Part</th><th style="width:40%">Hardware</th><th>Firmware</th></tr>
       <tr><td><strong>Hub</strong> — wired</td><td>Waveshare ESP32-S3-ETH (W5500): Ethernet and satellites</td><td><code>firmware/esp32_hub_eth</code>, target <code>hubeth</code></td></tr>
       <tr><td><strong>Hub</strong> — simple kit</td><td>Seeed Studio XIAO ESP32S3: WiFi only, no satellites</td><td><code>firmware/esp32_hub_eth</code>, target <code>hub</code></td></tr>
-      <tr><td><strong>Satellite</strong></td><td>Waveshare ESP32-S3-ETH (W5500)</td><td><code>firmware/esp32_satellite</code></td></tr>
+      <tr><td><strong>Satellite</strong></td><td>Waveshare ESP32-S3-ETH (W5500)</td><td><code>firmware/esp32_satellite</code>, target <code>sat</code></td></tr>
       <tr><td><strong>Hub display</strong></td><td>Waveshare ESP32-P4-WIFI6-Touch-LCD-7B, 7″ (1024×600, LVGL 9), game controller on its USB-A port</td><td><code>firmware/esp32_display_p4</code>, target <code>p4display</code></td></tr>
-      <tr><td><strong>Mount bridge</strong></td><td>Waveshare ESP32-S3 Touch AMOLED 1.75″ (466×466 round, LVGL 9)</td><td><code>firmware/esp_mount_amoled175</code></td></tr>
-      <tr><td><strong>Motion controller</strong></td><td>Teensy 4.1 @ 600 MHz, TMC2209 ×4, TeensyStep4</td><td><code>firmware/teensy41_mount</code></td></tr>
+      <tr><td><strong>Mount bridge</strong></td><td>Waveshare ESP32-S3 Touch AMOLED 1.75″ (466×466 round, LVGL 9)</td><td><code>firmware/esp_mount_amoled175</code>, target <code>amoled</code></td></tr>
+      <tr><td><strong>Motion controller</strong></td><td>Teensy 4.1 @ 600 MHz, TMC2209 ×4, TeensyStep 3</td><td><code>firmware/teensy41_mount_ts3</code>, target <code>teensyts3</code></td></tr>
     </table>
+    <p>The Teensy's firmware exists twice: <code>teensyts3</code> on TeensyStep&nbsp;3 and
+    <code>teensy</code> on our TeensyStep4. The motion code is the same. Our own mounts run
+    <code>teensyts3</code>. Choose one and stay with it: a mount takes updates without a cable
+    only for the one it was flashed with.</p>
 
     <h2>Libraries</h2>
-    <p>Arduino library versions are <strong>pinned in the repo's
-    <code>libraries/</code> folder</strong> — the versions there are the versions
-    that compile. Board settings and the pinned versions are documented in
-    <code>libraries/README.md</code>. For the Arduino IDE, copy the
-    <code>libraries/</code> folders into your Arduino libraries directory.</p>
+    <p>Every Arduino library <strong>comes with the project, in
+    <code>libraries/</code></strong>, in the version the firmware is built and tested
+    with. The build script takes them from there and from nowhere else, so there is
+    nothing to install or to copy, and libraries of your own in the Arduino folder don't get in
+    the way. Which ones, in which version, and the board settings are in
+    <code>libraries/README.md</code>.</p>
 
     <h2 id="command-line">Command-line build</h2>
-    <p>With <code>arduino-cli</code> installed
-    (<code>brew install arduino-cli</code>), one script compiles every target
-    against the pinned libraries — board FQBNs are baked in, so there's no
-    Tools-menu state to get wrong:</p>
+    <p>One script compiles every target against those libraries. The board settings are
+    written in it, so there's no Tools menu to get wrong. On Windows it is
+    <code>tools\build.bat</code>, with the same names behind it:</p>
     <pre><code>tools/build.sh                      # compile every target
 tools/build.sh hubeth p4display     # compile a subset
-tools/build.sh flash hubeth [port]  # compile + upload one target
-tools/build.sh flash hub [port]     # the same hub firmware, for the XIAO</code></pre>
+tools/build.sh flash hubeth         # compile + upload to the board that is plugged in
+tools/build.sh flash hub            # the same hub firmware, for the XIAO
+tools/build.sh flash hub /dev/…     # with several boards plugged in: name the port</code></pre>
     <p>Both hubs run <strong>one firmware</strong>. Built for the XIAO it leaves
     out Ethernet and the satellite link, and everything else — recovery, OSC,
     the web app, the optional 7″ display — is the same code, so a fix to one is
     a fix to both.</p>
-    <p>It needs the esp32 (3.x) and Teensy board packages, which
-    <code>arduino-cli</code> shares with an existing Arduino IDE 2.x install — so an
-    existing setup needs nothing extra. On a computer without them, install each
-    once:</p>
-    <pre><code>arduino-cli core install esp32:esp32 --additional-urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
-arduino-cli core install teensy:avr --additional-urls https://www.pjrc.com/teensy/package_teensy_index.json</code></pre>
-    <p>Build output goes to <code>.build/</code> (gitignored).</p>
+    <p>Build output goes to <code>.build/</code> (gitignored). Every option of the script is
+    described at its top.</p>
 
-    <h2>First bring-up</h2>
-    <ol class="steps">
-      <li>Flash the <strong>hub</strong> (<code>hubeth</code> for the wired hub,
-      <code>hub</code> for the XIAO), any <strong>satellites</strong>, and the
-      <strong>mounts</strong>.</li>
-      <li>Power everything up.</li>
-      <li><strong>Pair each mount</strong> from its own screen: hold ~1.5 s → pick
-      its camera number → pick your hub → Save. The hub needs no action — it learns mounts on
-      first contact (<a href="pairing.html">Pairing &amp; identity</a>).</li>
-    </ol>
+    <h2 id="by-hand">What the setup command installs, and doing it by hand</h2>
+    <p><code>python3 tools/setup.py</code> (<code>py tools\setup.py</code> on Windows) leaves
+    alone what is there and fetches what is missing. Everything is pinned: newer versions come
+    out all the time, and now and then one of them breaks a build.</p>
+    <table>
+      <tr><th style="width:30%">What</th><th style="width:20%">Version</th><th>Where it goes</th></tr>
+      <tr><td>Arduino CLI</td><td>1.5.1</td><td><code>tools/bin/</code> in the project, unless the computer has one of its own</td></tr>
+      <tr><td>ESP32 board package</td><td>3.3.11</td><td>The Arduino folder. The Arduino IDE uses the same one</td></tr>
+      <tr><td>Teensy board package</td><td>1.62.0</td><td>The same</td></tr>
+      <tr><td>The PC app's packages</td><td><code>pc_app/requirements-app.txt</code></td><td><code>.venv/</code> in the project, a Python for this project alone</td></tr>
+      <tr><td>The Wi-Fi password</td><td></td><td><code>firmware/shared/ap_secret.h</code></td></tr>
+    </table>
+    <p>The board packages take about 6&nbsp;GB. By hand, with an Arduino CLI from
+    <code>brew install arduino-cli</code> or
+    <code>winget install ArduinoSA.CLI</code>:</p>
+    <pre><code>arduino-cli core update-index --additional-urls https://www.pjrc.com/teensy/package_teensy_index.json
+arduino-cli core install esp32:esp32@3.3.11
+arduino-cli core install teensy:avr@1.62.0 --additional-urls https://www.pjrc.com/teensy/package_teensy_index.json</code></pre>
+    <p>With a board package already there in another version, setup.py asks before it changes it,
+    because your other Arduino projects may count on that one.</p>
 
-    <div class="warn"><b>Set your own WiFi password before deploying</b> This
+    <div class="warn" id="password"><b>Set your own WiFi password before deploying</b> This
     repository is public, so the password in the source is published and is
     therefore no password at all — it is the placeholder
     <code>changeme123</code>, and it exists only so a fresh build comes up on the
-    air. Put your own in a local file instead, which is gitignored and never
-    committed — copy the example beside it and edit the one line:
-    <pre><code>cp firmware/shared/ap_secret.h.example firmware/shared/ap_secret.h
-copy firmware\shared\ap_secret.h.example firmware\shared\ap_secret.h</code></pre>
+    air. Your own goes into a local file, which is gitignored and never committed:
+    <pre><code>python3 tools/setup.py --password</code></pre>
+    By hand, copy <code>firmware/shared/ap_secret.h.example</code> to
+    <code>ap_secret.h</code> beside it and edit the one line.
     Every target that raises an access point picks it up, on both build scripts,
-    and each machine that flashes needs its own copy. <b>After creating or
-    editing it, clear that target's build once</b> — arduino-cli reads the
+    and each machine that flashes needs its own copy. <strong>After editing it by hand,
+    clear that target's build once</strong> — arduino-cli reads the
     sketch's dependencies from the previous build, so a header that did not
     exist then triggers no rebuild and you would flash the placeholder without
     being told. <code>tools/build.sh</code> does this for you;
@@ -96,8 +110,8 @@ copy firmware\shared\ap_secret.h.example firmware\shared\ap_secret.h</code></pre
     <code>build.bat</code> cannot pass a quoted string through cmd).
     The rig keeps running whatever you set it to: a mount <em>scans</em> for the
     AP and takes its BSSID as the ESP-NOW address without ever joining, and a
-    satellite reaches the hub over Ethernet. But use <b>one password for
-    everything</b>, in the same file on every computer that flashes a board or runs
+    satellite reaches the hub over Ethernet. But use <strong>one password for
+    everything</strong>, in the same file on every computer that flashes a board or runs
     the PC app: a board takes an <a href="#wireless">update without a cable</a> only
     if it is signed with the password the board was flashed with. It must be <strong>at least 8 characters</strong> and contain
     no spaces or quotes — <code>build.sh</code> checks all three, because WPA2
@@ -145,11 +159,12 @@ copy firmware\shared\ap_secret.h.example firmware\shared\ap_secret.h</code></pre
     once more by cable from this one.</div>
 
     <h2>Running the PC app</h2>
-    <pre><code>cd pc_app
-python3 -m pip install -r requirements.txt
-python3 main.py</code></pre>
-    <p>Then set the connection in <a href="config.html">Config</a>. Full tour on the
-    <a href="pc-app.html">PC app</a> page.</p>
+    <pre><code>python3 pc_app/main.py           # Windows:  py pc_app\main.py</code></pre>
+    <p>It starts on the Python in <code>.venv</code> by itself, if that is where its packages
+    are. Then set the connection in <a href="config.html">Config</a>. Full tour on the
+    <a href="pc-app.html">PC app</a> page. To install its packages into a Python of your own
+    instead: <code>python3 -m pip install -r pc_app/requirements.txt</code>, which includes the
+    ones for CV tracking.</p>
 
     <h2>Developing with no hardware</h2>
     <p>The simulator speaks the real protocol as a hub plus five mounts, with a
@@ -178,8 +193,8 @@ tools/build.sh flash hubeth      # back to a real rig</code></pre>
     <div class="note"><b>Hardware files</b> STEP models for the pan/tilt head and
     slider are in <code>Print Files/</code>, and PCB fabrication files are in the
     repo root. The full parts list with buy-links is on the
-    <a href="bom.html">Bill of materials</a> page; detailed mechanics and wiring
-    docs are on the way.</div>
+    <a href="bom.html">Bill of materials</a> page, and the wiring on
+    <a href="wiring.html">How the boards go together</a>.</div>
 
     <p>If something's misbehaving, head to
     <a href="troubleshooting.html">Troubleshooting</a>.</p>

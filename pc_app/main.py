@@ -5,7 +5,7 @@ Run with:
     python main.py
 """
 
-# First:   python3 -m pip install -r requirements.txt      (Windows: python -m pip …)
+# First:   python3 tools/setup.py --app, in the project's folder      (Windows: py tools\setup.py --app)
 # CV Track says so if it still misses a library, and installs it: see cv/libraries.py.
 
 from __future__ import annotations
@@ -15,6 +15,11 @@ import sys
 import logging
 import logging.handlers
 from pathlib import Path
+
+# With the Python that has the app's packages, whichever one this was started with.
+if __name__ == "__main__":
+    import own_python
+    own_python.go_on_or_hand_over()
 
 # One copy at a time, decided before anything else happens: a second copy must
 # not open comms.log, connect to the hub or read the joystick.  It brings the

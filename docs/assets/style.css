@@ -142,6 +142,10 @@ td code, li code, p code {
 }
 td.addr { font-family: var(--mono); font-size: 13px; color: var(--accent); white-space: nowrap; }
 td.addr.danger { color: var(--red); }
+@media (max-width: 700px) {          /* a phone: the addresses wrap, and the page stays as wide as it is */
+  th, td { padding: 8px 6px; }
+  td.addr { white-space: normal; overflow-wrap: anywhere; font-size: 12px; }
+}
 
 /* misc */
 ul.checks { list-style: none; margin: 14px 0; }

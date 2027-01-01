@@ -19,6 +19,9 @@ build/
 *.bin.tmp
 .build/
 
+# The Arduino CLI, on a computer where tools/setup.py had to fetch it
+tools/bin/
+
 # Crash-investigation artefacts: archived ELFs (~20 MB each) and core dumps
 # pulled off a device.  Keep them locally — an ELF is the only thing that turns
 # a dump's addresses into source lines, and the matching one is easily lost —
@@ -52,3 +55,6 @@ bench-logs/
 # value, the .example beside it holds the instructions, and only the .example
 # is ever committed.
 firmware/shared/ap_secret.h
+
+# The build graphic's video clips (assets-src/build-animation/render.mjs makes them)
+build-video/

@@ -1,0 +1,4 @@
+# Windows looks for the labels in a .bat by its line ends, and can miss one where they are a
+# Mac's.  Git there changes them by itself, but the ZIP that GitHub offers does not.
+*.bat text eol=crlf
+*.sh  text eol=lf

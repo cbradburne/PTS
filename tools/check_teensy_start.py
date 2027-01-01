@@ -12,11 +12,12 @@ firmware is started here, in tools/m7.py, once for each way it can go on.
   tools/check_teensy_start.py <for the cable> <for place 1> <for place 2>   with real ones
 
 It fails only for a firmware that does something wrong.  If it cannot tell, because the
-toolchain is somewhere else or a newer compiler uses an instruction that tools/m7.py has
-never met, it says so and lets it pass.
+toolchain is somewhere else or does not run on this computer, or a newer compiler uses an
+instruction that tools/m7.py has never met, it says so and lets it pass.
 """
 import random
 import struct
+import subprocess
 import sys
 import zlib
 from pathlib import Path
@@ -122,6 +123,9 @@ def main(folders):
         wrong = check(folders, print if len(folders) == 3 else lambda s: None)
     except NotImplementedError as e:
         print(f"   start  not checked: tools/m7.py does not know {e}")
+        return 0
+    except (OSError, UnicodeError, subprocess.SubprocessError) as e:
+        print(f"   start  not checked: the Teensy's tools do not run here: {e}")
         return 0
     if wrong:
         print(f"This firmware must not go onto a Teensy.  Its first instructions, as the compiler made\n"

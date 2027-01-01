@@ -71,8 +71,7 @@ class Elf:
         self.path, self.tools = path, tools
 
         def run(tool, *args):
-            exe = tools / f"arm-none-eabi-{tool}{'.exe' if os.name == 'nt' else ''}"
-            return subprocess.run([str(exe), *args, str(path)],
+            return subprocess.run([self.tool(tool), *args, str(path)],
                                   capture_output=True, text=True, check=True).stdout
         self.sym, self.size = {}, {}
         for line in run("nm", "-S").splitlines():
@@ -86,6 +85,9 @@ class Elf:
             args = re.split(r"\s*[@;]", m[4] or "")[0]
             self.text[int(m[1], 16)] = (raw, m[3].strip(), re.sub(r"\s*<.*?>", "", args).strip())
 
+    def tool(self, name):
+        return str(self.tools / f"arm-none-eabi-{name}{'.exe' if os.name == 'nt' else ''}")
+
     def at(self, name):
         """The one name that contains this."""
         hits = [n for n in self.sym if name == n] or [n for n in self.sym if name in n]
@@ -95,7 +97,7 @@ class Elf:
     def flat(self):
         """What goes into the flash, from the start of the firmware's place on."""
         out = Path(self.path).with_suffix(".flat")
-        subprocess.run([str(self.tools / "arm-none-eabi-objcopy"), "-O", "binary", "-R", ".eeprom",
+        subprocess.run([self.tool("objcopy"), "-O", "binary", "-R", ".eeprom",
                         str(self.path), str(out)], check=True)
         d = out.read_bytes()
         out.unlink()

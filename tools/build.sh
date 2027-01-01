@@ -18,8 +18,8 @@
 #   amoled     *  a mount's AMOLED bridge board (radio, camera Bluetooth)
 #   sat        *  a satellite: Waveshare ESP32-S3-ETH
 #   teensy     *  a mount's Teensy 4.1, on our patched TeensyStep4
-#   teensyts3  *  the same mount on TeensyStep 3, for bench tests only
-#                 (firmware/teensy41_mount_ts3/README.md)
+#   teensyts3  *  the same mount on TeensyStep 3: what our own mounts run, and
+#                 what the manual names (firmware/teensy41_mount_ts3/README.md)
 #   teensy-1, teensy-2, teensyts3-1, teensyts3-2
 #                 the same for one of the two places in a Teensy's memory that
 #                 wireless updates go to.  The PC app builds and sends them; a
@@ -62,15 +62,16 @@
 #                            teensy does; 1 decelerates it
 #
 # On Windows, tools\build.bat builds the same targets except hubdemo, bench
-# and benchrx, and takes one option only: set CHIP=prev3.
+# and benchrx, and takes two options only, CHIP and SAT_NAME: its top says how.
 #
 # Board settings from libraries/README.md are pinned in the FQBNs below, so
 # there is no Tools-menu state to get wrong.  Libraries come from the repo's
 # pinned libraries/ folder — the versions documented there are the versions
 # compiled.  Build output goes to .build/<target>/ (gitignored).
 #
-# Requires: arduino-cli (brew install arduino-cli) with the esp32 (3.x) and
-# teensy cores installed — arduino-cli shares the Arduino IDE 2.x cores in
+# Requires: arduino-cli with the esp32 and teensy board packages.  On a computer
+# without them, python3 tools/setup.py installs all three, in the versions these
+# targets are tested with.  arduino-cli shares the Arduino IDE 2.x's packages in
 # ~/Library/Arduino15, so an existing IDE setup needs nothing extra.
 
 set -u
@@ -78,6 +79,15 @@ set -u
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 LIBS="$REPO/libraries"
 OUT="$REPO/.build"
+
+# The computer's own arduino-cli, else the one tools/setup.py fetched.
+PATH="$PATH:$REPO/tools/bin"
+if ! command -v arduino-cli >/dev/null 2>&1; then
+    echo "The Arduino CLI is not installed on this computer.  This installs it, and"
+    echo "whatever else is missing:"
+    echo "  python3 tools/setup.py"
+    exit 1
+fi
 
 # A value with a space cannot survive compiler.cpp.extra_flags, which arduino-cli
 # splits on whitespace: the build then fails deep in the linker with
@@ -88,6 +98,11 @@ case "${CAM_NAME:-}" in
     *\ *) echo "CAM_NAME must not contain spaces."
           echo "  It is a substring match, so use one word:"
           echo "  CAM_NAME=BMPCC   matches a camera named \"${CAM_NAME}\""
+          exit 1 ;;
+esac
+case "${SAT_NAME:-}" in
+    *\ *) echo "SAT_NAME must not contain spaces.  Use _ for a space:"
+          echo "  SAT_NAME=Concert_Hall"
           exit 1 ;;
 esac
 
@@ -169,8 +184,8 @@ sketch_for() {
         sat)     echo "$REPO/firmware/esp32_satellite" ;;
         hubeth)  echo "$REPO/firmware/esp32_hub_eth" ;;
         teensy)  echo "$REPO/firmware/teensy41_mount" ;;
-        # The mount on TeensyStep 3 instead of our TeensyStep4, for bench
-        # tests: firmware/teensy41_mount_ts3/README.md.
+        # The mount on TeensyStep 3 instead of our TeensyStep4:
+        # firmware/teensy41_mount_ts3/README.md.
         teensyts3) echo "$REPO/firmware/teensy41_mount_ts3" ;;
         p4display) echo "$REPO/firmware/esp32_display_p4" ;;
         *)       echo "" ;;
@@ -398,13 +413,23 @@ if [ "${1:-}" = "flash" ]; then
         # ports, they sort ahead of every real board, and the old "first /dev/
         # line wins" therefore picked one of them on every Mac.  Neither is
         # ever a flash target, so drop them by name.
-        cands="$(arduino-cli board list 2>/dev/null \
-                 | awk 'NR>1 && $1 ~ /^\/dev\// { print $1 }' \
+        #
+        # A Teensy is listed by its own board package: one that runs as its serial
+        # port, and one that has never run anything, or whose button was pressed, as
+        # usb:...  A new one has no serial port at all, so it is not looked for
+        # among those.  Nor is a Teensy a candidate for any other board.
+        # (tools/find_port.py has the same rules, for build.bat.)
+        list="$(arduino-cli board list 2>/dev/null)"
+        teensies="$(printf '%s\n' "$list" | awk 'NR>1 && $2 == "teensy" { print $1 }' | sort -u)"
+        cands="$(printf '%s\n' "$list" \
+                 | awk 'NR>1 && $1 ~ /^\/dev\// { print $1 }' | sort -u \
                  | grep -Ev 'debug-console|Bluetooth-Incoming-Port|wlan-debug|\.BLTH')"
+        [ -n "$teensies" ] && cands="$(printf '%s\n' "$cands" | grep -vxF -e "$teensies")"
+        case "$t" in teensy|teensyts3) [ -n "$teensies" ] && cands="$teensies" ;; esac
         # A real board is a USB serial device.  If any are present, ignore
         # whatever else is still in the list.
         usb="$(printf '%s\n' "$cands" \
-               | grep -E 'usbmodem|usbserial|wchusbserial|SLAB_USBtoUART')"
+               | grep -E 'usbmodem|usbserial|wchusbserial|SLAB_USBtoUART|^usb:')"
         [ -n "$usb" ] && cands="$usb"
         # A CH34x chip with WCH's own driver installed appears twice — as
         # usbmodemX (Apple's driver) and wchusbserialX (WCH's) — and is one
@@ -415,8 +440,15 @@ if [ "${1:-}" = "flash" ]; then
         done
         n="$(printf '%s\n' "$cands" | grep -c '[^[:space:]]')"
         if [ "$n" -eq 0 ]; then
-            echo "no board port found — is it plugged in and not held by a serial monitor?"
-            echo "  tools/build.sh flash $t /dev/cu.usbmodemXXXX"
+            case "$t" in
+                teensy|teensyts3)
+                    echo "no Teensy found — is it plugged in?  If it is, press the small button"
+                    echo "on it once, and run this again." ;;
+                *)  echo "no board port found — is it plugged in, with a cable that carries data and"
+                    echo "not only power, and not held by a serial monitor?  If it is, hold its BOOT"
+                    echo "button while you plug it in, and run this again." ;;
+            esac
+            echo "With the port named:  tools/build.sh flash $t /dev/cu.usbmodemXXXX"
             exit 1
         fi
         if [ "$n" -gt 1 ]; then

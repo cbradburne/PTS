@@ -62,13 +62,16 @@ def build_firmware(target: str, stop: threading.Event, root: Path = ROOT) -> fu.
     """Compiles it from this copy of the project, exactly as a cable flash would be.
     Raises BuildError or ImageError."""
     env = dict(os.environ)
-    # An app started from a desktop icon does not have a terminal's PATH.
-    env["PATH"] = os.pathsep.join([env.get("PATH", ""), "/usr/local/bin", "/opt/homebrew/bin"])
+    # An app started from a desktop icon does not have a terminal's PATH.  tools/bin is where
+    # tools/setup.py puts the Arduino CLI on a computer that had none.
+    env["PATH"] = os.pathsep.join([env.get("PATH", ""), "/usr/local/bin", "/opt/homebrew/bin",
+                                   str(root / "tools" / "bin")])
     # One file for every satellite: each has kept its own name and channel.
     for own in ("SAT_NAME", "SAT_CH"):
         env.pop(own, None)
     if not shutil.which("arduino-cli", path=env["PATH"]):
-        raise BuildError("this computer cannot build firmware: arduino-cli is not installed")
+        raise BuildError("this computer cannot build firmware: arduino-cli is not installed "
+                         "(tools/setup.py installs it)")
     if os.name == "nt":
         cmd, extra = ["cmd", "/c", r"tools\build.bat", target], {"creationflags": 0x08000000}
     else:
@@ -92,7 +95,7 @@ def build_firmware(target: str, stop: threading.Event, root: Path = ROOT) -> fu.
         missing = re.search(r"Platform '([\w.-]+:[\w.-]+)' not found", "".join(said))
         if missing:         # a computer that has flashed hubs by cable, but never a Teensy
             raise BuildError("this computer cannot build it: the board package "
-                             f"{missing[1]} is not installed")
+                             f"{missing[1]} is not installed (tools/setup.py installs it)")
         wrong = [ln.strip() for ln in said if "error" in ln.lower()] or [ln.strip() for ln in said[-3:]]
         raise BuildError("the build failed: " + (wrong[0][:160] if wrong else "it said nothing"))
     out = root / ".build" / target

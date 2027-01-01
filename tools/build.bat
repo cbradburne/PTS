@@ -2,7 +2,16 @@
 REM build.bat - compile and flash firmware with arduino-cli on Windows.
 REM
 REM   tools\build.bat hubeth              compile one target
-REM   tools\build.bat flash hubeth COM13  compile + upload
+REM   tools\build.bat flash hubeth        compile + upload, when one board is plugged in
+REM   tools\build.bat flash hubeth COM13  the same, with the port named
+REM   $env:SAT_NAME="Foyer"               and then flash sat: the satellite's name,
+REM                                       12 letters at most, _ for a space
+REM
+REM That line is PowerShell's, which is what Windows Terminal and VS Code open.  In the
+REM old Command Prompt it is   set SAT_NAME=Foyer   and PowerShell takes that one too,
+REM without a word, and does nothing with it.
+REM
+REM It needs the Arduino CLI and two board packages: py tools\setup.py installs them.
 REM
 REM The Windows counterpart of build.sh, which is sh-only and will not run in
 REM cmd.  The FQBNs below are copied from build.sh and MUST stay identical: a
@@ -16,25 +25,21 @@ REM the ELF of the build that was actually running, and the next compile
 REM overwrites .build\<target>\ - so the kept copy, keyed by the commit it came
 REM from, is the one that survives.
 REM
-REM NOT SUPPORTED HERE: naming a satellite (SAT_NAME).  Passing a quoted string
-REM through cmd, arduino-cli and gcc needs escaping that differs from sh, and
-REM shipping an untested version of it would silently bake the quote characters
-REM into the SSID.  Use tools\build.sh on macOS, or uncomment the SAT_NAME define
-REM in esp32_satellite.ino.
+REM The name goes through cmd, arduino-cli and gcc without quotes, whose escaping
+REM differs at every one of them: esp32_satellite.ino puts them round it.
 REM
-REM The WiFi AP password is NOT set that way and does not need to be.  Put it in
-REM firmware\shared\ap_secret.h (copy the .example beside it); every target that
-REM raises an access point picks it up, on both build scripts, with no quoting to
-REM get wrong.  ONE CATCH, and it is silent: arduino-cli reads the sketch's
-REM dependencies from the LAST build, so a header that did not exist then does
-REM not trigger a rebuild - you would flash the published placeholder and only
-REM find out when a phone will not join.  After CREATING or EDITING ap_secret.h,
-REM clear the target once:
+REM The WiFi AP password does not go that way.  It is in
+REM firmware\shared\ap_secret.h, which py tools\setup.py --password writes; every
+REM target that raises an access point picks it up, on both build scripts, with no
+REM quoting to get wrong.  ONE CATCH when that file is edited BY HAND, and it is
+REM silent: arduino-cli reads the sketch's dependencies from the LAST build, so a
+REM header that did not exist then does not trigger a rebuild - you would flash the
+REM published placeholder and only find out when a phone will not join.  Clear the
+REM target once then, as setup.py does by itself:
 REM
 REM     rmdir /s /q "%%OUT%%\<target>"
 REM
-REM build.sh does this automatically; the cmd equivalent is not shipped here
-REM untested, for the same reason SAT_NAME is not.
+REM build.sh does this automatically.
 
 setlocal enabledelayedexpansion
 
@@ -45,6 +50,22 @@ REM more thing to suspect when a link fails.
 for %%i in ("%~dp0..") do set "REPO=%%~fi"
 pushd "%REPO%" || (echo cannot find repo root & exit /b 1)
 set "OUT=%REPO%\.build"
+
+REM The computer's own arduino-cli, else the one tools\setup.py fetched.
+set "PATH=%PATH%;%REPO%\tools\bin"
+where arduino-cli >nul 2>&1
+if errorlevel 1 (
+    echo The Arduino CLI is not installed on this computer.  This installs it, and
+    echo whatever else is missing:
+    echo.
+    echo     py tools\setup.py
+    goto :fail
+)
+
+REM py is there however Python was installed; python only if it went onto the PATH.
+set "PY=python"
+where py >nul 2>&1
+if not errorlevel 1 set "PY=py"
 
 set "DO_FLASH="
 set "TARGET=%~1"
@@ -57,7 +78,7 @@ if /i "%~1"=="flash" (
 
 if "%TARGET%"=="" (
     echo usage: tools\build.bat ^<target^>
-    echo        tools\build.bat flash ^<target^> ^<port^>
+    echo        tools\build.bat flash ^<target^> [port]
     echo.
     echo targets: hub hubeth amoled sat teensy teensyts3 p4display
     goto :fail
@@ -84,9 +105,17 @@ if "%FQBN%"=="" (
     goto :fail
 )
 
+if /i "%TARGET%"=="sat" if not "%SAT_NAME%"=="" if not "%SAT_NAME: =%"=="%SAT_NAME%" (
+    echo SAT_NAME must not contain spaces.  Use _ for a space:
+    echo   in PowerShell          $env:SAT_NAME="Concert_Hall"
+    echo   in the Command Prompt  set SAT_NAME=Concert_Hall
+    goto :fail
+)
+
 REM Linked for its place.  The core's postbuild.1 hands every build to the Teensy
 REM Loader, whose next press of the board's button would flash it: not this one.
 set EXTRA=
+if /i "%TARGET%"=="sat" if not "%SAT_NAME%"=="" set EXTRA=--build-property "compiler.cpp.extra_flags=-DSAT_NAME_PLAIN=%SAT_NAME%"
 if defined PLACE set EXTRA=--build-property "build.flags.ldspecs=-Wl,--defsym=FW_PLACE=%PLACE% \"-T{build.source.path}/../shared/teensy41_place.ld\"" --build-property "recipe.hooks.postbuild.1.pattern="
 
 echo -- %TARGET%  %FQBN%
@@ -110,11 +139,11 @@ set "START="
 if /i "%TARGET%"=="teensy" set "START=1"
 if /i "%TARGET%"=="teensyts3" set "START=1"
 if defined START (
-    python -c "" >nul 2>&1
+    %PY% -c "" >nul 2>&1
     if errorlevel 1 (
         echo    start  not checked: python is not installed
     ) else (
-        python "%REPO%\tools\check_teensy_start.py" "%OUT%\%TARGET%"
+        %PY% "%REPO%\tools\check_teensy_start.py" "%OUT%\%TARGET%"
         if errorlevel 1 goto :fail
     )
 )
@@ -137,11 +166,13 @@ if exist "%REPO%\firmware\shared\ap_secret.h" (
     echo    AP password from firmware\shared\ap_secret.h
 ) else (
     echo    AP password NOT SET - using the published placeholder "changeme123"
-    echo           copy firmware\shared\ap_secret.h.example firmware\shared\ap_secret.h
+    echo           set your own:  py tools\setup.py --password
 )
 
 if not defined DO_FLASH goto :done
 
+REM With one board plugged in, its port is found by itself.
+if "%PORT%"=="" for /f "delims=" %%p in ('%PY% "%REPO%\tools\find_port.py" %TARGET%') do set "PORT=%%p"
 if "%PORT%"=="" (
     echo.
     echo no port given.  Attached boards:
@@ -152,7 +183,7 @@ if "%PORT%"=="" (
 )
 
 echo -- uploading to %PORT%
-arduino-cli upload --fqbn %FQBN% --input-dir "%OUT%\%TARGET%" -p %PORT% "%REPO%\%SKETCH%"
+arduino-cli upload --fqbn %FQBN% --input-dir "%OUT%\%TARGET%" -p "%PORT%" "%REPO%\%SKETCH%"
 if errorlevel 1 (
     echo UPLOAD FAILED - is the PC app or a serial monitor holding %PORT%?
     goto :fail
@@ -206,8 +237,8 @@ if /i "%~1"=="teensy" (
     set "SKETCH=firmware\teensy41_mount"
     set "SKETCHNAME=teensy41_mount.ino"
 )
-REM The mount on TeensyStep 3 instead of our TeensyStep4, for bench tests:
-REM firmware\teensy41_mount_ts3\README.md.
+REM The mount on TeensyStep 3 instead of our TeensyStep4: what our own mounts run, and
+REM what the manual names.  firmware\teensy41_mount_ts3\README.md.
 if /i "%~1"=="teensyts3" (
     set "FQBN=teensy:avr:teensy41:usb=serial,speed=600,opt=o2std"
     set "SKETCH=firmware\teensy41_mount_ts3"
@@ -215,7 +246,7 @@ if /i "%~1"=="teensyts3" (
 )
 REM The P4 hub display (Waveshare ESP32-P4-WIFI6-Touch-LCD-7B).  Built for v3.x
 REM chips, as the first board is; for a P4 older than v3.00 first
-REM   set CHIP=prev3
+REM   $env:CHIP="prev3"     (in the old Command Prompt: set CHIP=prev3)
 REM The flasher does not check: the wrong build flashes, then restarts endlessly.
 REM Its log is on the "UART" Type-C at 115200.
 if /i "%~1"=="p4display" (

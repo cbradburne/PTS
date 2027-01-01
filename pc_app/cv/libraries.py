@@ -34,6 +34,8 @@ log = logging.getLogger(__name__)
 
 PEOPLE = "ultralytics"
 OPENCV = "opencv-contrib-python"
+# OpenCV 5 came out in November 2026, and nobody has tried the app with it.
+BELOW  = 5                      # requirements.txt says the same
 
 RUNNING, DONE, FAILED = "running", "done", "failed"
 
@@ -102,8 +104,8 @@ def _wanted(library: str) -> list[str]:
     list the one with trackers is there, though another has been put over it."""
     version = opencv()[0].strip("?")
     if library == PEOPLE:
-        return [PEOPLE] + ([f"opencv-python<{int(version.split('.')[0]) + 1}"] if version else [])
-    return ["--force-reinstall", "--no-deps", OPENCV + (f"=={version}" if version else "")]
+        return [PEOPLE, f"opencv-python<{int(version.split('.')[0]) + 1 if version else BELOW}"]
+    return ["--force-reinstall", "--no-deps", OPENCV + (f"=={version}" if version else f"<{BELOW}")]
 
 
 def by_hand(library: str) -> str:

@@ -1,0 +1,80 @@
+// Terminal > Run Task...  Each of these runs a command that works in any terminal as well:
+// tools/setup.py, tools/build.sh (on Windows tools\build.bat) and pc_app/main.py.
+{
+    "version": "2.0.0",
+    "presentation": { "reveal": "always", "panel": "dedicated", "clear": true, "focus": true, "showReuseMessage": false },
+    "tasks": [
+        {
+            "label": "1  Set up this computer",
+            "detail": "Fetches what is missing: the Arduino CLI, the board packages, the PC app's packages",
+            "type": "shell",
+            "command": "python3 tools/setup.py",
+            "windows": { "command": "py tools\\setup.py" },
+            "problemMatcher": []
+        },
+        {
+            "label": "2  Flash a hub: XIAO ESP32S3",
+            "detail": "The simple kit: Wi-Fi only",
+            "type": "shell",
+            "command": "tools/build.sh flash hub",
+            "windows": { "command": "tools\\build.bat flash hub" },
+            "problemMatcher": []
+        },
+        {
+            "label": "3  Flash a hub: Waveshare ESP32-S3-ETH",
+            "detail": "The wired hub: Ethernet, satellites, the 7-inch display",
+            "type": "shell",
+            "command": "tools/build.sh flash hubeth",
+            "windows": { "command": "tools\\build.bat flash hubeth" },
+            "problemMatcher": []
+        },
+        {
+            "label": "4  Flash a satellite: Waveshare ESP32-S3-ETH",
+            "detail": "Asks for its name first",
+            "type": "shell",
+            "command": "tools/build.sh flash sat",
+            "windows": { "command": "tools\\build.bat flash sat" },
+            "options": { "env": { "SAT_NAME": "${input:satellite}" } },
+            "problemMatcher": []
+        },
+        {
+            "label": "5  Flash the 7-inch hub display: ESP32-P4",
+            "detail": "Through its USB-C socket marked UART",
+            "type": "shell",
+            "command": "tools/build.sh flash p4display",
+            "windows": { "command": "tools\\build.bat flash p4display" },
+            "problemMatcher": []
+        },
+        {
+            "label": "6  Flash a mount's round screen: AMOLED 1.75",
+            "detail": "The mount's radio and its link to the camera",
+            "type": "shell",
+            "command": "tools/build.sh flash amoled",
+            "windows": { "command": "tools\\build.bat flash amoled" },
+            "problemMatcher": []
+        },
+        {
+            "label": "7  Flash a mount's Teensy 4.1",
+            "detail": "Before it goes onto the circuit board, never while it sits on it",
+            "type": "shell",
+            "command": "tools/build.sh flash teensyts3",
+            "windows": { "command": "tools\\build.bat flash teensyts3" },
+            "problemMatcher": []
+        },
+        {
+            "label": "8  Start the PC app",
+            "type": "shell",
+            "command": "python3 pc_app/main.py",
+            "windows": { "command": "py pc_app\\main.py" },
+            "problemMatcher": []
+        }
+    ],
+    "inputs": [
+        {
+            "id": "satellite",
+            "type": "promptString",
+            "description": "The satellite's name, after its room: 12 letters at most, _ for a space. Left empty, it is called PTS-Sat- and four digits of its own.",
+            "default": ""
+        }
+    ]
+}

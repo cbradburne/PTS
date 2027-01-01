@@ -32,8 +32,8 @@
  *
  * UART wiring to the optional display (3 wires), the same pins on both boards —
  * GPIO43/44 are D6/D7 on the XIAO:
- *   Hub GPIO43 (TX)  →  Waveshare display GPIO13 (RX)
- *   Hub GPIO44 (RX)  ←  Waveshare display GPIO12 (TX)
+ *   Hub GPIO43 (TX)  →  Waveshare display GPIO46 (RX)
+ *   Hub GPIO44 (RX)  ←  Waveshare display GPIO47 (TX)
  *   Hub GND          —  Waveshare display GND
  *
  * Arduino IDE board settings.  These must match tools/build.sh — the scripted

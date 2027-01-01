@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Installing & flashing — PTS Manual</title>
+<link rel="stylesheet" href="../assets/manual.css">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎥</text></svg>">
+<style>
+  /* Commands for the Mac and for Windows.  Both are there without the script; with it, only
+     the reader's own, and two buttons to change that. */
+  .os-pick { display: none; align-items: center; gap: 8px; margin: 18px 0; color: var(--dim); }
+  .picked .os-pick { display: flex; }
+  .os-pick button { font: inherit; font-weight: 600; color: var(--text); background: var(--surface); border: 1px solid var(--border); border-radius: 7px; padding: 8px 20px; cursor: pointer; }
+  .os-pick button[aria-pressed="true"] { background: var(--accent2); border-color: var(--accent2); color: #fff; }
+  .os-pick button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .picked.on-mac .win, .picked.on-win .mac { display: none; }
+  pre.mac::before, pre.win::before { display: block; margin-bottom: 6px; color: var(--dim); font: 600 12px/1 var(--mono); }
+  pre.mac::before { content: "Mac"; } pre.win::before { content: "Windows"; }
+  .picked pre.mac::before, .picked pre.win::before { content: none; }
+  td code { white-space: nowrap; }
+  @media (max-width: 700px) { td code { white-space: normal; } }
+</style>
+</head>
+<body>
+<button id="menu-toggle">☰  Manual contents</button>
+<div class="layout">
+  <aside id="sidebar">
+    <a class="brand" href="../index.html">P<span>T</span>S</a>
+    <a class="home" href="../index.html">← Project home</a>
+  </aside>
+
+  <main class="doc">
+    <h1>Installing &amp; flashing</h1>
+    <p class="subtitle">From an empty computer to boards that run.</p>
+
+    <p>Three things are installed by hand: Python, VS Code and the project itself. One
+    command then fetches everything else, and one command flashes each board. You need a
+    Mac or a Windows PC with about 10&nbsp;GB free, an internet connection, a USB-C lead
+    that carries data and, for the Teensy, a micro-USB one.</p>
+
+    <div class="os-pick" role="group" aria-label="Your computer">Show it for
+      <button type="button" data-os="mac">Mac</button>
+      <button type="button" data-os="win">Windows</button></div>
+
+    <h2 id="included">What comes with the project?</h2>
+    <table>
+      <tr><th style="width:44%">Part</th><th>Where it comes from</th></tr>
+      <tr><td>The firmware of every board, the PC app, the web app</td><td>In the project</td></tr>
+      <tr><td><strong>The Arduino libraries</strong></td><td>In the project, in <code>libraries/</code>. Nothing to install and nothing to copy</td></tr>
+      <tr><td>Python, VS Code</td><td>You install them: steps 1 and 2</td></tr>
+      <tr><td>Arduino CLI, the compilers for the ESP32 and the Teensy, the PC app's Python packages</td><td>The setup command fetches them: step 4</td></tr>
+    </table>
+
+    <h2 id="python">1. Python</h2>
+    <p class="mac">Download the installer from
+    <a href="https://www.python.org/downloads/">python.org</a> and run it. Then open
+    Terminal and check:</p>
+    <p class="win">Install the <strong>Python install manager</strong>, from the Microsoft
+    Store or from <a href="https://www.python.org/downloads/">python.org</a>. Then open
+    Terminal and check; the first time, it fetches the newest Python by itself:</p>
+    <pre class="mac"><code>python3 --version</code></pre>
+    <pre class="win"><code>py --version</code></pre>
+    <p>It has to say 3.11 or higher.<span class="mac"> The 3.9 that comes with Apple's own
+    developer tools is too old.</span></p>
+
+    <h2 id="vscode">2. VS Code</h2>
+    <p>Install it from <a href="https://code.visualstudio.com/">code.visualstudio.com</a>. It
+    shows the project, and it has a terminal to type the commands in. Nothing here depends
+    on it: every command works just as well in the computer's own Terminal.</p>
+
+    <h2 id="project">3. The project</h2>
+    <p>The easy way is <a href="https://desktop.github.com/">GitHub Desktop</a>: choose
+    <strong>File → Clone repository</strong>, open the <strong>URL</strong> tab and enter
+    <code>cbradburne/PTS</code>. Later on, one button there fetches what is new. With Git
+    itself it is:</p>
+    <pre><code>git clone https://github.com/cbradburne/PTS.git</code></pre>
+    <p>It is a download of about 180&nbsp;MB. Then open the folder in VS Code with
+    <strong>File → Open Folder</strong>, and a terminal in it with
+    <strong>Terminal → New Terminal</strong>.</p>
+
+    <h2 id="setup">4. Everything else, with one command</h2>
+    <pre class="mac"><code>python3 tools/setup.py</code></pre>
+    <pre class="win"><code>py tools\setup.py</code></pre>
+    <p>It looks at what this computer has, says what it would fetch and how much that is, and
+    asks before it does anything. On an empty computer that is about 2&nbsp;GB, most of it the
+    ESP32's compiler, so give it some time. If the download breaks off, run the command again: it
+    goes on with what is missing.</p>
+    <p>It also asks for a <strong>Wi-Fi password</strong>. The hub makes a network of its own,
+    and this is the password your phones will need. At least 8 characters, no spaces.</p>
+    <div class="warn"><b>The same password on every computer</b> A board remembers the password
+    it was flashed with, and takes an update without a cable only from a computer that has the
+    same one. To change it, run the command with <code>--password</code> behind it, and then
+    flash every board again.</div>
+    <div class="tip"><b>Only the PC app on this computer?</b> Put <code>--app</code> behind the
+    command. It then fetches no compilers, only about 100&nbsp;MB. Python and the project are
+    needed there as well.</div>
+
+    <h2 id="flash">5. Flash the boards</h2>
+    <p>Plug in <strong>one board at a time</strong> and run its command. It finds the board,
+    builds its firmware and puts it on. The first build of each takes a few minutes, later ones
+    are quick.</p>
+    <div class="warn"><b>Each board on its own, before it is wired to anything</b> A board that
+    already gets its 5&nbsp;V from somewhere else can push it back into your computer and damage
+    the USB port. This matters most for the <strong>Teensy</strong>: flash it before it goes onto
+    the mount's circuit board, and never plug a computer into it after that.</div>
+    <table>
+      <tr><th style="width:26%">Board</th><th style="width:30%">Its socket</th><th>Command</th></tr>
+      <tr><td>Simple hub<br><small>XIAO ESP32S3</small></td><td>USB-C</td><td><code class="mac">tools/build.sh flash hub</code> <code class="win">tools\build.bat flash hub</code></td></tr>
+      <tr><td>Wired hub<br><small>ESP32-S3-ETH</small></td><td>USB-C, underneath the network socket</td><td><code class="mac">tools/build.sh flash hubeth</code> <code class="win">tools\build.bat flash hubeth</code></td></tr>
+      <tr><td>Satellite<br><small>ESP32-S3-ETH with PoE</small></td><td>The same, with no network cable plugged in</td><td><code class="mac">tools/build.sh flash sat</code> <code class="win">tools\build.bat flash sat</code><br>It can be given a <a href="#sat-name">name</a></td></tr>
+      <tr><td>7″ display<br><small>ESP32-P4</small></td><td>The USB-C marked <strong>USB TO UART</strong></td><td><code class="mac">tools/build.sh flash p4display</code> <code class="win">tools\build.bat flash p4display</code></td></tr>
+      <tr><td>A mount's round screen<br><small>ESP32-S3 AMOLED 1.75″</small></td><td>USB-C</td><td><code class="mac">tools/build.sh flash amoled</code> <code class="win">tools\build.bat flash amoled</code></td></tr>
+      <tr><td>A mount's Teensy<br><small>Teensy 4.1</small></td><td>Micro-USB</td><td><code class="mac">tools/build.sh flash teensyts3</code> <code class="win">tools\build.bat flash teensyts3</code></td></tr>
+    </table>
+    <p>With a Teensy, a small window called <em>Teensy</em> opens: the program that writes the
+    firmware. Leave it open until it says it is done.</p>
+    <p>In VS Code you can also choose them from a list:
+    <strong>Terminal → Run Task</strong>. To see which socket is meant,
+    <a href="wiring.html#flashing">watch it in 3D</a>.</p>
+    <p>Before they go into their cases, three of them need one small change with a soldering
+    iron, or the antenna you connect does nothing: the <a href="wiring.html#antenna">wired hub,
+    the satellite</a> and the <a href="wiring.html#round-antenna">round screen</a>. The simple hub
+    does not.</p>
+
+    <h3 id="not-found">If the board is not found</h3>
+    <ul>
+      <li>Try another USB lead first. Many only charge.</li>
+      <li>On any ESP32 board, hold its <strong>BOOT</strong> button while you plug it in, then
+      let go and run the command again. Afterwards unplug the board once. On the ESP32-S3-ETH
+      the button is underneath.</li>
+      <li>On a Teensy, press its one button.</li>
+      <li>With several boards plugged in, unplug the others, or write the port behind the
+      command.<span class="win"> Device Manager shows it under <em>Ports</em>, for example
+      <code>COM5</code>.</span></li>
+      <li>A 7″ display that restarts again and again has an older chip, from before version
+      3.00. Flash it once more like this:
+      <pre class="mac"><code>CHIP=prev3 tools/build.sh flash p4display</code></pre>
+      <pre class="win"><code>$env:CHIP="prev3"
+tools\build.bat flash p4display</code></pre></li>
+    </ul>
+
+    <h3 id="sat-name">Naming a satellite</h3>
+    <p>Name it after its room: that name is what you will see when you pair a mount. At most 12
+    characters, with <code>_</code> for a space.</p>
+    <pre class="mac"><code>SAT_NAME="Foyer" tools/build.sh flash sat</code></pre>
+    <pre class="win"><code>$env:SAT_NAME="Foyer"
+tools\build.bat flash sat</code></pre>
+    <p>In VS Code, the satellite's entry in <strong>Run Task</strong> asks you for the
+    name.<span class="win"> The <code>$env:</code> lines on this page are for PowerShell, which
+    Windows Terminal and VS Code open by themselves, and hold until you close that window. In the
+    older Command Prompt the same line is <code>set SAT_NAME=Foyer</code>.</span></p>
+
+    <h2 id="app">6. Start the PC app</h2>
+    <pre class="mac"><code>python3 pc_app/main.py</code></pre>
+    <pre class="win"><code>py pc_app\main.py</code></pre>
+    <p>Then tell it where the hub is: <a href="pc-app.html#connecting">Connecting</a>. The app
+    is optional. A phone that joins the hub's Wi-Fi can do without it.</p>
+
+    <h2 id="together">7. Put it together</h2>
+    <ol class="steps">
+      <li><a href="wiring.html">How the boards go together</a> shows every wire, and where each
+      board sits.</li>
+      <li><a href="getting-started.html">Getting started</a> goes on from there: power on, tell
+      each mount its camera number, first move.</li>
+    </ol>
+
+    <h2 id="later">Later: new versions</h2>
+    <p>Fetch what is new in GitHub Desktop (or with <code>git pull</code>) and restart the PC
+    app. Under <strong>Config → Mounts</strong> it shows which version each board runs and
+    updates it <a href="building.html#wireless">without a cable</a>. Only the 7″ display always
+    needs its USB lead.</p>
+
+    <p>What the setup command installs, how to do the same by hand, and every option of the
+    build script are on the next page,
+    <a href="building.html">Building the firmware</a>.</p>
+  </main>
+</div>
+<script src="manual.js"></script>
+<script>
+  // Only the reader's own computer, and it remembers a choice.
+  (() => {
+    const root = document.documentElement, buttons = [...document.querySelectorAll(".os-pick button")];
+    const show = os => {
+      root.classList.toggle("on-mac", os === "mac"); root.classList.toggle("on-win", os === "win"); root.classList.add("picked");
+      for (const b of buttons) b.setAttribute("aria-pressed", b.dataset.os === os);
+    };
+    let kept = null; try { kept = localStorage.getItem("pts-os"); } catch {}
+    show(kept === "mac" || kept === "win" ? kept : /Win/.test(navigator.userAgent) ? "win" : "mac");
+    for (const b of buttons) b.onclick = () => { show(b.dataset.os); try { localStorage.setItem("pts-os", b.dataset.os); } catch {} };
+  })();
+</script>
+</body>
+</html>

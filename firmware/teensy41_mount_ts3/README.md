@@ -1,9 +1,9 @@
-# Mount firmware on TeensyStep 3 (test build)
+# Mount firmware on TeensyStep 3
 
 The Teensy 4.1 mount firmware built on **TeensyStep 3.0.0** instead of our
-TeensyStep4 copy.  All five mounts have run it on trial since 2026-12-15;
-`firmware/teensy41_mount` is kept in step with it, to go back to.  If it doesn't
-work out, delete this folder, `libraries/TeensyStep` and the `teensyts3` target.
+TeensyStep4 copy.  Our own five mounts have run it since 2026-12-15, and the
+manual has new ones flashed with it.  `firmware/teensy41_mount`, on TeensyStep4,
+is kept in step with it, to go back to.
 
 ## What is in it
 
