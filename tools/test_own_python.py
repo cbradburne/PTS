@@ -8,7 +8,8 @@ this and packages that are empty:
 
   1. this Python has the packages      it goes on, and starts nothing else
   2. it has not, and .venv has         .venv's takes over: same words, same answer, once
-  3. nobody has them                   one line that says what to type, and no traceback
+  3. nobody has them                   which Python this is, and the line to type; no traceback
+                                       (that it helps: test_setup.py types it)
   4. a .venv whose Python is gone      the same (Homebrew does that when it updates Python)
   5. main.py asks before anything else, and the game controller's process is the same Python
 
@@ -25,7 +26,7 @@ import time
 import venv
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
-top = pathlib.Path(tempfile.mkdtemp(prefix="pts-own-python-"))
+top = pathlib.Path(tempfile.mkdtemp(prefix="pts-own-python-")).resolve()      # a Mac has two names for it
 WIN = os.name == "nt"
 
 
@@ -85,19 +86,24 @@ try:
     assert (code, err) == (7, "") and out.count("running in") == 1 and ".venv" in out and "['--x', 'a b']" in out, (code, out, err)
     print(f"2. .venv has them: that one takes over, in {took:.1f} s   OK")
 
-    how = "setup.py --app"
+    how = f"\n\n    {'py tools' + chr(92) if WIN else 'python3 tools/'}setup.py --app --venv"
     for name, p in (("no .venv", project("none", home=False)), ("an empty .venv", project("empty", packages=False))):
         for py in (python(bare), python(p / ".venv")) if (p / ".venv").exists() else (python(bare),):
             code, out, err, _ = start(py, p)
-            assert code == 1 and how in err and "Traceback" not in err and not out, (name, py, code, out, err)
-    print("3. nobody has them: it says what to type   OK")
+            assert code == 1 and err.endswith(how) and "Traceback" not in err and not out, (name, py, code, out, err)
+            used = p / ".venv" if (p / ".venv").exists() else bare          # the one it came to in the end
+            assert f"{sys.version.split()[0]}, {python(used).parent}" in err, ("which Python is it?", used, err)
+    as_nt = "import os, sys; sys.path.insert(0, 'pc_app'); import own_python; os.name = 'nt'; own_python.go_on_or_hand_over()"
+    r = subprocess.run([str(python(bare)), "-c", as_nt], cwd=project("nt", home=False), capture_output=True, text=True)
+    assert r.returncode == 1 and r.stderr.rstrip().endswith("\n\n    py tools\\setup.py --app --venv"), (r.returncode, r.stderr)
+    print("3. nobody has them: it says which Python this is, and what to type, on Windows too   OK")
 
     gone = project("gone")
     python(gone / ".venv").unlink()
     if not WIN:
         python(gone / ".venv").symlink_to(top / "was/here/python3.11")
     code, out, err, _ = start(python(bare), gone)
-    assert code == 1 and how in err and "Traceback" not in err, (code, out, err)
+    assert code == 1 and err.endswith(how) and "Traceback" not in err, (code, out, err)
     print("4. its Python is gone: the same   OK")
 finally:
     shutil.rmtree(top, ignore_errors=True)

@@ -16,6 +16,7 @@ download it goes on with what is still missing.
 
     --check       only look, change nothing
     --app         only what the PC app needs, for a computer that flashes no boards
+    --venv        the app's packages into .venv, even if the Python running this has them already
     --password    only set the Wi-Fi password
     --yes         do not ask (CV Track's packages and the password are left for later)
 
@@ -110,16 +111,20 @@ def runs(python):
         return False
 
 
+only_venv = False                   # --venv
+
+
 def app_python():
-    """The Python the app runs on here: .venv's once there is one, else the one running this."""
-    return own_python() if own_python().exists() and runs(own_python()) else Path(sys.executable)
+    """The Python the app runs on here: .venv's once there is one, else the one running this.
+    With --venv always .venv's, which then may still have to be made."""
+    return own_python() if only_venv or runs(own_python()) else Path(sys.executable)
 
 
 def has_app(python):
     """pygame by either of its packages: both are called that inside."""
     look = ("import importlib.util as u, sys; "
             "sys.exit(any(u.find_spec(m) is None for m in ('PyQt6', 'serial', 'pygame')))")
-    return subprocess.run([str(python), "-c", look], stderr=subprocess.DEVNULL).returncode == 0
+    return runs(python) and subprocess.run([str(python), "-c", look], stderr=subprocess.DEVNULL).returncode == 0
 
 
 # Judged, and fetched, by the app's own code for it, which CV Track uses as well.
@@ -156,9 +161,11 @@ sys.exit(not (tracker.PersonDetector().available and libraries.model_file().exis
 
 def cv_lacks(python):
     """What CV Track does not have yet: "packages", "model" or "".  "never": nor can it here."""
-    code = subprocess.run([str(python), "-c", CV_LOOK.format(app=str(ROOT / "pc_app"))],
+    there = runs(python)            # one that is still to be made will be like the one running this
+    code = subprocess.run([str(python) if there else sys.executable, "-c", CV_LOOK.format(app=str(ROOT / "pc_app"))],
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
-    return {0: "", 2: "model", 3: "never"}.get(code, "packages")
+    lacks = {0: "", 2: "model", 3: "never"}.get(code, "packages")
+    return lacks if there or lacks == "never" else "packages"
 
 
 def secret():
@@ -303,6 +310,7 @@ has the same one.  At least 8 characters.  It is not shown while you type.
 # ---- The whole of it -------------------------------------------------------------
 
 HOW = ("py tools\\setup.py" if WINDOWS else "python3 tools/setup.py")
+AGAIN = " ".join([HOW] + sys.argv[1:])      # with the same options: without --app it would fetch the compilers, too
 
 
 def yes(question, default=True):
@@ -399,9 +407,12 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog="setup.py", description="Sets this computer up for the project.")
     ap.add_argument("--check", action="store_true", help="only look, change nothing")
     ap.add_argument("--app", action="store_true", help="only what the PC app needs")
+    ap.add_argument("--venv", action="store_true", help="the app's packages into .venv, even if this Python has them already")
     ap.add_argument("--password", action="store_true", help="only set the Wi-Fi password")
     ap.add_argument("--yes", action="store_true", help="do not ask")
     a = ap.parse_args(argv)
+    global only_venv
+    only_venv = a.venv
 
     if sys.version_info[:2] < OLDEST_PYTHON:
         print("This is Python %d.%d, and the PC app needs %d.%d or newer." % (sys.version_info[:2] + OLDEST_PYTHON))
@@ -449,7 +460,7 @@ def main(argv=None):
         look(boards=not a.app)
     if wrong:
         print("\nNot done:\n   " + "\n   ".join(wrong))
-        print("\nRun it again to go on from here:  " + HOW)
+        print("\nRun it again to go on from here:  " + AGAIN)
         return 1
     next_steps()
     return 0
@@ -459,5 +470,5 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except KeyboardInterrupt:
-        print("\nStopped.  Run it again to go on:  " + HOW)
+        print("\nStopped.  Run it again to go on:  " + AGAIN)
         sys.exit(1)

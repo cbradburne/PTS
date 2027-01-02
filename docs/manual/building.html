@@ -81,7 +81,7 @@ tools/build.sh flash hub /dev/…     # with several boards plugged in: name the
       <tr><td>The PC app's packages</td><td><code>pc_app/requirements-app.txt</code></td><td><code>.venv/</code> in the project, a Python for this project alone</td></tr>
       <tr><td>The Wi-Fi password</td><td></td><td><code>firmware/shared/ap_secret.h</code></td></tr>
     </table>
-    <p>The board packages take about 6&nbsp;GB. By hand, with an Arduino CLI from
+    <p>The board packages take about 8&nbsp;GB. By hand, with an Arduino CLI from
     <code>brew install arduino-cli</code> or
     <code>winget install ArduinoSA.CLI</code>:</p>
     <pre><code>arduino-cli core update-index --additional-urls https://www.pjrc.com/teensy/package_teensy_index.json
@@ -166,6 +166,10 @@ arduino-cli core install teensy:avr@1.62.0 --additional-urls https://www.pjrc.co
     <a href="pc-app.html">PC app</a> page. To install its packages into a Python of your own
     instead: <code>python3 -m pip install -r pc_app/requirements.txt</code>, which includes the
     ones for CV tracking.</p>
+    <p>A computer can have several Pythons, and VS Code may start the app with one that does not
+    have its packages. The app then says so and names the command that helps:
+    <code>python3 tools/setup.py --app --venv</code> puts them into <code>.venv</code>, where the
+    app finds them whichever Python it is started with.</p>
 
     <h2>Developing with no hardware</h2>
     <p>The simulator speaks the real protocol as a hub plus five mounts, with a

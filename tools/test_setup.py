@@ -16,6 +16,10 @@ it is talked to through a terminal, as a person would.
   7. the password                    what a board could not use is refused; never on the screen;
                                      the app reads the same one; not in git
   8. nobody there, no room, an old Python
+  9. a board's name in other letters is read all the same
+  10. two Pythons here               the app was started with the one that has nothing, and the one
+                                     that is typed has it all.  What the app says to type puts
+                                     that right, and leaves the other Python alone
 
 Run directly, or via tools/run_tests.sh.
 """
@@ -141,11 +145,14 @@ class Computer:
         self.env = {"PATH": f"{tools}:/usr/bin:/bin", "HOME": str(self.home), "PTS_TEST": str(self.home), "TERM": "dumb",
                     "PIP_NO_INDEX": "1", "PIP_FIND_LINKS": str(net), "PIP_CONFIG_FILE": os.devnull, "LANG": "en_US.UTF-8"}
 
-    def run(self, *args: str, say: list = (), python: str = "") -> tuple:
-        """Talks to it: say = [(what it waits for, the answer), ...].  (exit code, the whole screen)"""
+    def run(self, *args: str, say: list = (), python: str = "", typed: str = "") -> tuple:
+        """Talks to it: say = [(what it waits for, the answer), ...].  (exit code, the whole screen)
+        typed: a whole line, as somebody types it."""
         pid, fd = pty.fork()
         if pid == 0:
             os.chdir(self.proj)
+            if typed:
+                os.execve("/bin/sh", ["sh", "-c", typed], self.env)
             os.execve(python or str(bare / "bin/python"), ["python3", "tools/setup.py", *args], self.env)
         screen, since, left = "", 0, list(say)
         end = time.monotonic() + 60
@@ -333,6 +340,8 @@ try:
     its.write_text(re.sub(r"(?m)^INTEL_PYTHON = .*", "INTEL_PYTHON = (3, 10)", re.sub(r"(?m)^INTEL_MAC .*", "INTEL_MAC = True", was)), encoding="utf-8")
     code, said = e.run(say=[("change 3.2.0 to", ""), ("Go on?", "n")])
     assert code == 0 and "an Intel chip" in said and "CV Track's" not in said, ("it offers what cannot be had", code, said)
+    said = e.run("--check", "--venv")[1]
+    assert "an Intel chip" in said, ("nor can it be had in a .venv that is still to be made", said)
     its.write_text(was, encoding="utf-8")
     old = "/usr/bin/python3"                                       # a Mac's own, 3.9
     has = subprocess.run([old, "-c", "import sys; print(sys.version_info[:2] < (3, 11))"], capture_output=True, text=True).stdout.strip() \
@@ -354,6 +363,56 @@ try:
     said = f.run("--check")[1]
     assert len(have) == 2 and all(f"ok ({v})" in said for v in have.values()), said
     print("   it reads the answer as it is written   OK")
+
+    print("10. two Pythons, and the one that is typed has all of it already:")
+    full = top / "the other"                                       # bare is the one that VS Code took
+    venv.create(full, with_pip=True, symlinks=True)
+    g = Computer("five")
+    g.env["PATH"] = f"{full}/bin:" + g.env["PATH"]
+    give = lambda *names: subprocess.run([full / "bin/python", "-m", "pip", "install", "-q", "--disable-pip-version-check", *names],
+                                         env=g.env, check=True)
+    give("PyQt6", "pyserial", "pygame")
+    shutil.copy(REPO / "pc_app/own_python.py", g.proj / "pc_app")
+    (g.proj / "pc_app/main.py").write_text("import own_python, sys\nown_python.go_on_or_hand_over()\nimport PyQt6, serial\n"
+                                           "print('running in', sys.prefix)\n")
+    its = lambda: {str(p) for p in full.rglob("*") if "__pycache__" not in p.parts}
+    alone, before = its(), g.files()
+
+    def start() -> tuple:
+        p = subprocess.run([bare / "bin/python", "pc_app/main.py"], cwd=g.proj, env=g.env, capture_output=True, text=True)
+        return p.returncode, p.stdout.strip(), p.stderr
+
+    code, out, err = start()
+    assert code == 1 and not out and len(re.findall(r"^ {4}\S", err, re.M)) == 1, (code, out, err)
+    how = re.search(r"^ {4}(\S.*)$", err, re.M)[1]
+    code, said = g.run(typed=how.replace(" --venv", "") + " --check")
+    assert code == 0 and "ok (in the Python you have)" in said, ("the one that is typed was to have it all", code, said)
+    code, said = g.run(typed=how + " --check")
+    assert code == 1 and "its packages are not here" in said and g.files() == before, (code, said)
+    code, said = g.run(typed=how, say=[("CV Track needs as well", "n"), ("Go on?", "")])
+    assert code == 0 and "ok (in .venv)" in said, ("what the app says to type does not help", how, code, said)
+    code, out, err = start()
+    assert code == 0 and out == f"running in {(g.proj / '.venv').resolve()}", ("and now it starts", code, out, err)
+    assert its() == alone, "it was to leave the other Python alone"
+    assert g.run(typed=how, say=[("CV Track needs as well", "n")])[0] == 0 and its() == alone
+    print(f"   typed '{how}', and then the app starts   OK")
+
+    code, said = g.run(typed=how, say=[("CV Track needs as well", "y"), ("Go on?", "")])
+    assert code == 0 and g.python("import ultralytics, cv2; print('there')") == "there" and its() == alone, (code, said)
+    shutil.rmtree(g.proj / ".venv")
+    code, said = g.run(typed=how, say=[("CV Track needs as well", "y"), ("Go on?", "")])
+    assert code == 0 and g.python("import PyQt6, ultralytics, cv2; print('there')") == "there" and its() == alone, (code, said)
+    shutil.rmtree(g.proj / ".venv")
+    (g.proj / ".venv").write_text("in the way")                    # no .venv to be had: then nowhere else, either
+    code, said = g.run(typed=how, say=[("CV Track needs as well", "y"), ("Go on?", "")])
+    assert code == 1 and its() == alone, ("it went into the other Python", code, said)
+    assert re.search(r"Run it again.*:  (.*)", said)[1] == how, ("another line than the one that was typed", said)
+    (g.proj / ".venv").unlink()
+    give("ultralytics", "opencv-contrib-python<5")
+    assert "CV Track           ok" in g.run(typed="python3 tools/setup.py --app --check")[1]
+    said = g.run(typed=how + " --check")[1]
+    assert said.count("its packages are not here") == 2, ("what the other Python has is not in .venv", said)
+    print("   CV Track's packages go there as well, and nothing ever into the other Python   OK")
 finally:
     shutil.rmtree(top, ignore_errors=True)
 

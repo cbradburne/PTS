@@ -5,7 +5,7 @@ tools/setup.py puts them into .venv beside pc_app, and not into the computer's o
 Whoever then starts main.py the usual way, or with VS Code's run button before .venv is
 chosen there, would get "No module named 'PyQt6'".  So main.py asks here first, before
 anything else: it goes on if this Python has them, passes over to .venv's if that is there,
-and otherwise says in one line what to do.
+and otherwise says which Python this is, and the one line to type.
 """
 from __future__ import annotations
 
@@ -35,7 +35,9 @@ def go_on_or_hand_over() -> None:
             sys.exit(subprocess.call(cmd))
         sys.stdout.flush()
         os.execv(cmd[0], cmd)
-    how = r"py tools\setup.py --app" if os.name == "nt" else "python3 tools/setup.py --app"
-    print("The PC app's packages are not installed.  In the project's folder, this installs them:\n\n"
-          f"    {how}\n", file=sys.stderr)
+    # The python3 that somebody types need not be this one (VS Code picks one by itself), and it may
+    # have the packages: without --venv the setup would find nothing to do.
+    how = r"py tools\setup.py --app --venv" if os.name == "nt" else "python3 tools/setup.py --app --venv"
+    print(f"This Python does not have the PC app's packages ({sys.version.split()[0]}, {sys.executable}).\n"
+          f"In the project's folder, this installs them:\n\n    {how}\n", file=sys.stderr)
     sys.exit(1)

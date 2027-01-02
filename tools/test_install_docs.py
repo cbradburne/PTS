@@ -7,7 +7,8 @@ exist, a version that setup.py does not install or a wire on the wrong pin is fo
 nobody here, because nobody here starts from nothing any more.  So:
 
   1. every "flash <target>" in a guide, a VS Code task, setup.py or the graphic is a target
-     of the build script it is written for, and every board can be flashed from VS Code
+     of the build script it is written for, and every board can be flashed from VS Code;
+     an option named behind setup.py is one that it has
   2. the versions in the guides are the ones setup.py installs
   3. every page is in the manual's list, and every link leads somewhere, down to the heading,
      and to a file that git takes along: one that .gitignore hides is there only on this computer
@@ -69,6 +70,10 @@ for task in tasks:
     offered.update(re.findall(r" flash (\w+)", mac))
 BOARDS = {"hub", "hubeth", "sat", "display", "amoled", "teensy"}
 fail_unless(offered == BOARDS, f"VS Code's tasks flash {sorted(offered)}, the boards are {sorted(BOARDS)}")
+options = set(re.findall(r'add_argument\("(--\w+)"', read("tools/setup.py")))
+for name in GUIDES + ["pc_app/own_python.py", "pc_app/main.py"]:
+    told = {o for words in re.findall(r"setup\.py((?: --\w+)+)", read(name)) for o in words.split()}
+    fail_unless(told <= options, f"{name}: tools/setup.py has no {' '.join(sorted(told - options))}")
 for name in ("README.md", "docs/manual/install.html", "tools/setup.py"):
     there = set(re.findall(r"flash +(\w+)", read(name)))
     fail_unless(BOARDS <= there, f"{name} does not say how to flash {sorted(BOARDS - there)}")
