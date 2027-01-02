@@ -36,7 +36,7 @@
 
     <p>Three things are installed by hand: Python, VS Code and the project itself. One
     command then fetches everything else, and one command flashes each board. You need a
-    Mac or a Windows PC with about 10&nbsp;GB free, an internet connection, a USB-C lead
+    Mac or a Windows PC with about 12&nbsp;GB free, an internet connection, a USB-C lead
     that carries data and, for the Teensy, a micro-USB one.</p>
 
     <div class="os-pick" role="group" aria-label="Your computer">Show it for
@@ -62,7 +62,9 @@
     <pre class="mac"><code>python3 --version</code></pre>
     <pre class="win"><code>py --version</code></pre>
     <p>It has to say 3.11 or higher.<span class="mac"> The 3.9 that comes with Apple's own
-    developer tools is too old.</span></p>
+    developer tools is too old. On a Mac with an <em>Intel</em> chip take
+    <a href="https://www.python.org/downloads/release/python-31210/">3.12.10</a>:
+    <a href="cv.html">CV Track</a> has nothing for a newer one there.</span></p>
 
     <h2 id="vscode">2. VS Code</h2>
     <p>Install it from <a href="https://code.visualstudio.com/">code.visualstudio.com</a>. It
@@ -75,7 +77,7 @@
     <code>cbradburne/PTS</code>. Later on, one button there fetches what is new. With Git
     itself it is:</p>
     <pre><code>git clone https://github.com/cbradburne/PTS.git</code></pre>
-    <p>It is a download of about 180&nbsp;MB. Then open the folder in VS Code with
+    <p>It is a download of about 200&nbsp;MB. Then open the folder in VS Code with
     <strong>File → Open Folder</strong>, and a terminal in it with
     <strong>Terminal → New Terminal</strong>.</p>
 
@@ -84,8 +86,9 @@
     <pre class="win"><code>py tools\setup.py</code></pre>
     <p>It looks at what this computer has, says what it would fetch and how much that is, and
     asks before it does anything. On an empty computer that is about 2&nbsp;GB, most of it the
-    ESP32's compiler, so give it some time. If the download breaks off, run the command again: it
-    goes on with what is missing.</p>
+    ESP32's compiler: six minutes on a quick Mac with a 60&nbsp;Mbit/s line, longer on a slower
+    computer. If the download breaks off, run the command again: it goes on with what is
+    missing.</p>
     <p>It also asks for a <strong>Wi-Fi password</strong>. The hub makes a network of its own,
     and this is the password your phones will need. At least 8 characters, no spaces.</p>
     <div class="warn"><b>The same password on every computer</b> A board remembers the password

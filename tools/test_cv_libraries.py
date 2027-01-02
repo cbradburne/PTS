@@ -16,6 +16,8 @@ ultralytics had brought the plain OpenCV along, over the one that has the tracke
      seconds then, and the app would stand still that long, its E-STOP too.
   2. When cv2 is loaded: at the start if all is well, and else not before it has been put
      right.  Windows lets nobody replace a file that is in use.
+  3. A Mac with an Intel chip: its last torch wants an older numpy, and with a newer Python
+     than it knows pip searches for minutes and gives up in riddles.  So it says so at once.
 
 The question it asks is test_cv_library_prompt.py.  Run directly, or via tools/run_tests.sh.
 """
@@ -255,5 +257,20 @@ assert line["libraries.load"] < line["PyQt6"], "cv2 is loaded after Qt: torch ma
 assert line["logging.basicConfig"] < line["libraries.report"] < 10 ** 6, "it reports before there is a log, or never"
 print("   at the start if all is well, otherwise not before it is put right      OK")
 shutil.rmtree(TMP)
+
+print("3. A Mac with an Intel chip:")
+sys.path.insert(0, str(APP))
+from cv import libraries as lib                                         # noqa: E402
+lib.missing = lambda: [lib.PEOPLE, lib.OPENCV]
+lib.Install._start = lambda self, cmd: started.append(cmd)
+for intel, newest, numpy, goes in ((True, sys.version_info[:2], True, True), (True, (3, 10), True, False), (False, (3, 10), False, True)):
+    lib.INTEL_MAC, lib.INTEL_PYTHON, started = intel, newest, []
+    i = lib.Install()
+    assert (i.state == lib.RUNNING) == goes == bool(started), (intel, newest, i.state, started)
+    assert ("numpy<2" in lib._wanted(lib.PEOPLE)) == numpy and "numpy<2" not in lib._wanted(lib.OPENCV), (intel, lib._wanted(lib.PEOPLE))
+    assert goes or "Intel" in i.why and "Python 3.10" in i.why and not i.command, (i.why, i.command)
+newer = [l for l in wanted.splitlines() if l.startswith("numpy")]
+assert len(newer) == 2 and [l for l in newer if "<2" in l and '== "x86_64"' in l], newer
+print("   the older numpy, and a plain word at once when its Python is too new   OK")
 
 print("\nALL CHECKS PASSED")

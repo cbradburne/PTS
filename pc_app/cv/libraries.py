@@ -20,6 +20,7 @@ import importlib
 import importlib.util
 import logging
 import os
+import platform
 import re
 import shlex
 import shutil
@@ -34,8 +35,16 @@ log = logging.getLogger(__name__)
 
 PEOPLE = "ultralytics"
 OPENCV = "opencv-contrib-python"
+# What ultralytics finds people, and their heads, with.  It fetches this file, 7 MB, when it
+# is first used; tools/setup.py has it fetched in time, because a computer on the hub's own
+# Wi-Fi has no internet.
+MODEL  = "yolov8n-pose.pt"
 # OpenCV 5 came out in November 2026, and nobody has tried the app with it.
 BELOW  = 5                      # requirements.txt says the same
+# What ultralytics works with is torch, and that has given up Macs with an Intel chip.  Its
+# last one for them, 2.2, knows no Python after 3.12 and no numpy after 1.
+INTEL_MAC    = sys.platform == "darwin" and platform.machine() == "x86_64"
+INTEL_PYTHON = (3, 12)
 
 RUNNING, DONE, FAILED = "running", "done", "failed"
 
@@ -64,6 +73,10 @@ def report() -> None:
     if gone:
         log.warning("CV Track: %s missing%s.  Opening it offers to install.",
                     " and ".join(gone), f" ({_broken})" if _broken else "")
+
+
+def model_file() -> Path:
+    return Path.home() / ".cache" / "ultralytics" / MODEL
 
 
 def in_use() -> bool:
@@ -98,13 +111,21 @@ def missing() -> list[str]:
     return gone
 
 
+def never_here() -> str:
+    """Why pip would look for ultralytics in vain on this computer, or ""."""
+    if INTEL_MAC and sys.version_info[:2] > INTEL_PYTHON:
+        return "On a Mac with an Intel chip CV Track needs Python %d.%d: nothing newer has its libraries." % INTEL_PYTHON
+    return ""
+
+
 def _wanted(library: str) -> list[str]:
     """What pip is told to install.  An OpenCV that is there keeps its version, so that
     the trackers are all that changes.  Without --force-reinstall pip does nothing: by its
     list the one with trackers is there, though another has been put over it."""
     version = opencv()[0].strip("?")
     if library == PEOPLE:
-        return [PEOPLE, f"opencv-python<{int(version.split('.')[0]) + 1 if version else BELOW}"]
+        return [PEOPLE, f"opencv-python<{int(version.split('.')[0]) + 1 if version else BELOW}",
+                *(["numpy<2"] if INTEL_MAC else [])]
     return ["--force-reinstall", "--no-deps", OPENCV + (f"=={version}" if version else f"<{BELOW}")]
 
 
@@ -176,6 +197,9 @@ class Install:
             self._start([sys.executable, "-c", "import cv2"])
             return
         self.library = gone[0]
+        if self.library == PEOPLE and never_here():
+            self._fail(never_here())
+            return
         if self.library in self._had:
             self._fail(f"pip has installed {self.library}, and it is still not found.  "
                        "Start the app again.")

@@ -875,6 +875,9 @@ class CVWindow(QWidget):
             self._status.setText(
                 ("The library ultralytics, which finds people, is missing.  "
                  if libraries.PEOPLE in libraries.missing() else
+                 "The file that it finds people with (7 MB) is still to be fetched, and that "
+                 "needs the internet.  "
+                 if not libraries.model_file().exists() else
                  "Finding people did not start (the log says why).  ")
                 + "Draw a box around the subject and click Start Tracking.")
 

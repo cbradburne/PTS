@@ -43,7 +43,7 @@ from comms import updater as up                                       # noqa: E4
 from comms.protocol import Cmd, Packet                                # noqa: E402
 import fw_sim as sim                                                  # noqa: E402
 
-os.environ.pop("AP_PASSWORD", None)
+fu.rig_password = lambda shared: sim.PASSWORD      # the boards' here, whatever this computer's own is
 up.Updater.LEAVES_S = 0.2                   # these boards are gone at once, and back in 0.4 s
 LINES = []
 class Keep(logging.Handler):

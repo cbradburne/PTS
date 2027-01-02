@@ -404,11 +404,16 @@ assert cv._tracking_loop.select_person((400, 200, 200, 400)) is False, "no pictu
 cv._capture.get_frame, cv._tracking_loop._tracker.init = grab, real_init
 assert cv._tracking_loop.select_person((400, 200, 200, 400)) is True
 cv.stop_tracking()
+real_file, lib.model_file = lib.model_file, lambda: pathlib.Path(__file__)
 cv._configure_for_detector(False)
 assert "did not start" in text(cv) and "ultralytics" not in text(cv), text(cv)
+lib.model_file = lambda: pathlib.Path(__file__) / "not there"
+cv._configure_for_detector(False)
+assert "needs the internet" in text(cv) and "did not start" not in text(cv) and "Draw a box" in text(cv), text(cv)
 pc["missing"] = [lib.PEOPLE]
 cv._configure_for_detector(False)
-assert "ultralytics" in text(cv) and "missing" in text(cv), text(cv)
+assert "ultralytics" in text(cv) and "missing" in text(cv) and "internet" not in text(cv), text(cv)
+lib.model_file = real_file
 pause(50)
 print("   with them a click starts it; one that fails says so for a while         OK")
 from cv import tracker

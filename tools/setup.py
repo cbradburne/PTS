@@ -64,13 +64,14 @@ CLI_FILES   = {         # the file, its SHA-256 from the release's own list, its
 }
 CLI_FILES["Windows", "ARM64"] = CLI_FILES["Windows", "AMD64"]       # Windows runs it all the same
 
+# What is fetched stays on the disk as well: the Arduino CLI and pip keep it.  Measured on a Mac.
 BOARDS = [              # id, version, where it is listed if not at Arduino, MB to fetch, GB on the disk
-    ("esp32:esp32", "3.3.11", "", 1900 if WINDOWS else 1700, 5.5),
-    ("teensy:avr",  "1.62.0", "https://www.pjrc.com/teensy/package_teensy_index.json", 78, 0.5),
+    ("esp32:esp32", "3.3.11", "", 1900 if WINDOWS else 1700, 7.7),
+    ("teensy:avr",  "1.62.0", "https://www.pjrc.com/teensy/package_teensy_index.json", 78, 0.6),
 ]
 BOARD_NAMES = {"esp32:esp32": "ESP32 boards", "teensy:avr": "Teensy boards"}
 
-APP_MB, CV_MB = 95, 260
+APP_MB, CV_MB, MODEL_MB = 95, 270, 7
 
 PLACEHOLDER = "changeme123"         # published with the source, so no password at all
 
@@ -122,8 +123,15 @@ def has_app(python):
 
 
 # Judged, and fetched, by the app's own code for it, which CV Track uses as well.
-CV_LOOK = ("import sys; sys.path.insert(0, {app!r}); from cv import libraries; "
-           "sys.exit(bool(libraries.missing()))")
+CV_LOOK = """
+import sys
+sys.path.insert(0, {app!r})
+from cv import libraries
+gone = libraries.missing()
+if libraries.PEOPLE in gone and libraries.never_here():
+    sys.exit(3)
+sys.exit(1 if gone else 0 if libraries.model_file().exists() else 2)
+"""
 CV_GET = """
 import sys, time
 sys.path.insert(0, {app!r})
@@ -137,11 +145,20 @@ while work.look() == libraries.RUNNING:
 if work.state != libraries.DONE:
     sys.exit(work.why + ("\\n" + work.command if work.command else ""))
 """
+# The app's finder fetches its model when it has none, and then it looks at a picture with it.
+CV_TRY = """
+import sys
+sys.path.insert(0, {app!r})
+from cv import libraries, tracker
+sys.exit(not (tracker.PersonDetector().available and libraries.model_file().exists()))
+"""
 
 
-def has_cv(python):
-    return subprocess.run([str(python), "-c", CV_LOOK.format(app=str(ROOT / "pc_app"))],
-                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+def cv_lacks(python):
+    """What CV Track does not have yet: "packages", "model" or "".  "never": nor can it here."""
+    code = subprocess.run([str(python), "-c", CV_LOOK.format(app=str(ROOT / "pc_app"))],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+    return {0: "", 2: "model", 3: "never"}.get(code, "packages")
 
 
 def secret():
@@ -222,6 +239,11 @@ def get_app():
 
 def get_cv():
     run("the packages for CV Track", [app_python(), "-c", CV_GET.format(app=str(ROOT / "pc_app"))])
+    get_model()
+
+
+def get_model():
+    run("a first look with CV Track's model", [app_python(), "-c", CV_TRY.format(app=str(ROOT / "pc_app"))])
 
 
 # ---- The Wi-Fi password ----------------------------------------------------------
@@ -294,8 +316,9 @@ def yes(question, default=True):
 class Missing:
     """One thing that is not here: how much it is to fetch and on the disk, and what gets it."""
 
-    def __init__(self, what, mb, gb, get, question="", cli=False):
+    def __init__(self, what, mb, gb, get, question="", cli=False, room=0):
         self.what, self.mb, self.gb, self.get = what, mb, gb, get
+        self.room = room or gb          # free while it is put in: the old version goes last
         self.question = question        # it can do without this one, so it is asked by itself
         self.cli = cli                  # comes through the Arduino CLI
 
@@ -324,7 +347,7 @@ def look(boards=True):
             elif has:
                 line(name, "%s is here; everything is tested with %s" % (has, version), False)
                 # Somebody's own Arduino projects may count on the one that is there.
-                todo.append(Missing(name, mb, 0, get, cli=True, question=(
+                todo.append(Missing(name, mb, 0, get, cli=True, room=gb, question=(
                     "%s: change %s to %s (%d MB)?  The Arduino IDE on this computer uses the same one."
                     % (name, has, version, mb))))
             else:
@@ -335,12 +358,19 @@ def look(boards=True):
         line("PC app", "ok (in %s)" % (".venv" if python == own_python() else "the Python you have"), True)
     else:
         line("PC app", "its packages are not here", False)
-        todo.append(Missing("the PC app's packages", APP_MB, 0.3, get_app))
-    if has_cv(python):
+        todo.append(Missing("the PC app's packages", APP_MB, 0.4, get_app))
+    lacks = cv_lacks(python)
+    if not lacks:
         line("CV Track", "ok", True)
+    elif lacks == "never":
+        line("CV Track", "on a Mac with an Intel chip only with Python 3.12; the rest works", True)
+    elif lacks == "model":
+        line("CV Track", "its model is not here; the app fetches it when you press Start Feed", True)
+        todo.append(Missing("CV Track's model", MODEL_MB, 0.01, get_model, question=(
+            "Fetch the model that CV Track finds people with (%d MB)?  The app can do it later, too." % MODEL_MB)))
     else:
         line("CV Track", "its packages are not here; the app offers to fetch them when you press it", True)
-        todo.append(Missing("CV Track's packages", CV_MB, 1.2, get_cv, question=(
+        todo.append(Missing("CV Track's packages", CV_MB, 1.3, get_cv, question=(
             "Fetch what CV Track needs as well (%d MB)?  The app can do it later, too." % CV_MB)))
     if boards:
         why = password_state()
@@ -394,10 +424,11 @@ def main(argv=None):
                      and yes(m.question, default=bool(needed) and not m.cli)]
     if want:
         mb, gb = sum(m.mb for m in want), sum(m.gb for m in want)
-        print("To fetch: %s.\nThat is about %s, and takes %.0f GB on the disk."
-              % (", ".join(m.what for m in want), "%.1f GB" % (mb / 1000.0) if mb > 999 else "%d MB" % mb, max(gb, 1)))
+        print("To fetch: %s.\nThat is about %s%s."
+              % (", ".join(m.what for m in want), "%.1f GB" % (mb / 1000.0) if mb > 999 else "%d MB" % mb,
+                 ", and takes %.0f GB on the disk" % gb if gb >= 1 else ""))
         free = shutil.disk_usage(str(Path.home())).free / 1e9
-        if free < gb + 2 * mb / 1000.0:
+        if free < sum(m.room for m in want) + 1:
             print("This disk has only %.0f GB free.  That is not enough." % free)
             return 1
         if not a.yes and not yes("Go on?"):

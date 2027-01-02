@@ -3,7 +3,8 @@
 -r requirements-app.txt
 
 # CV Track.  The app starts without these, and offers to install them when it is pressed.
-numpy>=1.26.0
+numpy>=1.26.0; sys_platform != "darwin" or platform_machine != "x86_64"
+numpy>=1.26.0,<2; sys_platform == "darwin" and platform_machine == "x86_64"     # a Mac with an Intel chip: cv/libraries.py
 opencv-contrib-python>=4.9.0,<5     # the trackers; ultralytics may put the plain one over it: cv/libraries.py
 opencv-python>=4.9.0,<5             # 5 came out in November 2026 and has not been tried with the app
-ultralytics>=8.0.0                  # finds people (fetches a model of about 6 MB when first used)
+ultralytics>=8.0.0                  # finds people (fetches a model of 7 MB when first used)

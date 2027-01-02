@@ -8,7 +8,8 @@ it is talked to through a terminal, as a person would.
   1. only looking                    says what is missing, and changes nothing
   2. the whole of it                 the CLI, both board packages in the tested versions, .venv
                                      with the app's packages, CV Track's, and the password
-  3. once more                       nothing to do, so it asks nothing and fetches nothing
+  3. once more                       nothing to do, so it asks nothing and fetches nothing;
+                                     only CV Track's model is gone: that alone
   4. a download that is not the file it is refused, and the rest is done all the same
   5. a board package that fails      said so, and the next run goes on from there
   6. another version is there        it asks first: the Arduino IDE has the same one
@@ -68,7 +69,24 @@ wheel("pygame-ce", "2.5.9", {"pygame/__init__.py": ""})
 for cv_name, contrib in (("opencv-python", False), ("opencv-contrib-python", True)):
     for v in ("4.14.0.94", "5.1.0.95"):
         wheel(cv_name, v, {"cv2/__init__.py": "", "cv2/version.py": f'opencv_version = "{v}"\ncontrib = {contrib}\n'})
-wheel("ultralytics", "8.4.0", {"ultralytics/__init__.py": ""}, ["opencv-python"])
+wheel("numpy", "2.6.0", {"numpy/__init__.py": "ndarray, uint8 = list, int\n\n\ndef zeros(*a, **k):\n    return []\n"})
+wheel("ultralytics", "8.4.0", {"ultralytics/__init__.py": """
+import os
+
+
+class YOLO:
+    \"\"\"Like the real one it fetches its model into the folder it runs in, if there is internet.\"\"\"
+
+    def __init__(self, name):
+        if not os.path.exists(name):
+            if os.path.exists(os.path.join(os.environ["PTS_TEST"], "no-github")):
+                raise ConnectionError("Environment may be offline")
+            with open(name, "w") as f:
+                f.write("model")
+
+    def __call__(self, *a, **k):
+        return []
+"""}, ["opencv-python", "numpy"])
 
 # The Arduino CLI, which here only writes down what it is told and remembers what is installed.
 CLI = """#!/bin/sh
@@ -108,7 +126,7 @@ class Computer:
         self.home = top / n
         self.proj = self.home / "My project"                       # with a space, as the user's own has
         for f in ("tools/setup.py", "pc_app/requirements-app.txt", "pc_app/requirements.txt", "pc_app/cv/libraries.py",
-                  "pc_app/cv/__init__.py", "firmware/shared/ap_secret.h.example"):
+                  "pc_app/cv/tracker.py", "pc_app/cv/__init__.py", "firmware/shared/ap_secret.h.example"):
             to = self.proj / f
             to.parent.mkdir(parents=True, exist_ok=True)
             if (REPO / f).exists():
@@ -195,6 +213,8 @@ try:
     assert c.python("from cv2 import version as v; print(v.contrib, v.opencv_version)") == "True 4.14.0.94", \
         "CV Track needs the OpenCV with the trackers, and not a version nobody has tried"
     assert secret not in said, "the password was on the screen"
+    model = c.home / ".cache/ultralytics/yolov8n-pose.pt"
+    assert model.exists() and "CV Track           ok" in said, ("its model would be fetched at the first Start Feed", said)
     after = said[said.index("This computer, now"):]
     assert "<--" not in after and "What next" in after and "flash hub" in after, after
     print("   Arduino CLI, both board packages as tested, .venv with the app's and CV Track's, the password   OK")
@@ -207,6 +227,19 @@ try:
     assert c.files() == before and not c.told("curl") and not [l for l in c.told("cli") if "install" in l], said
     assert c.run("--check")[0] == 0
     print("   nothing to do: it asks nothing and fetches nothing   OK")
+    model.unlink()
+    code, said = c.run("--check")
+    assert code == 0 and "its model is not here" in said and "<--" not in said, ("the rig runs without it", code, said)
+    code, said = c.run(say=[("finds people with (7 MB)", "")])
+    assert code == 0 and "To fetch" not in said and not model.exists(), (code, said)
+    (c.home / "no-github").write_text("")
+    code, said = c.run(say=[("finds people with (7 MB)", "y"), ("Go on?", "")])
+    assert code == 1 and "may be offline" in said and "a first look with CV Track's model did not work" in said and "GB" not in said, (code, said)
+    (c.home / "no-github").unlink()
+    code, said = c.run(say=[("finds people with (7 MB)", "y"), ("Go on?", "")])
+    assert code == 0 and model.exists() and "Collecting" not in said and not c.told("curl"), (code, said)
+    assert c.run()[1].count("CV Track           ok") == 1 and c.files() == before
+    print("   without CV Track's model it offers that alone, and says so when it cannot be had   OK")
 
     print("4. a download that is not the file:")
     d = Computer("two", good_file=False)                           # the real checksum, and another file
@@ -274,10 +307,33 @@ try:
     assert p.returncode == 0 and e.files() == before and not e.told("curl"), ("it went on without a yes", p.stdout, p.stderr)
     s = e.proj / "tools/setup.py"
     good = s.read_text(encoding="utf-8")
-    s.write_text(good.replace("if __name__ ==", "import collections\nshutil.disk_usage = lambda p: collections.namedtuple('U', 'free')(4e9)\nif __name__ ==", 1), encoding="utf-8")
-    code, said = e.run(say=[("CV Track needs as well", "n")])
+    def with_room(gb: float, *say: tuple) -> tuple:
+        s.write_text(good.replace("if __name__ ==", "import collections\nshutil.disk_usage = lambda p: "
+                                  f"collections.namedtuple('U', 'free')({gb}e9)\nif __name__ ==", 1), encoding="utf-8")
+        return e.run(say=say)
+
+    code, said = with_room(4, ("CV Track needs as well", "n"))
     assert code == 1 and "only 4 GB free" in said and e.files() == before, (code, said)
+    # What the guide tells people to have free is enough, and what everything takes is not:
+    # it needs some for itself while it unpacks.
+    guide = float(re.search(r"about (\d+)&nbsp;GB free", (REPO / "docs/manual/install.html").read_text(encoding="utf-8"))[1])
+    code, said = with_room(guide, ("CV Track needs as well", "y"), ("Go on?", "n"))
+    takes = float(re.search(r"takes (\d+) GB on the disk", said)[1])
+    assert code == 0 and e.files() == before and guide >= takes + 2, ("the guide asks for too little room", guide, said)
+    code, said = with_room(takes + 0.5, ("CV Track needs as well", "y"))
+    assert code == 1 and "That is not enough" in said and e.files() == before, ("it would fill the disk", code, said)
+    (e.home / "bin/arduino-cli").write_text(CLI)
+    (e.home / "bin/arduino-cli").chmod(0o755)
+    (e.home / "boards").write_text('{"id":"esp32:esp32","installed_version":"3.2.0"}\n{"id":"teensy:avr","installed_version":"1.62.0"}\n')
+    code, said = with_room(6, ("change 3.2.0 to", "y"), ("CV Track needs as well", "n"))
+    assert code == 1 and "That is not enough" in said and not [l for l in e.told("cli") if "install" in l], ("the old one goes last", code, said)
     s.write_text(good, encoding="utf-8")
+    its = e.proj / "pc_app/cv/libraries.py"                        # a Mac with an Intel chip, and a Python too new for it
+    was = its.read_text(encoding="utf-8")
+    its.write_text(re.sub(r"(?m)^INTEL_PYTHON = .*", "INTEL_PYTHON = (3, 10)", re.sub(r"(?m)^INTEL_MAC .*", "INTEL_MAC = True", was)), encoding="utf-8")
+    code, said = e.run(say=[("change 3.2.0 to", ""), ("Go on?", "n")])
+    assert code == 0 and "an Intel chip" in said and "CV Track's" not in said, ("it offers what cannot be had", code, said)
+    its.write_text(was, encoding="utf-8")
     old = "/usr/bin/python3"                                       # a Mac's own, 3.9
     has = subprocess.run([old, "-c", "import sys; print(sys.version_info[:2] < (3, 11))"], capture_output=True, text=True).stdout.strip() \
         if os.path.exists(old) else ""

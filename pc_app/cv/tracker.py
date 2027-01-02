@@ -31,6 +31,8 @@ from typing import Optional
 import cv2
 import numpy as np
 
+from . import libraries
+
 log = logging.getLogger(__name__)
 
 
@@ -160,7 +162,7 @@ class PersonDetector:
 
     CONF_THRESHOLD = 0.45
     PERSON_CLASS   = 0          # COCO class 0 = person
-    POSE_MODEL     = "yolov8n-pose.pt"
+    POSE_MODEL     = libraries.MODEL
     MODEL_NAME     = "yolov8n.pt"
     DEFAULT_IMGSZ  = 416
 
@@ -182,7 +184,7 @@ class PersonDetector:
             # directory* by default, which may be read-only (e.g. inside an
             # app bundle or /Applications).  Chdir to a guaranteed-writable
             # location so the first-run download always succeeds.
-            cache_dir = Path.home() / ".cache" / "ultralytics"
+            cache_dir = libraries.model_file().parent
             cache_dir.mkdir(parents=True, exist_ok=True)
             prev_cwd = os.getcwd()
             os.chdir(cache_dir)
